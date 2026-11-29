@@ -15,7 +15,7 @@ from src.autonomous_daemon import run_autonomous_daemon, touch_heartbeat
 from src.db_bridge import MultiDBStateWatcher, load_all_bot_databases, parse_source_db_specs
 from src.external_collectors import collect_all_external_signals
 from src.llm_client import DualLLMClient
-from src.matcher import match_db_items_to_external_trends
+from src.matcher import match_db_items_to_external_trends, select_previral_standalone_picks
 from src.models import CollectorStatus, ExternalSignal, SourceDBConfig
 from src.similarity import EmbeddingEngine
 from src.state_store import StateStore
@@ -81,7 +81,7 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Output 2: Upstream Bot DB Items Matching Live External Trends",
+            "## Output 2A: Trend-Jacking Bot DB Matches (Direct + Adjacent)",
             "",
             f"- **Match Status**: **{out2['has_viral_db_matches']}**",
             f"- **Similarity Backend**: `{out2['similarity_backend']}`",
@@ -93,18 +93,43 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     if out2["has_viral_db_matches"] == "YES":
         lines.extend(
             [
-                "| Bot DB | ID | Title | Domain | DB Rel | Match % | LLM Verified | Matched External Trend |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| Bot DB | ID | Type | Title | Domain | DB Rel | Match % | LLM Verified | Matched External Trend |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for m in out2["matched_database_items"]:
             ver = (
                 "YES" if m["llm_verified"] is True else ("NO" if m["llm_verified"] is False else "n/a")
             )
+            mtype = str(m.get("match_type") or "direct").upper()
             lines.append(
-                f"| `{m['bot_name']}` | `{m['db_item_id']}` | [{m['title'][:52]}]({m['url']}) | "
-                f"{m['domain'][:28]} | {m['db_relevance_score']:.1f} | **{m['combined_match_score']:.1f}%** | "
+                f"| `{m['bot_name']}` | `{m['db_item_id']}` | `{mtype}` | [{m['title'][:52]}]({m['url']}) | "
+                f"{m['domain'][:26]} | {m['db_relevance_score']:.1f} | **{m['combined_match_score']:.1f}%** | "
                 f"`{ver}` | {m['matched_trend_label'][:48]} |"
+            )
+
+    previral = out2.get("previral_standalone_picks") or []
+    lines.extend(
+        [
+            "",
+            "## Output 2B: Pre-Viral Standalone X Picks (Before External Confirmation)",
+            "",
+        ]
+    )
+    if not previral:
+        lines.append("_No fresh standalone pre-viral DB picks met the score threshold in this window._")
+    else:
+        lines.extend(
+            [
+                "| Bot DB | ID | X Virality | Mode | Title | Drivers |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for p in previral:
+            drivers = "; ".join(p.get("virality_drivers") or [])[:70]
+            lines.append(
+                f"| `{p['bot_name']}` | `{p['db_item_id']}` | **{p['x_virality_score']:.1f}** | "
+                f"`{p['scoring_mode']}` | [{p['title'][:52]}]({p['url']}) | {drivers} |"
             )
 
     return "\n".join(lines)
@@ -118,9 +143,14 @@ def run_pipeline(
     external_lookback_hours: int = 48,
     db_lookback_hours: int = 336,
     top_n: int = 12,
+    match_top_n: int = 60,
     cluster_similarity_threshold: float = 0.28,
-    db_match_threshold: float = 0.32,
+    db_match_threshold: float = 0.18,
+    dense_match_threshold: float = 0.52,
     min_db_relevance: float = 7.0,
+    previral_lookback_hours: int = 72,
+    previral_min_relevance: float = 7.5,
+    max_previral_picks: int = 3,
     max_llm_trend_analyses: int = 8,
     max_llm_match_verifications: int = 15,
     llm_client: DualLLMClient | None = None,
@@ -160,26 +190,43 @@ def run_pipeline(
         len(db_configs),
     )
 
-    # Step 3: Output 1 — Strictly external trend clustering & velocity ranking
-    external_trends = detect_external_trends(
+    # Step 3: Output 1 — Strictly external trend clustering & platform-normalized ranking.
+    # Retain a wider pool (match_top_n) for matching so domain-niche trends aren't truncated
+    # by general HN frontpage stories before Track 2A runs.
+    all_external_trends = detect_external_trends(
         signals=external_signals,
         state_store=state_store,
         embedding_engine=embedder,
         similarity_threshold=cluster_similarity_threshold,
-        top_n=top_n,
+        top_n=max(top_n, match_top_n),
     )
-    for cluster in external_trends[:max_llm_trend_analyses]:
+    display_trends = all_external_trends[:top_n]
+    for cluster in display_trends[:max_llm_trend_analyses]:
         cluster.llm_analysis = llm.analyze_external_trend(cluster)
 
-    # Step 4: Output 2 — Cross-compare bot DB items strictly against Output 1
+    # Step 4A: Track 2A — Cross-compare bot DB items strictly against the wider external pool
     db_matches = match_db_items_to_external_trends(
-        external_trends=external_trends,
+        external_trends=all_external_trends,
         db_items=db_items,
         embedding_engine=embedder,
         llm_client=llm,
         match_threshold=db_match_threshold,
+        dense_match_threshold=dense_match_threshold,
         max_llm_verifications=max_llm_match_verifications,
     )
+
+    # Step 4B: Track 2B — Score fresh high-conviction DB items for standalone pre-viral X potential
+    matched_urls = {str(m.get("url") or "") for m in db_matches.get("matched_database_items", [])}
+    previral_picks = select_previral_standalone_picks(
+        db_items=db_items,
+        exclude_urls=matched_urls,
+        llm_client=llm,
+        lookback_hours=previral_lookback_hours,
+        min_relevance=previral_min_relevance,
+        max_picks=max_previral_picks,
+    )
+    db_matches["previral_standalone_picks"] = previral_picks
+    db_matches["previral_count"] = len(previral_picks)
 
     payload: dict[str, Any] = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -189,7 +236,7 @@ def run_pipeline(
             "external_collectors": [st.to_dict() for st in collector_statuses],
             "bot_databases": db_health,
         },
-        "output_1_external_trends": [t.to_dict() for t in external_trends],
+        "output_1_external_trends": [t.to_dict() for t in display_trends],
         "output_2_database_viral_matches": db_matches,
     }
     dashboard_md = _render_dashboard_markdown(payload)
@@ -214,11 +261,14 @@ def run_pipeline(
     state_store.prune_old_snapshots(retain_days=30)
 
     log.info(
-        "Run complete (%s): Output 1 = %d external trend(s); Output 2 = %s (%d match(es)).",
+        "Run complete (%s): Output 1 = %d external trend(s) (matched against %d); "
+        "Output 2A = %s (%d match(es)); Output 2B = %d pre-viral pick(s).",
         trigger_reason,
-        len(external_trends),
+        len(display_trends),
+        len(all_external_trends),
         db_matches["has_viral_db_matches"],
         db_matches["matched_count"],
+        len(previral_picks),
     )
     return payload, dashboard_md
 
@@ -278,9 +328,14 @@ def main() -> None:
             external_lookback_hours=args.external_hours,
             db_lookback_hours=args.db_hours,
             top_n=args.top,
+            match_top_n=int(os.getenv("MATCH_TOP_N_TRENDS", "60")),
             cluster_similarity_threshold=float(os.getenv("CLUSTER_SIMILARITY_THRESHOLD", "0.28")),
-            db_match_threshold=float(os.getenv("DB_MATCH_THRESHOLD", "0.32")),
+            db_match_threshold=float(os.getenv("DB_MATCH_THRESHOLD", "0.18")),
+            dense_match_threshold=float(os.getenv("DENSE_MATCH_THRESHOLD", "0.52")),
             min_db_relevance=float(os.getenv("MIN_DB_RELEVANCE_SCORE", "7.0")),
+            previral_lookback_hours=int(os.getenv("PREVIRAL_LOOKBACK_HOURS", "72")),
+            previral_min_relevance=float(os.getenv("PREVIRAL_MIN_RELEVANCE", "7.5")),
+            max_previral_picks=int(os.getenv("MAX_PREVIRAL_PICKS", "3")),
             max_llm_trend_analyses=int(os.getenv("MAX_LLM_TREND_ANALYSES", "8")),
             max_llm_match_verifications=int(os.getenv("MAX_LLM_MATCH_VERIFICATIONS", "15")),
             llm_client=llm_client,
@@ -289,7 +344,7 @@ def main() -> None:
         )
 
     if not daemon_enabled:
-        _execute("single_run")
+        _execute("manual_once")
         touch_heartbeat(hb_file)
         return
 

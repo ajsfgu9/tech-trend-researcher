@@ -90,16 +90,22 @@ def weighted_lexical_overlap(
     tokens_b: set[str],
     idf: dict[str, float],
 ) -> tuple[float, list[str]]:
-    """Compute IDF-weighted Jaccard overlap and return highest-IDF shared terms."""
+    """Compute IDF-weighted overlap coefficient (shared / min(A, B)) and top shared terms.
+
+    Uses the Szymkiewicz-Simpson overlap coefficient rather than Jaccard so asymmetric
+    document lengths (e.g. a concise HN headline vs. a multi-field DB record) do not
+    artificially crush lexical overlap scores.
+    """
     if not tokens_a or not tokens_b:
         return 0.0, []
     shared = tokens_a & tokens_b
     if not shared:
         return 0.0, []
-    union = tokens_a | tokens_b
+    w_a = sum(idf.get(t, 1.0) for t in tokens_a)
+    w_b = sum(idf.get(t, 1.0) for t in tokens_b)
+    denom = min(w_a, w_b)
     shared_w = sum(idf.get(t, 1.0) for t in shared)
-    union_w = sum(idf.get(t, 1.0) for t in union)
-    score = shared_w / union_w if union_w > 0 else 0.0
+    score = min(1.0, shared_w / denom) if denom > 0 else 0.0
     top_shared = sorted(shared, key=lambda t: idf.get(t, 1.0), reverse=True)[:10]
     return float(score), top_shared
 

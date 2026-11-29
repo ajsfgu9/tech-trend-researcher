@@ -280,21 +280,30 @@ class DualLLMClient:
         cluster: ExternalTrendCluster,
         db_item: BotDBItem,
     ) -> dict[str, Any]:
-        """Verify whether a DB item truly connects to a live external trend and draft a grounded X hook."""
+        """Verify direct or adjacent causal link between a DB item and a live trend, and draft X angles."""
         if not self.provider_chain():
             return {
                 "is_true_match": None,
+                "match_type": "direct",
                 "rationale": "",
                 "x_hook": "",
+                "sniper_reply_angle": "",
                 "reply_prompt": "",
                 "visual_idea": "",
             }
 
         system_prompt = (
-            "You are a skeptical senior tech editor. Decide whether an archived database item genuinely "
-            "connects to a live external trend (same technology, bottleneck, company, or mechanism — NOT "
-            "superficial keyword coincidence). If true, write a sharp, domain-accurate X/Twitter opening "
-            "hook without generic hype or irrelevant analogies. Return strict JSON only."
+            "You are a sharp technical strategist and X/Twitter content editor covering AI hardware, "
+            "AI software stacks, and frontier deep-tech. Accept BOTH:\n"
+            "1. 'direct' matches: same technology, paper, product, company, or engineering bottleneck.\n"
+            "2. 'adjacent' matches: genuine second-order supply-chain link, competing bottleneck, or "
+            "sharp counter-angle to the live debate (e.g., live debate on GPU power limits + DB item on "
+            "two-phase liquid cooling or solid-state transformers).\n"
+            "Reject ONLY superficial keyword coincidences with no real technical or market connection.\n"
+            "For accepted matches, write high-signal X posts: lead with stakes/tension/concrete numbers "
+            "(never dry 'New paper shows...' phrasing), put ZERO external URLs in the root post, and "
+            "provide a concise sniper reply/quote-tweet angle to drop under larger active X threads. "
+            "Return strict JSON only."
         )
         user_prompt = (
             "LIVE EXTERNAL TREND:\n"
@@ -312,24 +321,126 @@ class DualLLMClient:
             f"- Thesis: {db_item.thesis}\n\n"
             "Return JSON with exact keys:\n"
             '  "is_true_match": true or false,\n'
-            '  "rationale": "1 sentence explaining the exact causal or technical link (or why it is a false positive)",\n'
-            '  "x_hook": "If true, a grounded <=240 char opening post linking the live trend to this DB insight (no external URL in root post); empty string if false",\n'
-            '  "reply_prompt": "If true, 1 concrete technical question for replies; empty string if false",\n'
-            '  "visual_idea": "If true, 1 specific chart/table/diagram idea; empty string if false"'
+            '  "match_type": "direct" | "adjacent" | "none",\n'
+            '  "rationale": "1 sentence explaining the exact direct or second-order technical link (or why false positive)",\n'
+            '  "x_hook": "If true, a contrarian/stakes-first <=240 char root post with concrete numbers (NO URL, NO hype); empty string if false",\n'
+            '  "sniper_reply_angle": "If true, a <=220 char data-backed reply/QT to post under a big X thread on this trend; empty string if false",\n'
+            '  "reply_prompt": "If true, 1 sharp technical/market question that sparks replies; empty string if false",\n'
+            '  "visual_idea": "If true, 1 concrete chart, die-shot, or 3-row spec table to attach natively; empty string if false"'
         )
         parsed = self.generate_json(system_prompt, user_prompt)
         if not parsed:
             return {
                 "is_true_match": None,
+                "match_type": "direct",
                 "rationale": "LLM verification unavailable; kept based on similarity threshold.",
                 "x_hook": "",
+                "sniper_reply_angle": "",
                 "reply_prompt": "",
                 "visual_idea": "",
             }
+        is_match = bool(parsed.get("is_true_match", False))
+        raw_type = str(parsed.get("match_type") or "").strip().lower()
+        match_type = raw_type if raw_type in {"direct", "adjacent"} else ("direct" if is_match else "none")
         return {
-            "is_true_match": bool(parsed.get("is_true_match", False)),
+            "is_true_match": is_match,
+            "match_type": match_type,
             "rationale": str(parsed.get("rationale") or "").strip(),
             "x_hook": str(parsed.get("x_hook") or "").strip(),
+            "sniper_reply_angle": str(parsed.get("sniper_reply_angle") or "").strip(),
             "reply_prompt": str(parsed.get("reply_prompt") or "").strip(),
             "visual_idea": str(parsed.get("visual_idea") or "").strip(),
         }
+
+    def score_previral_db_items(
+        self,
+        db_items: list[BotDBItem],
+        max_picks: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Score fresh high-relevance DB items directly for standalone pre-viral X/Twitter potential.
+
+        Runs in a single batched LLM call so stories discovered early by your 3 bots
+        are surfaced BEFORE Hacker News or GitHub picks them up.
+        """
+        if not db_items or not self.provider_chain() or max_picks <= 0:
+            return []
+
+        shortlist = db_items[:15]
+        valid_ids = {item.composite_id for item in shortlist}
+        items_block = "\n".join(
+            (
+                f"- ID: {it.composite_id} | DB: {it.bot_name} | Rel: {it.relevance_score:.1f} | "
+                f"Domain: {it.domain} | Tech: {it.specific_tech}\n"
+                f"  Title: {it.title}\n"
+                f"  Bottleneck: {it.bottleneck_addressed}\n"
+                f"  Why: {it.why_it_matters[:240]}"
+            )
+            for it in shortlist
+        )
+
+        system_prompt = (
+            "You are an elite tech & markets X/Twitter strategist identifying PRE-VIRAL stories "
+            "from private intelligence databases BEFORE mainstream tech Twitter notices them. "
+            "Score each candidate 0-100 across 4 equal criteria (0-25 each):\n"
+            "1. Flagship Entity Tie-in (NVIDIA, TSMC, ASML, OpenAI, Anthropic, Google, AMD, Meta, Apple, Tesla, etc.)\n"
+            "2. Concrete Shock Number (verifiable %, latency cut, yield ceiling, cost drop, physical metric)\n"
+            "3. Debate / Contrarian Trigger (challenges consensus or exposes an overlooked bottleneck)\n"
+            "4. Visualizability (pairs cleanly with a cropped paper chart, architecture diagram, or 3-row table)\n"
+            "Never write boring news summaries ('New paper shows...'). Lead with tension, stakes, or a "
+            "hidden bottleneck. Put ZERO external URLs in x_hook. Return strict JSON only."
+        )
+        user_prompt = (
+            f"Evaluate these {len(shortlist)} fresh database items and select up to {max_picks} "
+            "highest-potential PRE-VIRAL picks (score >= 60):\n\n"
+            f"{items_block}\n\n"
+            "Return JSON with exact schema:\n"
+            "{\n"
+            '  "picks": [\n'
+            "    {\n"
+            '      "composite_id": "exact ID from above",\n'
+            '      "x_virality_score": 85,\n'
+            '      "virality_drivers": ["short driver 1", "short driver 2", "short driver 3"],\n'
+            '      "x_hook": "Contrarian/stakes-first <=240 char root post with concrete numbers (NO URL)",\n'
+            '      "sniper_reply_angle": "<=220 char data-backed reply/QT angle to drop under big threads in this vertical",\n'
+            '      "reply_prompt": "1 sharp question that triggers engineer/investor debate in replies",\n'
+            '      "visual_idea": "1 specific native chart/table/diagram screenshot to attach"\n'
+            "    }\n"
+            "  ]\n"
+            "}"
+        )
+
+        parsed = self.generate_json(system_prompt, user_prompt)
+        if not parsed or not isinstance(parsed.get("picks"), list):
+            return []
+
+        cleaned: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for entry in parsed["picks"]:
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("composite_id") or "").strip()
+            if not cid or cid not in valid_ids or cid in seen:
+                continue
+            try:
+                score = float(entry.get("x_virality_score") or 0.0)
+            except (TypeError, ValueError):
+                score = 0.0
+            score = max(0.0, min(100.0, score))
+            if score < 55.0:
+                continue
+            seen.add(cid)
+            drivers = [str(d).strip() for d in (entry.get("virality_drivers") or []) if str(d).strip()][:5]
+            cleaned.append(
+                {
+                    "composite_id": cid,
+                    "x_virality_score": round(score, 1),
+                    "virality_drivers": drivers,
+                    "x_hook": str(entry.get("x_hook") or "").strip(),
+                    "sniper_reply_angle": str(entry.get("sniper_reply_angle") or "").strip(),
+                    "reply_prompt": str(entry.get("reply_prompt") or "").strip(),
+                    "visual_idea": str(entry.get("visual_idea") or "").strip(),
+                }
+            )
+
+        cleaned.sort(key=lambda r: r["x_virality_score"], reverse=True)
+        return cleaned[:max_picks]
