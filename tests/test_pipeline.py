@@ -12,9 +12,10 @@ from src.external_collectors import collect_hacker_news
 from src.llm_client import DualLLMClient
 from src.models import ExternalSignal, SourceDBConfig
 from src.researcher import run_pipeline
-from src.similarity import EmbeddingEngine
+from src.similarity import EmbeddingEngine, weighted_lexical_overlap
 from src.state_store import StateStore
 from src.telegram_notifier import duplicate_output_to_telegram
+from src.trend_detector import detect_external_trends
 
 
 class DummyResponse:
@@ -181,7 +182,7 @@ def _build_three_bot_dbs(tmp_path) -> list[SourceDBConfig]:
         ],
     )
 
-    sw_db = str(tmp_path / "sw" / "ai_stack_quantum_trends.db")
+    sw_db = str(tmp_path / "sw" / "ai_stack_trends.db")
     _create_software_stack_db(
         sw_db,
         [
@@ -226,7 +227,7 @@ def test_three_bot_schema_normalization_and_autodetect(tmp_path) -> None:
 
 
 def test_no_circular_self_matching_when_external_empty(tmp_path) -> None:
-    """Critical regression test: empty external signals MUST yield 0 trends and NO DB matches."""
+    """Critical regression test: empty external signals MUST yield 0 trends and NO Track 2A matches."""
     configs = _build_three_bot_dbs(tmp_path)
     payload, md = run_pipeline(
         db_configs=configs,
@@ -240,9 +241,13 @@ def test_no_circular_self_matching_when_external_empty(tmp_path) -> None:
     )
 
     assert payload["output_1_external_trends"] == []
-    assert payload["output_2_database_viral_matches"]["has_viral_db_matches"] == "NO"
-    assert payload["output_2_database_viral_matches"]["matched_count"] == 0
+    out2 = payload["output_2_database_viral_matches"]
+    assert out2["has_viral_db_matches"] == "NO"
+    assert out2["matched_count"] == 0
     assert "**NO**" in md
+    # Track 2B still surfaces fresh standalone pre-viral DB picks without polluting Track 2A
+    assert out2["previral_count"] >= 1
+    assert out2["previral_standalone_picks"][0]["scoring_mode"] == "deterministic"
 
 
 def test_end_to_end_multi_db_match_telegram_html_and_watcher(tmp_path) -> None:
@@ -317,7 +322,12 @@ def test_end_to_end_multi_db_match_telegram_html_and_watcher(tmp_path) -> None:
     assert "ai_software_stack" in matched_bots
     assert "frontier_deeptech" not in matched_bots  # SMR should not falsely match SGLang/Postgres
 
-    # Verify Telegram HTML delivery
+    # Track 2B should exclude already-matched SGLang URL and pick remaining fresh DB items
+    previral_urls = {p["url"] for p in out2["previral_standalone_picks"]}
+    assert "https://github.com/sgl-project/sglang/releases/v0.6" not in previral_urls
+    assert "https://semiengineering.com/cowos-warpage-2026" in previral_urls
+
+    # Verify Telegram HTML delivery includes both Part 2A and Part 2B
     ok = duplicate_output_to_telegram(
         payload=payload,
         dashboard_md=md,
@@ -330,6 +340,8 @@ def test_end_to_end_multi_db_match_telegram_html_and_watcher(tmp_path) -> None:
     assert ok is True
     assert tg.messages[0]["parse_mode"] == "HTML"
     assert "PART 1: LIVE EXTERNAL TRENDS" in tg.messages[0]["text"]
+    assert "PART 2A: TREND-JACKING DB MATCHES" in tg.messages[0]["text"]
+    assert "PART 2B: PRE-VIRAL STANDALONE X PICKS" in tg.messages[0]["text"]
     assert len(tg.documents) == 2
 
     # Verify MultiDBStateWatcher detects changes across any of the 3 DBs
@@ -338,6 +350,210 @@ def test_end_to_end_multi_db_match_telegram_html_and_watcher(tmp_path) -> None:
     assert changed1 is True
     changed2, _ = watcher.check_and_mark_changed()
     assert changed2 is False
+
+
+def test_platform_normalized_velocity_prevents_hn_crowding_hf_papers(tmp_path) -> None:
+    """Top HF Daily Paper (10/hr) must rank above low-percentile HN items (80/hr)."""
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    pub_iso = (now - timedelta(hours=2)).isoformat()
+
+    signals: list[ExternalSignal] = []
+    # 12 distinct generic HN stories with high raw rates (80/hr to 190/hr)
+    for i in range(12):
+        signals.append(
+            ExternalSignal(
+                signal_id=f"hn_gen_{i}",
+                platform="hacker_news",
+                source_name="Hacker News",
+                url=f"https://example.com/hn-generic-{i}",
+                title=f"Unrelated startup topic number {i} zebra{i} banjo{i}",
+                summary=f"Generic software discussion item {i} uniquely token{i}.",
+                published_at_utc=pub_iso,
+                fetched_at_utc=now_iso,
+                score=160.0 + i * 20.0,
+                comments=0.0,
+                age_hours=2.0,
+            )
+        )
+
+    # 4 Hugging Face Daily Papers with lower raw rates (2/hr to 10/hr)
+    for j, rate_score in enumerate((4.0, 8.0, 12.0, 20.0)):
+        signals.append(
+            ExternalSignal(
+                signal_id=f"hf_paper_{j}",
+                platform="hf_daily_papers",
+                source_name="Hugging Face Daily Papers",
+                url=f"https://huggingface.co/papers/2611.0000{j}",
+                title=f"Sparse Attention Photonic Kernel Paper {j} optics{j}",
+                summary=f"Benchmarking photonic tensor kernel {j}.",
+                published_at_utc=pub_iso,
+                fetched_at_utc=now_iso,
+                score=rate_score,
+                comments=0.0,
+                age_hours=2.0,
+            )
+        )
+
+    clusters = detect_external_trends(
+        signals=signals,
+        state_store=StateStore(str(tmp_path / "norm_state.db")),
+        embedding_engine=EmbeddingEngine(enable_embeddings=False),
+        top_n=12,
+    )
+    top_platforms = [p for c in clusters for p in c.platforms]
+    assert "hf_daily_papers" in top_platforms
+
+
+def test_overlap_coefficient_and_llm_adjacent_plus_previral_scoring(tmp_path) -> None:
+    """Overlap coefficient handles asymmetric lengths, and LLM supports adjacent + Track 2B picks."""
+    idf = {"tsmc": 3.0, "cowos": 3.2, "warpage": 2.8, "generic": 1.0, "other": 1.0, "extra": 1.0}
+    score, shared = weighted_lexical_overlap(
+        {"tsmc", "cowos"},
+        {"tsmc", "cowos", "warpage", "generic", "other", "extra"},
+        idf,
+    )
+    assert score == 1.0
+    assert set(shared) == {"tsmc", "cowos"}
+
+    configs = _build_three_bot_dbs(tmp_path)
+    now = datetime.now(timezone.utc)
+    pub_iso = (now - timedelta(hours=2)).isoformat()
+    external_signals = [
+        ExternalSignal(
+            signal_id="hn_cowos",
+            platform="hacker_news",
+            source_name="Hacker News",
+            url="https://news.ycombinator.com/item?id=77701",
+            title="TSMC CoWoS packaging capacity bottlenecks for 2027 AI accelerators",
+            summary="Supply chain debate over TSMC CoWoS packaging limits.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now.isoformat(),
+            score=140.0,
+            comments=60.0,
+            age_hours=2.0,
+        )
+    ]
+
+    class FakeLLMSession:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> DummyResponse:
+            user_txt = json["messages"][1]["content"]
+            if "Analyze this live external trend cluster" in user_txt:
+                content = '{"summary": "CoWoS supply squeeze.", "core_debate": "Packaging vs wafer.", "editorial_priority": "HIGH"}'
+            elif "LIVE EXTERNAL TREND" in user_txt:
+                content = (
+                    '{"is_true_match": true, "match_type": "adjacent", '
+                    '"rationale": "3.5x reticle warpage directly caps CoWoS-L yield.", '
+                    '"x_hook": "Everyone models 2027 GPU supply on wafer starts. Wrong bottleneck: 3.5x reticle CoWoS-L warpage breaks packaging yield.", '
+                    '"sniper_reply_angle": "Worth noting FEA shows warpage above 3.5x reticle is the actual CoWoS-L yield cliff.", '
+                    '"reply_prompt": "Does glass substrate arrive fast enough to relieve CoWoS-L?", '
+                    '"visual_idea": "Crop the 3.5x reticle warpage curve."}'
+                )
+            else:
+                content = (
+                    '{"picks": [{"composite_id": "ai_software_stack:1", "x_virality_score": 88, '
+                    '"virality_drivers": ["38% FP4 latency cut", "Disaggregated serving debate"], '
+                    '"x_hook": "Raw FLOPS are no longer the inference bottleneck. SGLang disaggregated KV-cache just cut FP4 latency 38%.", '
+                    '"sniper_reply_angle": "SGLang v0.6 disaggregated prefill-decode just posted a 38% FP4 latency drop on MoE.", '
+                    '"reply_prompt": "Will disaggregated serving kill monolithic GPU racks?", '
+                    '"visual_idea": "3-row FP4 latency comparison table."}]}'
+                )
+            return DummyResponse(200, {"choices": [{"message": {"content": content}}]})
+
+    llm = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=FakeLLMSession(),
+        max_retries=1,
+    )
+    payload, md = run_pipeline(
+        db_configs=configs,
+        state_db_path=str(tmp_path / "llm_state.db"),
+        output_json_path=str(tmp_path / "llm_report.json"),
+        dashboard_md_path=str(tmp_path / "llm_dash.md"),
+        llm_client=llm,
+        embedding_engine=EmbeddingEngine(enable_embeddings=False),
+        external_signals_override=external_signals,
+        trigger_reason="test_llm",
+    )
+
+    out2 = payload["output_2_database_viral_matches"]
+    assert out2["has_viral_db_matches"] == "YES"
+    m0 = out2["matched_database_items"][0]
+    assert m0["match_type"] == "adjacent"
+    assert "3.5x reticle" in m0["llm_sniper_reply"]
+
+    picks = out2["previral_standalone_picks"]
+    assert len(picks) == 1
+    assert picks[0]["composite_id"] == "ai_software_stack:1"
+    assert picks[0]["scoring_mode"] == "llm"
+    assert picks[0]["x_virality_score"] == 88.0
+    assert "Output 2B: Pre-Viral Standalone X Picks" in md
+
+
+def test_hn_domain_queries_capture_niche_stories_and_deduplicate() -> None:
+    seen_params: list[dict[str, Any]] = []
+    now_unix = int(datetime.now(timezone.utc).timestamp()) - 3600
+
+    class FakeHNSession:
+        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 15) -> DummyResponse:
+            p = dict(params or {})
+            seen_params.append(p)
+            q = p.get("query")
+            if not q:
+                return DummyResponse(
+                    200,
+                    {
+                        "hits": [
+                            {
+                                "objectID": "1",
+                                "title": "General frontpage story",
+                                "url": "https://example.com/general-1",
+                                "points": 200,
+                                "num_comments": 50,
+                                "created_at_i": now_unix,
+                            }
+                        ]
+                    },
+                )
+            if q == "tsmc":
+                return DummyResponse(
+                    200,
+                    {
+                        "hits": [
+                            {
+                                "objectID": "2",
+                                "title": "TSMC CoWoS-L thermal warpage report",
+                                "url": "https://example.com/tsmc-cowos",
+                                "points": 8,
+                                "num_comments": 4,
+                                "created_at_i": now_unix,
+                            },
+                            # Duplicate of general story to test URL dedup
+                            {
+                                "objectID": "1",
+                                "title": "General frontpage story",
+                                "url": "https://example.com/general-1?utm_source=hn",
+                                "points": 200,
+                                "num_comments": 50,
+                                "created_at_i": now_unix,
+                            },
+                        ]
+                    },
+                )
+            return DummyResponse(200, {"hits": []})
+
+    sigs, st = collect_hacker_news(
+        FakeHNSession(),
+        domain_queries=["tsmc", "quantum"],
+        domain_min_points=5,
+    )
+    assert st.status == "ok"
+    assert len(sigs) == 2
+    assert any("TSMC CoWoS-L" in s.title for s in sigs)
+    # Confirm single-term Algolia query params (no boolean OR)
+    queries_sent = [p.get("query") for p in seen_params if "query" in p]
+    assert queries_sent == ["tsmc", "quantum"]
 
 
 def test_dual_llm_provider_failover_and_header_auth() -> None:
