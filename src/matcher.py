@@ -20,7 +20,12 @@ import numpy as np
 
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, DBViralMatch, ExternalTrendCluster, PreViralPick
-from src.similarity import EmbeddingEngine, compute_tfidf_matrix, weighted_lexical_overlap
+from src.similarity import (
+    EmbeddingEngine,
+    compute_tfidf_sparse,
+    sparse_cosine_similarity_matrix,
+    weighted_lexical_overlap,
+)
 
 log = logging.getLogger(__name__)
 
@@ -90,10 +95,10 @@ def match_db_items_to_external_trends(
     db_texts = [item.match_text() for item in db_items]
     all_texts = trend_texts + db_texts
 
-    tfidf_mat, idf, token_sets = compute_tfidf_matrix(all_texts)
+    tfidf_sparse, idf, token_sets = compute_tfidf_sparse(all_texts)
     n_trends = len(external_trends)
-    trend_tfidf = tfidf_mat[:n_trends]
-    db_tfidf = tfidf_mat[n_trends:]
+    trend_sparse = tfidf_sparse[:n_trends]
+    db_sparse = tfidf_sparse[n_trends:]
     trend_tokens = token_sets[:n_trends]
     db_tokens = token_sets[n_trends:]
 
@@ -108,11 +113,7 @@ def match_db_items_to_external_trends(
         semantic_sim_mat = np.clip(db_dense @ trend_dense.T, 0.0, 1.0)
         eff_threshold = max(0.45, dense_match_threshold)
     else:
-        semantic_sim_mat = (
-            np.clip(db_tfidf @ trend_tfidf.T, 0.0, 1.0)
-            if tfidf_mat.size
-            else np.zeros((len(db_items), n_trends), dtype=np.float32)
-        )
+        semantic_sim_mat = sparse_cosine_similarity_matrix(db_sparse, trend_sparse)
         eff_threshold = match_threshold
         backend = "tfidf_bm25"
 
@@ -166,7 +167,6 @@ def match_db_items_to_external_trends(
 
     verified_matches: list[DBViralMatch] = []
     llm_checks = 0
-    use_llm = llm_client is not None and bool(llm_client.provider_chain())
 
     for combined, trend, item, sem_sim, lex_sim, shared_terms in candidates:
         llm_verified: bool | None = None
@@ -177,7 +177,11 @@ def match_db_items_to_external_trends(
         reply_prompt = ""
         visual_idea = ""
 
-        if use_llm and llm_checks < max_llm_verifications:
+        if (
+            llm_client is not None
+            and llm_checks < max_llm_verifications
+            and llm_client.has_available_provider()
+        ):
             llm_checks += 1
             verdict = llm_client.verify_and_angle_db_match(trend, item)
             llm_verified = verdict.get("is_true_match")
@@ -339,7 +343,7 @@ def select_previral_standalone_picks(
     by_cid = {item.composite_id: item for item in shortlist_items}
 
     picks: list[PreViralPick] = []
-    use_llm = llm_client is not None and bool(llm_client.provider_chain())
+    use_llm = llm_client is not None and llm_client.has_available_provider()
     if use_llm:
         llm_picks = llm_client.score_previral_db_items(shortlist_items, max_picks=max_picks)
         for lp in llm_picks:

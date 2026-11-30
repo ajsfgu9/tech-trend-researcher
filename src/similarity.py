@@ -1,4 +1,4 @@
-"""Real similarity engine: Gemini Embedding API (with SQLite cache) + real corpus TF-IDF / BM25.
+"""Real similarity engine: Gemini Embedding API (with SQLite cache) + sparse corpus TF-IDF.
 
 Never masquerades character n-gram heuristics as dense neural embeddings:
 every similarity computation explicitly declares whether it used
@@ -11,6 +11,7 @@ import logging
 import math
 import os
 import re
+import time
 from collections import Counter
 
 import numpy as np
@@ -20,6 +21,9 @@ from src.http_client import build_http_session
 from src.state_store import StateStore
 
 log = logging.getLogger(__name__)
+
+AUTH_FAILURE_STATUS_CODES = frozenset({401, 402, 403})
+DEFAULT_AUTH_COOLDOWN_SECONDS = 3600.0
 
 STOPWORDS = frozenset(
     {
@@ -50,8 +54,84 @@ def tokenize_technical(text: str) -> list[str]:
     return cleaned
 
 
+def compute_tfidf_sparse(
+    texts: list[str],
+) -> tuple[list[dict[str, float]], dict[str, float], list[set[str]]]:
+    """Build L2-normalized sparse corpus TF-IDF vectors (`dict[token, weight]`) and IDF dict.
+
+    Avoids allocating a dense `(n_docs, vocab_size)` float32 NumPy array, which can exceed
+    250-350 MB on multi-thousand-item DB corpora and trigger OOM kills on 1 GB droplets.
+    """
+    docs_tokens = [tokenize_technical(t) for t in texts]
+    token_sets = [set(toks) for toks in docs_tokens]
+    n_docs = len(docs_tokens)
+    if n_docs == 0:
+        return [], {}, []
+
+    df: Counter[str] = Counter()
+    for tset in token_sets:
+        for tok in tset:
+            df[tok] += 1
+
+    idf: dict[str, float] = {
+        tok: math.log((n_docs + 1.0) / (count + 1.0)) + 1.0
+        for tok, count in df.items()
+    }
+
+    sparse_vecs: list[dict[str, float]] = []
+    for toks in docs_tokens:
+        if not toks:
+            sparse_vecs.append({})
+            continue
+        tf = Counter(toks)
+        weights = {tok: (1.0 + math.log(cnt)) * idf[tok] for tok, cnt in tf.items()}
+        norm = math.sqrt(sum(w * w for w in weights.values()))
+        if norm > 0.0:
+            inv_norm = 1.0 / norm
+            sparse_vecs.append({tok: w * inv_norm for tok, w in weights.items()})
+        else:
+            sparse_vecs.append({})
+
+    return sparse_vecs, idf, token_sets
+
+
+def sparse_cosine_similarity_matrix(
+    rows_a: list[dict[str, float]],
+    rows_b: list[dict[str, float]],
+) -> np.ndarray:
+    """Compute exact cosine similarity matrix between two lists of L2-normalized sparse vectors."""
+    n_a = len(rows_a)
+    n_b = len(rows_b)
+    sim = np.zeros((n_a, n_b), dtype=np.float32)
+    if n_a == 0 or n_b == 0:
+        return sim
+
+    postings: dict[str, list[tuple[int, float]]] = {}
+    for j, vec_b in enumerate(rows_b):
+        for tok, w_b in vec_b.items():
+            postings.setdefault(tok, []).append((j, w_b))
+
+    for i, vec_a in enumerate(rows_a):
+        if not vec_a:
+            continue
+        acc: dict[int, float] = {}
+        for tok, w_a in vec_a.items():
+            plist = postings.get(tok)
+            if not plist:
+                continue
+            for j, w_b in plist:
+                acc[j] = acc.get(j, 0.0) + w_a * w_b
+        for j, val in acc.items():
+            if val > 1.0:
+                sim[i, j] = 1.0
+            elif val > 0.0:
+                sim[i, j] = val
+
+    return sim
+
+
 def compute_tfidf_matrix(texts: list[str]) -> tuple[np.ndarray, dict[str, float], list[set[str]]]:
-    """Build real L2-normalized corpus TF-IDF vectors and IDF dictionary."""
+    """Build real L2-normalized dense corpus TF-IDF vectors and IDF dictionary."""
     docs_tokens = [tokenize_technical(t) for t in texts]
     token_sets = [set(toks) for toks in docs_tokens]
     n_docs = len(docs_tokens)
@@ -121,6 +201,7 @@ class EmbeddingEngine:
         model_name: str | None = None,
         dimensions: int | None = None,
         session: requests.Session | None = None,
+        auth_cooldown_seconds: float | None = None,
     ) -> None:
         self.state_store = state_store
         if enable_embeddings is None:
@@ -136,6 +217,13 @@ class EmbeddingEngine:
         self.dimensions = int(dimensions or os.getenv("EMBEDDING_DIMENSIONS", "768"))
         self.enabled = bool(enable_embeddings and self.gemini_api_key)
         self.session = session or build_http_session()
+        raw_cooldown = (
+            auth_cooldown_seconds
+            if auth_cooldown_seconds is not None
+            else float(os.getenv("LLM_AUTH_COOLDOWN_SECONDS", str(int(DEFAULT_AUTH_COOLDOWN_SECONDS))))
+        )
+        self.auth_cooldown_seconds = max(0.0, float(raw_cooldown))
+        self._disabled_until: float = 0.0
 
     def _fetch_gemini_batch(self, texts: list[str]) -> list[list[float]] | None:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:batchEmbedContents"
@@ -162,11 +250,20 @@ class EmbeddingEngine:
                 timeout=45,
             )
             if resp.status_code != 200:
-                log.warning(
-                    "Gemini batchEmbedContents HTTP %s: %s",
-                    resp.status_code,
-                    resp.text[:240],
-                )
+                if resp.status_code in AUTH_FAILURE_STATUS_CODES:
+                    self._disabled_until = time.monotonic() + self.auth_cooldown_seconds
+                    log.error(
+                        "Gemini batchEmbedContents HTTP %s (auth/billing failure): %s — disabling embeddings for %ds.",
+                        resp.status_code,
+                        resp.text[:240],
+                        int(self.auth_cooldown_seconds),
+                    )
+                else:
+                    log.warning(
+                        "Gemini batchEmbedContents HTTP %s: %s",
+                        resp.status_code,
+                        resp.text[:240],
+                    )
                 return None
 
             embeddings = resp.json().get("embeddings") or []
@@ -192,7 +289,7 @@ class EmbeddingEngine:
 
     def embed_texts(self, texts: list[str]) -> tuple[np.ndarray | None, str]:
         """Return (L2-normalized embedding matrix, backend_name) or (None, 'tfidf_bm25')."""
-        if not texts or not self.enabled:
+        if not texts or not self.enabled or time.monotonic() < self._disabled_until:
             return None, "tfidf_bm25"
 
         keys = [
