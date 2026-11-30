@@ -30,7 +30,7 @@ log = logging.getLogger(__name__)
 DEFAULT_SOURCE_DB_SPECS = (
     "ai_hardware=/data/ai_hardware_bot/agi_hardware_trends.db,"
     "frontier_deeptech=/data/frontier_deeptech_bot/frontier_deeptech_trends.db,"
-    "ai_software_stack=/data/ai_software_stack_quantum_bot/ai_stack_quantum_trends.db"
+    "ai_software_stack=/data/ai_software_stack_quantum_bot/ai_stack_trends.db"
 )
 
 

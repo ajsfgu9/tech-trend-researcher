@@ -14,7 +14,6 @@ import hashlib
 import logging
 import os
 from datetime import datetime, timedelta, timezone
-from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
@@ -28,6 +27,19 @@ TRACKING_PARAMS = {
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
     "ref", "source", "fbclid", "gclid", "mc_cid", "mc_eid",
 }
+
+# Single-term domain queries for Algolia HN `search_by_date` (Algolia HN query
+# does not support boolean OR syntax, so each query is a concise single term).
+DEFAULT_HN_DOMAIN_QUERIES: tuple[str, ...] = (
+    "nvidia",
+    "tsmc",
+    "semiconductor",
+    "llm",
+    "inference",
+    "quantum",
+    "robotics",
+    "fusion",
+)
 
 
 def canonicalize_url(url: str) -> str:
@@ -74,16 +86,62 @@ def _make_signal_id(platform: str, canonical_url: str) -> str:
     return hashlib.sha1(f"{platform}:{canonical_url}".encode("utf-8")).hexdigest()[:16]
 
 
+def _parse_hn_hits(
+    hits: list[dict],
+    seen_urls: set[str],
+    now: datetime,
+    now_iso: str,
+    tag_hint: str = "",
+) -> list[ExternalSignal]:
+    out: list[ExternalSignal] = []
+    for hit in hits:
+        title = str(hit.get("title") or "").strip()
+        raw_url = str(hit.get("url") or f"https://news.ycombinator.com/item?id={hit.get('objectID')}").strip()
+        url = canonicalize_url(raw_url)
+        if not title or not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        pub_dt = _parse_dt_utc(hit.get("created_at_i") or hit.get("created_at"), now)
+        age_h = max(1.0, (now - pub_dt).total_seconds() / 3600.0)
+        points = float(hit.get("points") or 0.0)
+        comments = float(hit.get("num_comments") or 0.0)
+        tags = [tag_hint] if tag_hint else []
+        out.append(
+            ExternalSignal(
+                signal_id=_make_signal_id("hacker_news", url),
+                platform="hacker_news",
+                source_name="Hacker News",
+                url=url,
+                title=title,
+                summary=str(hit.get("story_text") or "")[:1000],
+                published_at_utc=pub_dt.isoformat(),
+                fetched_at_utc=now_iso,
+                score=points,
+                comments=comments,
+                tags=tags,
+                age_hours=age_h,
+            )
+        )
+    return out
+
+
 def collect_hacker_news(
     session: requests.Session,
     lookback_hours: int = 48,
     min_points: int = 20,
-    max_items: int = 40,
+    max_items: int = 60,
+    domain_queries: list[str] | None = None,
+    domain_min_points: int = 5,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Fetch fresh surging HN stories via Algolia `search_by_date` with created_at_i filter."""
+    """Fetch fresh surging HN stories + domain-targeted niche stories via Algolia `search_by_date`."""
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     cutoff_unix = int((now - timedelta(hours=lookback_hours)).timestamp())
+
+    seen_urls: set[str] = set()
+    general_signals: list[ExternalSignal] = []
+    domain_signals: list[ExternalSignal] = []
+    errors: list[str] = []
 
     try:
         resp = session.get(
@@ -91,49 +149,70 @@ def collect_hacker_news(
             params={
                 "tags": "story",
                 "numericFilters": f"created_at_i>{cutoff_unix},points>={min_points}",
-                "hitsPerPage": min(100, max(10, max_items)),
+                "hitsPerPage": min(100, max(20, max_items)),
             },
             timeout=15,
         )
         if resp.status_code != 200:
             msg = f"HTTP {resp.status_code}: {resp.text[:160]}"
             log.warning("HN Algolia collector failed: %s", msg)
-            return [], CollectorStatus("hacker_news", True, "error", 0, msg)
-
-        signals: list[ExternalSignal] = []
-        for hit in resp.json().get("hits", []):
-            title = str(hit.get("title") or "").strip()
-            raw_url = str(hit.get("url") or f"https://news.ycombinator.com/item?id={hit.get('objectID')}").strip()
-            url = canonicalize_url(raw_url)
-            if not title or not url:
-                continue
-            pub_dt = _parse_dt_utc(hit.get("created_at_i") or hit.get("created_at"), now)
-            age_h = max(1.0, (now - pub_dt).total_seconds() / 3600.0)
-            points = float(hit.get("points") or 0.0)
-            comments = float(hit.get("num_comments") or 0.0)
-            signals.append(
-                ExternalSignal(
-                    signal_id=_make_signal_id("hacker_news", url),
-                    platform="hacker_news",
-                    source_name="Hacker News",
-                    url=url,
-                    title=title,
-                    summary=str(hit.get("story_text") or "")[:1000],
-                    published_at_utc=pub_dt.isoformat(),
-                    fetched_at_utc=now_iso,
-                    score=points,
-                    comments=comments,
-                    age_hours=age_h,
-                )
-            )
-
-        # Rank by real engagement rate per hour
-        signals.sort(key=lambda s: (s.score + 2.0 * s.comments) / s.age_hours, reverse=True)
-        signals = signals[:max_items]
-        return signals, CollectorStatus("hacker_news", True, "ok", len(signals))
+            errors.append(msg)
+            if resp.status_code in (401, 403, 429):
+                return [], CollectorStatus("hacker_news", True, "error", 0, msg)
+        else:
+            general_signals = _parse_hn_hits(resp.json().get("hits", []), seen_urls, now, now_iso)
     except Exception as exc:
         log.warning("HN Algolia collector exception: %s", exc)
         return [], CollectorStatus("hacker_news", True, "error", 0, repr(exc))
+
+    # Domain-targeted single-term queries capture emerging vertical stories before frontpage saturation
+    clean_queries = [q.strip() for q in (domain_queries or []) if q and q.strip()]
+    for term in clean_queries:
+        try:
+            resp = session.get(
+                "https://hn.algolia.com/api/v1/search_by_date",
+                params={
+                    "query": term,
+                    "tags": "story",
+                    "numericFilters": f"created_at_i>{cutoff_unix},points>={domain_min_points}",
+                    "hitsPerPage": 10,
+                },
+                timeout=12,
+            )
+            if resp.status_code != 200:
+                log.warning("HN Algolia domain query '%s' returned HTTP %s", term, resp.status_code)
+                if resp.status_code in (401, 403, 429):
+                    break
+                continue
+            domain_signals.extend(
+                _parse_hn_hits(resp.json().get("hits", []), seen_urls, now, now_iso, tag_hint=term.lower())
+            )
+        except Exception as exc:
+            log.warning("HN Algolia domain query '%s' exception: %s", term, exc)
+
+    vel_key = lambda s: (s.score + 2.0 * s.comments) / s.age_hours
+    general_signals.sort(key=vel_key, reverse=True)
+    domain_signals.sort(key=vel_key, reverse=True)
+
+    # Reserve slots for domain-targeted stories so general HN frontpage items cannot crowd them out
+    if domain_signals:
+        domain_budget = min(len(domain_signals), max(10, max_items // 2))
+        general_budget = max(0, max_items - domain_budget)
+        signals = domain_signals[:domain_budget] + general_signals[:general_budget]
+        if len(signals) < max_items:
+            remaining = max_items - len(signals)
+            signals.extend(domain_signals[domain_budget : domain_budget + remaining])
+    else:
+        signals = general_signals[:max_items]
+
+    signals.sort(key=vel_key, reverse=True)
+    signals = signals[:max_items]
+
+    status = "ok" if signals or not errors else "error"
+    detail = "; ".join(errors[:2]) if errors else (
+        f"general={len(general_signals)}, domain={len(domain_signals)}" if clean_queries else ""
+    )
+    return signals, CollectorStatus("hacker_news", True, status, len(signals), detail)
 
 
 def collect_github_velocity(
@@ -573,11 +652,18 @@ def collect_all_external_signals(
     statuses: list[CollectorStatus] = []
 
     if _env_bool("ENABLE_HN_COLLECTOR", True):
+        raw_hn_domain = os.getenv("HN_DOMAIN_QUERIES")
+        if raw_hn_domain is None:
+            hn_domain_queries = list(DEFAULT_HN_DOMAIN_QUERIES)
+        else:
+            hn_domain_queries = [q.strip() for q in raw_hn_domain.split(",") if q.strip()]
         sigs, st = collect_hacker_news(
             session=http,
             lookback_hours=lookback_hours,
             min_points=int(os.getenv("HN_MIN_POINTS", "20")),
-            max_items=int(os.getenv("HN_MAX_ITEMS", "40")),
+            max_items=int(os.getenv("HN_MAX_ITEMS", "60")),
+            domain_queries=hn_domain_queries,
+            domain_min_points=int(os.getenv("HN_DOMAIN_MIN_POINTS", "5")),
         )
         all_signals.extend(sigs)
         statuses.append(st)

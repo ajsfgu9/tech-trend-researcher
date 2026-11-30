@@ -46,6 +46,20 @@ class BotDBItem:
         ]
         return " ".join(p.strip() for p in parts if p and p.strip())
 
+    def match_text(self) -> str:
+        """Compact entity/technology representation for cross-source similarity matching.
+
+        Omits verbose editorial thesis/summary boilerplate so dense vectors and
+        lexical overlap stay anchored on concrete entities, technologies, and bottlenecks.
+        """
+        parts = [
+            self.title,
+            self.specific_tech,
+            self.bottleneck_addressed,
+            self.domain,
+        ]
+        return " ".join(p.strip() for p in parts if p and p.strip())
+
 
 @dataclass
 class ExternalSignal:
@@ -74,6 +88,10 @@ class ExternalSignal:
     def semantic_text(self) -> str:
         tags_str = " ".join(self.tags)
         return f"{self.title} {tags_str} {self.summary[:500]}".strip()
+
+    def match_text(self) -> str:
+        tags_str = " ".join(self.tags)
+        return f"{self.title} {tags_str} {self.summary[:220]}".strip()
 
 
 @dataclass
@@ -110,6 +128,14 @@ class ExternalTrendCluster:
 
     def semantic_text(self) -> str:
         parts = [self.label] + [s.semantic_text() for s in self.signals[:6]]
+        return " ".join(p for p in parts if p)
+
+    def match_text(self) -> str:
+        """Compact cluster text focused on titles, tags, and top distinctive terms."""
+        parts = [self.label]
+        if self.top_terms:
+            parts.append(" ".join(self.top_terms))
+        parts.extend(s.match_text() for s in self.signals[:5])
         return " ".join(p for p in parts if p)
 
     def to_dict(self) -> dict[str, Any]:
@@ -154,7 +180,7 @@ class ExternalTrendCluster:
 
 @dataclass
 class DBViralMatch:
-    """Verified match connecting an upstream bot DB item to a live external trend cluster."""
+    """Track 2A: Verified direct or adjacent match connecting a bot DB item to a live external trend."""
 
     bot_name: str
     db_item_id: int
@@ -178,11 +204,40 @@ class DBViralMatch:
     lexical_overlap: float
     similarity_backend: str
     shared_terms: list[str]
+    match_type: str = "direct"  # direct | adjacent
     llm_verified: bool | None = None
     llm_rationale: str = ""
     llm_x_hook: str = ""
+    llm_sniper_reply: str = ""
     llm_reply_prompt: str = ""
     llm_visual_idea: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class PreViralPick:
+    """Track 2B: Fresh high-conviction bot DB item scored directly for pre-viral X/Twitter potential."""
+
+    bot_name: str
+    db_item_id: int
+    composite_id: str
+    title: str
+    url: str
+    source: str
+    domain: str
+    published_at: str
+    db_relevance_score: float
+    specific_tech: str
+    bottleneck_addressed: str
+    x_virality_score: float
+    virality_drivers: list[str] = field(default_factory=list)
+    scoring_mode: str = "deterministic"  # llm | deterministic
+    x_hook: str = ""
+    sniper_reply_angle: str = ""
+    reply_prompt: str = ""
+    visual_idea: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -1,16 +1,16 @@
 # Tech Trend Researcher
 
-Multi-database trend researcher and cross-matcher built to pair with your three intelligence bots:
+Multi-database trend researcher, cross-matcher, and pre-viral X/Twitter intelligence engine built to pair with your three upstream bots:
 
 1. **`jijiji88888/ai-hardware-bot`** (`agi_hardware_trends.db` / `agi_hardware_trends2.db`)
 2. **`ajsfgu9/frontier-deeptech-bot`** (`frontier_deeptech_trends.db`)
-3. **`ajsfgu9/ai-software-stack-quantum-bot`** (`ai_stack_quantum_trends.db`)
+3. **`ajsfgu9/ai-software-stack-quantum-bot`** (`ai_stack_trends.db`)
 
-## Architecture (Zero Circular Leakage)
+## Architecture (Zero Circular Leakage + First-Mover X Coverage)
 
 1. **Strictly External Live Trend Collectors (`src/external_collectors.py`)**:
    - Collects **only external** live developer/tech momentum — never mixes your internal bot databases into trend discovery:
-     - **Hacker News (Algolia `search_by_date`)**: Time-windowed (`created_at_i`) fresh stories with points/hour and comments/hour velocity.
+     - **Hacker News (Algolia `search_by_date`)**: Combines general surging stories with single-term domain-targeted queries (`HN_DOMAIN_QUERIES`, `HN_DOMAIN_MIN_POINTS=5`) so vertical semiconductor/AI/deep-tech discussions are captured before frontpage saturation.
      - **GitHub Velocity (`search/repositories`)**: Recently created high-traction repos (`created:>14d`) with snapshot-to-snapshot star deltas tracked in SQLite (supports optional `GITHUB_TOKEN`).
      - **Hugging Face Daily Papers (`/api/daily_papers`)**: Live AI/ML/systems paper upvotes and discussions.
      - **Lobste.rs (`/hottest.json`)**: High-signal engineering and systems discussions.
@@ -18,15 +18,15 @@ Multi-database trend researcher and cross-matcher built to pair with your three 
 2. **Read-Only Multi-DB Bridge (`src/db_bridge.py`)**:
    - Reads all 3 bot SQLite databases across schema variants (`hardware_domain`/`stack_layer`, `ai_revolution_thesis`/`ai_stack_thesis`).
    - Works directly with the 3 bots' existing **Docker named volumes** mounted `:ro` — you do **not** need to convert the 3 bots to bind mounts. When a `:ro` mount or cross-UID permission blocks SQLite WAL `-shm` writes, `db_bridge.py` automatically snapshots `.db` + `.db-wal` into a private `/tmp` directory with retry logic so the bot volumes are never touched.
-3. **Honest Similarity & Dynamic Clustering (`src/similarity.py`, `src/trend_detector.py`)**:
-   - Uses **Gemini Embedding API** (`gemini-embedding-001`, cached in SQLite) when `ENABLE_SEMANTIC_EMBEDDINGS=true` and `GEMINI_API_KEY` is set, with transparent fallback to real corpus **TF-IDF + BM25** (reported explicitly via `similarity_backend`).
-   - Clusters external signals dynamically by cosine similarity (no hardcoded 10-bucket semiconductor taxonomy).
-   - Tracks real append-only engagement snapshots in SQLite (`signal_snapshots`) and only computes z-scores once a platform has real baseline history (`>= 10` observations).
-4. **Dual-Provider LLM Verification & Hooks (`src/llm_client.py`, `src/matcher.py`)**:
-   - Matches the exact `.env` contract of all 3 bots: `LLM_PROVIDER` (`openrouter` | `gemini` | `none`), `LLM_FALLBACK_PROVIDER`, `OPENROUTER_MODEL`, and `GEMINI_MODEL=gemini-3.5-flash-lite` using `x-goog-api-key` header auth (never URL query params).
-   - Cross-compares your 3 bots' DB items strictly against external trends (`Output 1` -> `Output 2`) and uses the LLM to verify matches and generate domain-appropriate angles/hooks.
+3. **Platform-Normalized Velocity & Focused Similarity (`src/similarity.py`, `src/trend_detector.py`)**:
+   - Normalizes engagement velocity **within each platform** (percentile rank blend) so top Hugging Face Daily Papers and Lobste.rs threads compete fairly against raw HN/GitHub scales.
+   - Keeps a wider external cluster pool (`MATCH_TOP_N_TRENDS=60`) for DB matching while displaying the top `TOP_N_TRENDS=12` in Output 1.
+   - Uses **Gemini Embedding API** (`gemini-embedding-001`, cached in SQLite) or real corpus **TF-IDF + overlap coefficient** over focused entity/tech `match_text()` representations (without thesis boilerplate dilution).
+4. **Two-Track Output 2 (`src/matcher.py`, `src/llm_client.py`)**:
+   - **Track 2A (Trend-Jacking Matches — Direct + Adjacent)**: Cross-compares all 3 bot DBs strictly against external trends (`Output 1` -> `Output 2A`), letting the LLM verify both direct and second-order/adjacent causal links and draft contrarian root hooks + sniper reply/quote-tweet angles (zero external URLs in root posts).
+   - **Track 2B (Pre-Viral Standalone X Picks)**: Scores fresh, high-relevance DB items (`<=72h`, `relevance >= 7.5`) in one batched LLM call on flagship entity tie-in, concrete shock numbers, contrarian/bottleneck tension, and visualizability — capturing first-mover X stories **before** HN or GitHub picks them up.
 5. **Resilient Daemon & HTML-Escaped Telegram Delivery (`src/autonomous_daemon.py`, `src/telegram_notifier.py`)**:
-   - Watches all 3 bot DBs via lightweight `os.stat()` pre-checks before reading SQLite watermarks, isolates exceptions per cycle, handles `SIGTERM`/`SIGINT`, and sends HTML-escaped Telegram digests + JSON/Markdown attachments.
+   - Watches all 3 bot DBs via lightweight `os.stat()` pre-checks before reading SQLite watermarks, isolates exceptions per cycle, handles `SIGTERM`/`SIGINT`, and sends HTML-escaped Telegram digests (Part 1 + Part 2A + Part 2B) + JSON/Markdown attachments.
 
 ## Docker Deployment (Alongside Your 3 Existing Bots)
 

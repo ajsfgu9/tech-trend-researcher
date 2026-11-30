@@ -1,9 +1,10 @@
-"""External trend detection using real snapshot velocity and dynamic similarity clustering.
+"""External trend detection using platform-normalized velocity and dynamic similarity clustering.
 
 Key guarantees:
 - Operates STRICTLY on external signals (never on upstream bot DB rows).
-- Computes real age-normalized engagement rates and real snapshot-to-snapshot
-  engagement deltas from `StateStore`.
+- Computes real age-normalized engagement rates, per-platform percentile velocity
+  ranks (so lower-volume specialist platforms like HF Daily Papers compete fairly
+  against HN/GitHub), and real snapshot-to-snapshot engagement deltas from `StateStore`.
 - Computes z-scores ONLY when `StateStore` has >= 10 real historical snapshots
   for that platform (no fabricated history arrays).
 - Clusters related signals dynamically via cosine similarity (no hardcoded 10-bucket taxonomy).
@@ -13,7 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
 import numpy as np
@@ -80,13 +81,29 @@ def detect_external_trends(
     state_store: StateStore,
     embedding_engine: EmbeddingEngine | None = None,
     similarity_threshold: float = 0.28,
-    top_n: int = 12,
+    top_n: int | None = 12,
 ) -> list[ExternalTrendCluster]:
-    """Enrich external signals with real velocity, cluster dynamically, and rank."""
+    """Enrich external signals with platform-normalized velocity, cluster dynamically, and rank."""
     if not signals:
         return []
 
     enrich_signal_velocities(signals, state_store)
+
+    # Compute within-platform percentile ranks (0.0 -> 1.0) so top HF Daily Papers or
+    # Lobste.rs threads are not systematically drowned out by raw HN/GitHub scale.
+    by_platform: dict[str, list[ExternalSignal]] = defaultdict(list)
+    for sig in signals:
+        by_platform[sig.platform].append(sig)
+
+    platform_pct: dict[str, float] = {}
+    platform_sizes: dict[str, int] = {}
+    for plat, plat_sigs in by_platform.items():
+        ordered = sorted(plat_sigs, key=lambda s: s.engagement_rate_per_hour)
+        n = len(ordered)
+        platform_sizes[plat] = n
+        denom = max(1, n - 1)
+        for rank, s in enumerate(ordered):
+            platform_pct[s.signal_id] = (rank / denom) if n > 1 else 0.5
 
     texts = [s.semantic_text() for s in signals]
     tfidf_mat, idf, _ = compute_tfidf_matrix(texts)
@@ -105,11 +122,12 @@ def detect_external_trends(
         eff_threshold = similarity_threshold
         backend = "tfidf_bm25"
 
-    # Greedy single-pass clustering ordered by engagement velocity (avoids chaining unrelated nodes)
+    # Greedy single-pass clustering ordered by platform-normalized momentum & velocity
     order = sorted(
         range(len(signals)),
         key=lambda i: (
             signals[i].delta_rate_per_hour or 0.0,
+            platform_pct.get(signals[i].signal_id, 0.5),
             signals[i].engagement_rate_per_hour,
             signals[i].engagement_total,
         ),
@@ -159,11 +177,22 @@ def detect_external_trends(
         )[:8]
 
         # Transparent, interpretable 0-100 ranking score:
-        # 1. Age-normalized engagement velocity (log-scaled)
+        # 1. Platform-normalized engagement velocity (percentile rank + log rate blend)
         # 2. Cross-platform corroboration bonus
         # 3. Cluster size corroboration bonus
         # 4. Observed delta acceleration / baseline z-score bonus (only when real data exists)
-        velocity_pts = min(45.0, 12.0 * math.log1p(max_rate))
+        best_vel_pts = 0.0
+        for s in member_sigs:
+            if platform_sizes.get(s.platform, 0) >= 3:
+                pts = 32.0 * platform_pct.get(s.signal_id, 0.5) + min(
+                    13.0, 3.5 * math.log1p(s.engagement_rate_per_hour)
+                )
+            else:
+                pts = min(45.0, 12.0 * math.log1p(s.engagement_rate_per_hour))
+            if pts > best_vel_pts:
+                best_vel_pts = pts
+        velocity_pts = min(45.0, best_vel_pts)
+
         platform_pts = min(25.0, 12.5 * (len(platforms) - 1))
         volume_pts = min(15.0, 5.0 * math.log1p(len(member_sigs)))
         accel_pts = 0.0
@@ -195,4 +224,4 @@ def detect_external_trends(
         key=lambda c: (c.trend_score, len(c.platforms), c.max_engagement_rate_per_hour),
         reverse=True,
     )
-    return clusters[:top_n]
+    return clusters if top_n is None else clusters[:top_n]

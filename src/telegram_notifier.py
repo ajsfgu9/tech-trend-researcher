@@ -22,7 +22,7 @@ def _esc(value: Any) -> str:
 
 
 def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "scheduled") -> str:
-    """Format the two-part trend & multi-DB match report as valid Telegram HTML."""
+    """Format the two-part trend, Track 2A match, and Track 2B pre-viral report as valid Telegram HTML."""
     gen_at = _esc(payload.get("generated_at_utc", datetime.now(timezone.utc).isoformat()))
     out1 = payload.get("output_1_external_trends", [])
     out2 = payload.get("output_2_database_viral_matches", {})
@@ -84,7 +84,7 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
     lines.extend(
         [
             "━━━━━━━━━━━━━━━━━━━━",
-            "🧬 <b>PART 2: BOT DATABASE MATCHES (3 DBs vs EXTERNAL)</b>",
+            "🧬 <b>PART 2A: TREND-JACKING DB MATCHES (3 DBs vs EXTERNAL)</b>",
             "━━━━━━━━━━━━━━━━━━━━",
             f"• <b>Status:</b> <b>{_esc(out2.get('has_viral_db_matches', 'NO'))}</b>",
             f"• <b>Summary:</b> {_esc(out2.get('summary', ''))}",
@@ -101,8 +101,9 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
                 if url.startswith(("http://", "https://"))
                 else title
             )
+            mtype = str(m.get("match_type") or "direct").upper()
             lines.append(
-                f"🎯 <b>[{_esc(m.get('bot_name'))} #{m.get('db_item_id')}] {title_link}</b>\n"
+                f"🎯 <b>[{_esc(m.get('bot_name'))} #{m.get('db_item_id')} | {_esc(mtype)}] {title_link}</b>\n"
                 f"• Domain: <code>{_esc(m.get('domain') or '-')}</code> | "
                 f"DB Rel: <code>{m.get('db_relevance_score', 0):.1f}</code> | "
                 f"Match: <code>{m.get('combined_match_score', 0):.1f}%</code>\n"
@@ -111,7 +112,47 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
             if m.get("llm_rationale"):
                 lines.append(f"• Link: {_esc(str(m['llm_rationale'])[:180])}")
             if m.get("llm_x_hook"):
-                lines.append(f"• Hook: <i>{_esc(str(m['llm_x_hook'])[:220])}</i>")
+                lines.append(f"• X Hook: <i>{_esc(str(m['llm_x_hook'])[:240])}</i>")
+            if m.get("llm_sniper_reply"):
+                lines.append(f"• Sniper Reply: <i>{_esc(str(m['llm_sniper_reply'])[:220])}</i>")
+            if m.get("llm_visual_idea"):
+                lines.append(f"• Visual: {_esc(str(m['llm_visual_idea'])[:150])}")
+            lines.append("")
+
+    previral_picks = out2.get("previral_standalone_picks") or []
+    lines.extend(
+        [
+            "━━━━━━━━━━━━━━━━━━━━",
+            "⚡ <b>PART 2B: PRE-VIRAL STANDALONE X PICKS (FIRST-MOVER)</b>",
+            "━━━━━━━━━━━━━━━━━━━━",
+        ]
+    )
+    if not previral_picks:
+        lines.append("<i>No fresh standalone pre-viral DB picks above threshold in this window.</i>")
+    else:
+        for p in previral_picks[:4]:
+            url = str(p.get("url") or "")
+            title = _esc(str(p.get("title") or "")[:95])
+            title_link = (
+                f'<a href="{html.escape(url, quote=True)}">{title}</a>'
+                if url.startswith(("http://", "https://"))
+                else title
+            )
+            drivers = ", ".join(p.get("virality_drivers") or [])[:140]
+            lines.append(
+                f"🚀 <b>[{_esc(p.get('bot_name'))} #{p.get('db_item_id')}] {title_link}</b>\n"
+                f"• X Virality: <code>{p.get('x_virality_score', 0):.1f}/100</code> | "
+                f"DB Rel: <code>{p.get('db_relevance_score', 0):.1f}</code> | "
+                f"Mode: <code>{_esc(p.get('scoring_mode') or 'deterministic')}</code>"
+            )
+            if drivers:
+                lines.append(f"• Drivers: {_esc(drivers)}")
+            if p.get("x_hook"):
+                lines.append(f"• X Hook: <i>{_esc(str(p['x_hook'])[:240])}</i>")
+            if p.get("sniper_reply_angle"):
+                lines.append(f"• Sniper Reply: <i>{_esc(str(p['sniper_reply_angle'])[:220])}</i>")
+            if p.get("visual_idea"):
+                lines.append(f"• Visual: {_esc(str(p['visual_idea'])[:150])}")
             lines.append("")
 
     return "\n".join(lines).strip()
@@ -189,8 +230,8 @@ def send_telegram_document(
     try:
         resp = http.post(
             api_url,
-            data={"chat_id": chat_id, "caption": caption[:1024]},
-            files={"document": (filename, bio, "application/octet-stream")},
+            data={"chat_id": chat_id, "caption": caption[:1000]},
+            files={"document": (filename, bio)},
             timeout=30,
         )
         if not resp.ok:
@@ -198,7 +239,7 @@ def send_telegram_document(
             return False
         return True
     except Exception as exc:
-        log.warning("Telegram sendDocument failed for %s: %s", filename, exc)
+        log.warning("Telegram sendDocument failed (%s): %s", filename, exc)
         return False
 
 
