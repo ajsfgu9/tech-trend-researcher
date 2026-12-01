@@ -20,7 +20,12 @@ from datetime import datetime, timezone
 import numpy as np
 
 from src.models import ExternalSignal, ExternalTrendCluster
-from src.similarity import EmbeddingEngine, compute_tfidf_matrix, tokenize_technical
+from src.similarity import (
+    EmbeddingEngine,
+    compute_tfidf_sparse,
+    sparse_cosine_similarity_matrix,
+    tokenize_technical,
+)
 from src.state_store import StateStore
 
 
@@ -106,7 +111,7 @@ def detect_external_trends(
             platform_pct[s.signal_id] = (rank / denom) if n > 1 else 0.5
 
     texts = [s.semantic_text() for s in signals]
-    tfidf_mat, idf, _ = compute_tfidf_matrix(texts)
+    tfidf_sparse, idf, _ = compute_tfidf_sparse(texts)
 
     dense_mat: np.ndarray | None = None
     backend = "tfidf_bm25"
@@ -118,7 +123,7 @@ def detect_external_trends(
         sim_matrix = np.clip(dense_mat @ dense_mat.T, 0.0, 1.0)
         eff_threshold = max(0.72, similarity_threshold)
     else:
-        sim_matrix = np.clip(tfidf_mat @ tfidf_mat.T, 0.0, 1.0) if tfidf_mat.size else np.eye(len(signals))
+        sim_matrix = sparse_cosine_similarity_matrix(tfidf_sparse, tfidf_sparse)
         eff_threshold = similarity_threshold
         backend = "tfidf_bm25"
 

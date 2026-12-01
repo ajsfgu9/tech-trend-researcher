@@ -11,6 +11,9 @@ Security & reliability:
 - Supports configurable `OPENROUTER_MODEL` and `GEMINI_MODEL` (default `gemini-3.5-flash-lite`).
 - Retries transient 429/5xx failures with exponential backoff and fails over to
   `LLM_FALLBACK_PROVIDER` if configured.
+- Trips a per-provider circuit breaker on non-retryable auth/billing errors
+  (HTTP 401/402/403) so an expired API key fails fast once instead of spamming
+  dozens of doomed requests every pipeline cycle.
 """
 
 from __future__ import annotations
@@ -29,6 +32,8 @@ from src.models import BotDBItem, ExternalTrendCluster
 log = logging.getLogger(__name__)
 
 SUPPORTED_LLM_PROVIDERS = {"openrouter", "gemini", "none"}
+AUTH_FAILURE_STATUS_CODES = frozenset({401, 402, 403})
+DEFAULT_AUTH_COOLDOWN_SECONDS = 3600.0
 
 
 def normalize_provider(name: str | None) -> str:
@@ -65,7 +70,7 @@ def parse_llm_json(text: str, provider_name: str = "LLM") -> dict[str, Any]:
 
 
 class DualLLMClient:
-    """OpenRouter + Official Gemini API JSON client with configurable failover."""
+    """OpenRouter + Official Gemini API JSON client with configurable failover and auth circuit breaker."""
 
     def __init__(
         self,
@@ -77,6 +82,7 @@ class DualLLMClient:
         gemini_model: str | None = None,
         session: requests.Session | None = None,
         max_retries: int = 3,
+        auth_cooldown_seconds: float | None = None,
     ) -> None:
         raw_primary = provider if provider is not None else os.getenv("LLM_PROVIDER", "openrouter")
         raw_fallback = (
@@ -109,6 +115,16 @@ class DualLLMClient:
         self.session = session or build_http_session(total_retries=1)
         self.max_retries = max(1, int(max_retries))
 
+        raw_cooldown = (
+            auth_cooldown_seconds
+            if auth_cooldown_seconds is not None
+            else float(os.getenv("LLM_AUTH_COOLDOWN_SECONDS", str(int(DEFAULT_AUTH_COOLDOWN_SECONDS))))
+        )
+        self.auth_cooldown_seconds = max(0.0, float(raw_cooldown))
+        self._provider_disabled_until: dict[str, float] = {}
+        self._provider_disabled_reason: dict[str, str] = {}
+        self._warned_missing_key: set[str] = set()
+
     def provider_chain(self) -> list[str]:
         if self.primary == "none":
             return []
@@ -117,19 +133,76 @@ class DualLLMClient:
             chain.append(self.fallback)
         return chain
 
+    def _has_api_key(self, provider: str) -> bool:
+        if provider == "openrouter":
+            return bool(self.openrouter_api_key)
+        if provider == "gemini":
+            return bool(self.gemini_api_key)
+        return False
+
+    def _trip_provider(self, provider: str, status_code: int, detail: str) -> None:
+        cooldown = self.auth_cooldown_seconds
+        self._provider_disabled_until[provider] = time.monotonic() + cooldown
+        self._provider_disabled_reason[provider] = f"HTTP {status_code}"
+        provider_title = "Gemini" if provider == "gemini" else "OpenRouter"
+        log.error(
+            "%s HTTP %s (non-retryable auth/billing failure): %s — disabling %s for %ds.",
+            provider_title,
+            status_code,
+            detail,
+            provider,
+            int(cooldown),
+        )
+
+    def _is_provider_disabled(self, provider: str) -> bool:
+        until = self._provider_disabled_until.get(provider)
+        if until is None:
+            return False
+        if time.monotonic() >= until:
+            self._provider_disabled_until.pop(provider, None)
+            self._provider_disabled_reason.pop(provider, None)
+            log.info("Auth cooldown expired for %s; re-enabling provider.", provider)
+            return False
+        return True
+
+    def available_providers(self) -> list[str]:
+        """Return configured providers that have credentials and are not tripped by auth failures."""
+        avail: list[str] = []
+        for prov in self.provider_chain():
+            if not self._has_api_key(prov):
+                if prov not in self._warned_missing_key:
+                    self._warned_missing_key.add(prov)
+                    env_name = "GEMINI_API_KEY" if prov == "gemini" else "OPENROUTER_API_KEY"
+                    log.warning("Missing %s; skipping %s calls.", env_name, prov)
+                continue
+            if self._is_provider_disabled(prov):
+                continue
+            avail.append(prov)
+        return avail
+
+    def has_available_provider(self) -> bool:
+        return bool(self.available_providers())
+
     def active_label(self) -> str:
         chain = self.provider_chain()
         if not chain:
             return "none (deterministic)"
-        labels = [
-            f"Gemini ({self.gemini_model})" if p == "gemini" else f"OpenRouter ({self.openrouter_model})"
-            for p in chain
-        ]
+        labels = []
+        for p in chain:
+            base = f"Gemini ({self.gemini_model})" if p == "gemini" else f"OpenRouter ({self.openrouter_model})"
+            if self._is_provider_disabled(p):
+                reason = self._provider_disabled_reason.get(p, "auth error")
+                base = f"{base} [disabled: {reason}]"
+            labels.append(base)
         return " -> fallback ".join(labels)
 
     def _call_openrouter(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | None:
         if not self.openrouter_api_key:
-            log.warning("Missing OPENROUTER_API_KEY; skipping OpenRouter call.")
+            if "openrouter" not in self._warned_missing_key:
+                self._warned_missing_key.add("openrouter")
+                log.warning("Missing OPENROUTER_API_KEY; skipping OpenRouter calls.")
+            return None
+        if self._is_provider_disabled("openrouter"):
             return None
 
         url = "https://openrouter.ai/api/v1/chat/completions"
@@ -153,6 +226,9 @@ class DualLLMClient:
                 if resp.status_code == 200:
                     text = resp.json().get("choices", [{}])[0].get("message", {}).get("content", "")
                     return parse_llm_json(text, provider_name="OpenRouter")
+                if resp.status_code in AUTH_FAILURE_STATUS_CODES:
+                    self._trip_provider("openrouter", resp.status_code, resp.text[:300])
+                    return None
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries - 1:
                     wait_s = 2 ** (attempt + 1)
                     log.warning("OpenRouter HTTP %s; retrying in %ss.", resp.status_code, wait_s)
@@ -170,7 +246,11 @@ class DualLLMClient:
 
     def _call_gemini(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | None:
         if not self.gemini_api_key:
-            log.warning("Missing GEMINI_API_KEY; skipping Gemini call.")
+            if "gemini" not in self._warned_missing_key:
+                self._warned_missing_key.add("gemini")
+                log.warning("Missing GEMINI_API_KEY; skipping Gemini calls.")
+            return None
+        if self._is_provider_disabled("gemini"):
             return None
 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model}:generateContent"
@@ -203,6 +283,9 @@ class DualLLMClient:
                         str(p.get("text") or "") for p in parts if isinstance(p, dict)
                     )
                     return parse_llm_json(text, provider_name="Gemini")
+                if resp.status_code in AUTH_FAILURE_STATUS_CODES:
+                    self._trip_provider("gemini", resp.status_code, resp.text[:300])
+                    return None
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries - 1:
                     wait_s = 2 ** (attempt + 1)
                     log.warning("Gemini HTTP %s; retrying in %ss.", resp.status_code, wait_s)
@@ -219,7 +302,7 @@ class DualLLMClient:
         return None
 
     def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | None:
-        chain = self.provider_chain()
+        chain = self.available_providers()
         for idx, prov in enumerate(chain):
             if idx > 0:
                 log.warning("Primary LLM failed; failing over to %s.", prov)
@@ -243,6 +326,14 @@ class DualLLMClient:
                 ),
                 "core_debate": "",
                 "editorial_priority": "HIGH" if cluster.trend_score >= 65 else ("MEDIUM" if cluster.trend_score >= 40 else "LOW"),
+            }
+
+        if not self.has_available_provider():
+            return {
+                "mode": "fallback_deterministic",
+                "summary": f"Active across {', '.join(cluster.platforms)} ({len(cluster.signals)} signal(s)).",
+                "core_debate": "",
+                "editorial_priority": "MEDIUM",
             }
 
         items_text = "\n".join(
@@ -286,6 +377,17 @@ class DualLLMClient:
                 "is_true_match": None,
                 "match_type": "direct",
                 "rationale": "",
+                "x_hook": "",
+                "sniper_reply_angle": "",
+                "reply_prompt": "",
+                "visual_idea": "",
+            }
+
+        if not self.has_available_provider():
+            return {
+                "is_true_match": None,
+                "match_type": "direct",
+                "rationale": "LLM verification unavailable; kept based on similarity threshold.",
                 "x_hook": "",
                 "sniper_reply_angle": "",
                 "reply_prompt": "",
@@ -362,7 +464,7 @@ class DualLLMClient:
         Runs in a single batched LLM call so stories discovered early by your 3 bots
         are surfaced BEFORE Hacker News or GitHub picks them up.
         """
-        if not db_items or not self.provider_chain() or max_picks <= 0:
+        if not db_items or not self.has_available_provider() or max_picks <= 0:
             return []
 
         shortlist = db_items[:15]
