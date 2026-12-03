@@ -478,13 +478,12 @@ class DualLLMClient:
     ) -> list[dict[str, Any]]:
         """Score strictly fresh DB items for standalone X/Twitter pre-viral breakout potential.
 
-        Calibrated to X's open-sourced 2026 Phoenix ranking code (`xai-org/x-algorithm`):
-        - Reply & Quote-Tweet Polarity (0-30): models Phoenix reply (+5, +20 mutual) & quote (+5)
-        - Copy-Link / DM Share Density (0-25): models Phoenix share_via_copy_link (+20) & share_via_dm (+5)
-        - Out-of-Network X Liquidity Bridge (0-20): SimClusters / Phoenix retrieval on $NVDA/$TSM/flagship entities
-        - Pre-Viral Timing & Info Asymmetry (0-15): primary research/supply-chain edge; hard-reject PR fluff
-          that triggers `not_interested` (-53.07) / `mute` (-58.8)
-        - Full-Read Dwell & Native Visual Potential (0-10): chart/table/die-shot; ZERO root URL
+        Calibrated to X's 2026 Phoenix (`xai-org/x-algorithm`) ranking mechanics:
+        - Reply, Quote & Mutual-Reply Polarity (0-30, models Phoenix reply/QT/mutual-follow reply multipliers)
+        - Copy-Link & DM-Share Reference Density (0-25, models Phoenix `share_via_copy_link` ~28x & `share_via_dm`)
+        - Out-of-Network X Liquidity Bridge (0-20, links niche mechanisms to $NVDA/$TSM/flagship debates)
+        - Pre-Viral Timing & Info Asymmetry (0-15, rewards primary papers/supply-chain edge over PR fluff)
+        - Native Visual & Dwell Potential (0-10, chart/table/die-shot; ZERO root URL)
         """
         if not db_items or not self.has_available_provider() or max_picks <= 0:
             return []
@@ -522,23 +521,22 @@ class DualLLMClient:
             "You are a ruthless X/Twitter (FinTwit + AI/Semiconductor Engineering Twitter) growth "
             "strategist hunting PRE-VIRAL breakthroughs from private research databases BEFORE "
             "mainstream X accounts or Hacker News catch on.\n"
-            "Score each candidate 0-100 using X's actual 2026 Phoenix ranking weights (`xai-org/x-algorithm`):\n"
-            "1. Reply & Quote-Tweet Polarity (0-30): Will engineers/traders argue or quote-tweet it? "
-            "(Phoenix weights replies +5, mutual-follow replies +20, quotes +5 vs like +0.708.)\n"
-            "2. Copy-Link & DM Share Density (0-25): Hard numbers, yield/latency/cost deltas, "
-            "or physical limits people copy-link (+20 weight) or DM (+5 weight) to colleagues.\n"
+            "Score each candidate 0-100 using X's 2026 Phoenix (`xai-org/x-algorithm`) ranking mechanics:\n"
+            "1. Reply, Quote & Mutual-Reply Polarity (0-30): Will engineers/traders reply and quote-tweet "
+            "with strong takes? (Phoenix heavily weights replies, quotes, and mutual-follow replies over likes.)\n"
+            "2. Copy-Link & DM-Share Reference Density (0-25): Hard numbers, yield/latency/cost deltas, "
+            "or physical limits people copy-link (~28x a like in Phoenix) and paste into Slack/Discord/DMs.\n"
             "3. Out-of-Network X Liquidity Bridge (0-20): Connects a niche mechanism to high-liquidity "
             "X tickers/entities ($NVDA, $TSM, $ASML, $AMD, $AVGO, $MU, OpenAI, Anthropic, etc.).\n"
             "4. Pre-Viral Timing & Info Asymmetry (0-15): Primary research/supply-chain edge X hasn't "
-            "digested yet. HARD REJECT corporate PR, partnerships, incremental patch notes, or stale consensus "
-            "(anything that invites `not_interested` at -53.07 or `mute` at -58.8).\n"
-            "5. Full-Read Dwell & Native Visual Potential (0-10): Pairs cleanly with one cropped chart, "
-            "die-shot, or 3-row table so readers finish the post (Phoenix dwell + full-read retrieval).\n"
+            "digested yet. HARD REJECT corporate PR, partnerships, incremental patch notes, or stale consensus.\n"
+            "5. Native Visual & Dwell Potential (0-10): Pairs cleanly with one cropped chart, die-shot, "
+            "or 3-row table that holds dwell time.\n"
             "STRICT ANTI-SLOP RULES:\n"
             "- BANNED openers: 'Most people are watching...', 'Everyone is talking about...', "
             "'New paper shows...', 'In a groundbreaking...', 'Thread', hashtag/emoji spam.\n"
             "- Sound like a sharp semiconductor/AI systems insider dropping concrete stakes in <=240 chars.\n"
-            "- ZERO external URLs in x_hook (put source link in reply #1).\n"
+            "- ZERO external URLs in x_hook (links destroy X reach; link goes in reply #1).\n"
             "Return strict JSON only."
         )
         user_prompt = (
@@ -559,7 +557,7 @@ class DualLLMClient:
             '      "sniper_reply_angle": "<=220 char data-backed reply/QT to drop under a big active X thread",\n'
             '      "reply_prompt": "1 polarizing engineering/market question that forces replies",\n'
             '      "visual_idea": "1 specific native chart/table/die-shot crop to attach",\n'
-            '      "first_30m_playbook": "1 concise action plan for X\'s 2-hour cold-start window (original post + native visual, link in reply #1, engage mutual replies)"\n'
+            '      "first_30m_playbook": "1 concise action plan to clear X\'s early velocity window (native visual, link in reply #1, reply fast to pushbacks)"\n'
             "    }\n"
             "  ]\n"
             "}"

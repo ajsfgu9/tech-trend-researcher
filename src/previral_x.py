@@ -1,28 +1,24 @@
-"""Track 2B: X/Twitter-Specific Pre-Viral Detection Engine.
+"""Track 2B: X/Twitter-Specific Pre-Viral Detection Engine (Phoenix-Calibrated).
 
 Replaces naive keyword addition with an X-algorithm-native, multi-signal pre-viral
-engine calibrated to X's open-sourced 2026 Phoenix ranking code
-(`xai-org/x-algorithm`, `home-mixer/params/param.rs`) and operating strictly on
-fresh (<=72h fail-closed) upstream bot DB items:
+engine operating strictly on fresh (<=72h fail-closed) upstream bot DB items:
 
 1. Strict Fail-Closed 72h Freshness Gate (`src/time_utils.py`):
    - Parses RFC 2822 RSS dates, ISO-8601, scraped web strings, and Unix epochs.
    - Rejects stale published_at even when created_at is today, fails closed on
      unparseable timestamps, and catches stale URL dates stamped with utc_now().
 
-2. X 2026 Phoenix Expected Engagement Model (0-42 pts):
-   - Reply & Quote-Tweet Polarity (0-16): models Phoenix's reply (`+5`, `+20`
-     with mutual-follow boost) and quote (`+5`) weights (trade-offs, bottlenecks,
+2. X Phoenix (`xai-org/x-algorithm`) Expected Engagement Model (0-42 pts):
+   - Reply, Quote & Mutual-Reply Polarity (0-16): models X Phoenix's heavy reply,
+     quote-tweet, and mutual-follow reply multipliers (trade-offs, bottlenecks,
      yield cliffs, vs/replaces, margin shifts).
-   - Copy-Link / DM Share & Dwell Density (0-14): models Phoenix's top share
-     weights (`share_via_copy_link = +20`, `share_via_dm = +5`, `dwell = +0.05`
-     and full-read retrieval) driven by hard quantitative deltas, physical units,
-     and visualizable charts/tables people paste into group chats or DMs.
+   - Copy-Link / DM-Share Reference Density (0-14): models X Phoenix's top-weighted
+     `share_via_copy_link` (~28x a like) and `share_via_dm` + dwell-time signals
+     (hard quantitative deltas, ratios, physical/latency/cost units, visual charts).
    - Out-of-Network X Liquidity Bridge (0-12): maps deep-tech mechanisms onto
-     high-liquidity SimClusters / Phoenix retrieval entities & cashtags
-     (`$NVDA`, `$TSM`, `$ASML`, OpenAI, Anthropic, etc.).
+     high-liquidity X cashtags & communities ($NVDA, $TSM, $ASML, OpenAI, etc.).
    - Negative-Feedback / PR-Fluff Guard (up to -18): penalizes corporate PR fluff
-     that triggers Phoenix's `not_interested` (`-53.07`) / `mute` (`-58.8`) suppression.
+     that triggers X's `not_interested` / mute / scroll-past suppression.
 
 3. Quantitative Pre-Viral Alpha Signals (0-30 pts, zero extra external API calls):
    - Source Information Asymmetry (0-9): rewards primary engineering/preprints/releases
@@ -36,7 +32,8 @@ fresh (<=72h fail-closed) upstream bot DB items:
      already saturated externally.
 
 4. Steep X-Native Freshness Decay (0-18 pts) + Cooldown Rotation (`StateStore`):
-   - Continuous exponential half-life decay (H = 24h) across the 72h window.
+   - Continuous exponential half-life decay (H = 24h) aligned with X's 48h For-You
+     age filter across the strict 72h refresh window.
    - Rotates out items already surfaced within `cooldown_hours` whenever unseen fresh
      candidates exist, with graceful fallback if all fresh candidates were surfaced.
 
@@ -164,7 +161,7 @@ QUANT_BENCHMARK_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Debate & reply/quote polarity triggers (models Phoenix reply +5 / mutual +20 / quote +5)
+# Debate & reply/quote polarity triggers (models X Phoenix reply/quote/mutual-reply weights)
 REPLY_POLARITY_RE = re.compile(
     r"\b(?:"
     r"bottleneck|warpage|yield|cliff|shortage|ceiling|limit|limits|scrap|defect"
@@ -177,8 +174,8 @@ REPLY_POLARITY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Copy-link / DM share & full-read dwell structure markers (models copy_link +20, dm +5, dwell)
-SHARE_DWELL_VISUAL_RE = re.compile(
+# Copy-link / DM-share & visual-dwell structure markers (models Phoenix copy-link + dwell weights)
+SHARE_VISUAL_RE = re.compile(
     r"\b(?:"
     r"benchmark|benchmarks|architecture|ablation|comparison|table|curve|pareto"
     r"|scaling|die|interposer|substrate|breakdown|spec|specs|unit economics"
@@ -188,7 +185,7 @@ SHARE_DWELL_VISUAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Corporate PR fluff patterns that trigger Phoenix `not_interested` (-53.07) / `mute` (-58.8)
+# Corporate PR fluff patterns that trigger X's `not_interested` / scroll-past penalty
 PR_FLUFF_RE = re.compile(
     r"\b(?:"
     r"announces partnership|strategic partnership|joins board|board of directors"
@@ -424,7 +421,7 @@ def _score_candidate(
     low = text.lower()
     drivers: list[str] = []
 
-    # --- 1. X 2026 Phoenix Expected Engagement Utility (0-42 pts) ---
+    # --- 1. X Phoenix Expected Engagement Utility (0-42 pts) ---
     polarity_hits = list(dict.fromkeys(m.lower() for m in REPLY_POLARITY_RE.findall(text)))
     bottleneck_depth = 3.0 if len(item.bottleneck_addressed.strip()) >= 24 else 0.0
     reply_pts = min(16.0, (5.5 + 3.0 * (len(polarity_hits) - 1) if polarity_hits else 0.0) + bottleneck_depth)
@@ -432,12 +429,12 @@ def _score_candidate(
         drivers.append(f"Reply/QT polarity: {', '.join(polarity_hits[:2])}")
 
     metrics = list(dict.fromkeys(m.strip() for m in QUANT_BENCHMARK_RE.findall(text)))
-    visual_hits = list(dict.fromkeys(m.lower() for m in SHARE_DWELL_VISUAL_RE.findall(text)))
+    visual_hits = list(dict.fromkeys(m.lower() for m in SHARE_VISUAL_RE.findall(text)))
     metric_pts = min(10.0, 6.0 + 2.0 * (len(metrics) - 1)) if metrics else 0.0
     visual_pts = min(4.0, 2.0 * len(visual_hits)) if visual_hits else 0.0
-    share_dwell_pts = min(14.0, metric_pts + visual_pts)
+    share_density_pts = min(14.0, metric_pts + visual_pts)
     if metrics:
-        drivers.append(f"Copy-link/DM metric: {', '.join(metrics[:2])}")
+        drivers.append(f"Copy-link metric: {', '.join(metrics[:2])}")
 
     entities, cashtags = _extract_entities_and_cashtags(low)
     bridge_pts = 0.0
@@ -453,7 +450,7 @@ def _score_candidate(
     if not metrics and not polarity_hits:
         fluff_penalty = min(18.0, fluff_penalty + 6.0)
 
-    x_algo_utility = max(0.0, reply_pts + share_dwell_pts + bridge_pts - fluff_penalty)
+    x_algo_utility = max(0.0, reply_pts + share_density_pts + bridge_pts - fluff_penalty)
 
     # --- 2. Quantitative Pre-Viral Alpha (0-30 pts) ---
     asym_pts, asym_label = _score_source_asymmetry(item)
@@ -555,8 +552,8 @@ def _score_candidate(
     cand.archetype = archetype
     cand.recommended_format = rec_fmt
     cand.breakdown = {
-        "reply_quote_polarity": round(reply_pts, 1),
-        "copy_link_dm_dwell": round(share_dwell_pts, 1),
+        "reply_polarity": round(reply_pts, 1),
+        "copy_link_share_density": round(share_density_pts, 1),
         "x_liquidity_bridge": round(bridge_pts, 1),
         "pr_fluff_penalty": round(-fluff_penalty, 1),
         "source_asymmetry": round(asym_pts, 1),
@@ -646,8 +643,8 @@ def _build_deterministic_x_copy(cand: _FreshCandidate) -> dict[str, str]:
         else f"Crop the primary architecture/benchmark figure from {it.source} (put link in reply #1)."
     )
     playbook = (
-        "Post as an original with native chart/table and zero root URL (link in reply #1); "
-        "stay active during X's 2-hour cold-start window and engage mutual-follow replies to trigger Phoenix distribution."
+        "Post native chart/table with zero URL in root tweet; put source link in reply #1, space "
+        "posts apart for Phoenix Author Diversity, and reply to early pushbacks within 1-2h."
     )
     return {
         "x_hook": x_hook,
