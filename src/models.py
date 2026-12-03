@@ -125,6 +125,8 @@ class ExternalTrendCluster:
     top_terms: list[str] = field(default_factory=list)
     similarity_backend: str = "tfidf_bm25"
     llm_analysis: dict[str, Any] = field(default_factory=dict)
+    centroid_embedding: list[float] | None = field(default=None, repr=False)
+    centroid_backend: str = ""
 
     def semantic_text(self) -> str:
         parts = [self.label] + [s.semantic_text() for s in self.signals[:6]]

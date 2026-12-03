@@ -3,6 +3,9 @@
 Zero circular leakage:
 - Track 2A compares upstream bot DB items strictly against live external trend clusters
   using focused `match_text()` representations and overlap-coefficient lexical scoring.
+  When clusters already carry L2-normalized dense centroids from external clustering
+  (matching the active embedding backend), Track 2A reuses them directly so external
+  clusters are never re-embedded unnecessarily.
   If Output 1 is empty, Track 2A strictly returns `has_viral_db_matches: "NO"` with 0 matches.
 - Track 2B scores fresh, high-relevance DB items directly for standalone pre-viral X/Twitter
   potential (clearly separated from Track 2A external matches) so first-mover stories are
@@ -102,14 +105,55 @@ def match_db_items_to_external_trends(
     trend_tokens = token_sets[:n_trends]
     db_tokens = token_sets[n_trends:]
 
-    dense_mat: np.ndarray | None = None
+    trend_dense: np.ndarray | None = None
+    db_dense: np.ndarray | None = None
     backend = "tfidf_bm25"
-    if embedding_engine is not None:
-        dense_mat, backend = embedding_engine.embed_texts(all_texts)
 
-    if dense_mat is not None and dense_mat.shape[0] == len(all_texts):
-        trend_dense = dense_mat[:n_trends]
-        db_dense = dense_mat[n_trends:]
+    if embedding_engine is not None:
+        # Reuse precomputed L2-normalized cluster centroids from external clustering (Call #1)
+        # whenever every cluster has a centroid from the same embedding backend as DB items.
+        centroid_backends = {
+            t.centroid_backend for t in external_trends if t.centroid_embedding
+        }
+        has_all_centroids = (
+            len(centroid_backends) == 1
+            and all(bool(t.centroid_embedding) for t in external_trends)
+        )
+        if has_all_centroids:
+            expected_backend = next(iter(centroid_backends))
+            db_dense_try, db_backend = embedding_engine.embed_texts(db_texts)
+            if db_dense_try is not None and db_dense_try.shape[0] == len(db_items):
+                cand_trend_dense = np.asarray(
+                    [t.centroid_embedding for t in external_trends], dtype=np.float32
+                )
+                if (
+                    db_backend == expected_backend
+                    and cand_trend_dense.ndim == 2
+                    and cand_trend_dense.shape[1] == db_dense_try.shape[1]
+                ):
+                    trend_dense = cand_trend_dense
+                    db_dense = db_dense_try
+                    backend = db_backend
+                else:
+                    # Active embedding provider switched mid-run: embed trends in the same model space
+                    tr_dense_try, tr_backend = embedding_engine.embed_texts(trend_texts)
+                    if (
+                        tr_dense_try is not None
+                        and tr_dense_try.shape[0] == n_trends
+                        and tr_backend == db_backend
+                        and tr_dense_try.shape[1] == db_dense_try.shape[1]
+                    ):
+                        trend_dense = tr_dense_try
+                        db_dense = db_dense_try
+                        backend = db_backend
+        else:
+            dense_mat, dense_backend = embedding_engine.embed_texts(all_texts)
+            if dense_mat is not None and dense_mat.shape[0] == len(all_texts):
+                trend_dense = dense_mat[:n_trends]
+                db_dense = dense_mat[n_trends:]
+                backend = dense_backend
+
+    if trend_dense is not None and db_dense is not None:
         semantic_sim_mat = np.clip(db_dense @ trend_dense.T, 0.0, 1.0)
         eff_threshold = max(0.45, dense_match_threshold)
     else:
