@@ -1,4 +1,4 @@
-"""Cross-matcher (Track 2A) and pre-viral standalone X scorer (Track 2B) for the 3 upstream bot databases.
+"""Cross-matcher (Track 2A) and Track 2B pre-viral facade for the 3 upstream bot databases.
 
 Zero circular leakage:
 - Track 2A compares upstream bot DB items strictly against live external trend clusters
@@ -7,22 +7,20 @@ Zero circular leakage:
   (matching the active embedding backend), Track 2A reuses them directly so external
   clusters are never re-embedded unnecessarily.
   If Output 1 is empty, Track 2A strictly returns `has_viral_db_matches: "NO"` with 0 matches.
-- Track 2B scores fresh, high-relevance DB items directly for standalone pre-viral X/Twitter
-  potential (clearly separated from Track 2A external matches) so first-mover stories are
-  captured BEFORE Hacker News or GitHub picks them up.
+- Track 2B (`src/previral_x.py`) scores strictly fresh (<=72h fail-closed) high-conviction
+  DB items using an X/Twitter Heavy-Ranker / Phoenix-calibrated pre-viral engine.
 """
 
 from __future__ import annotations
 
 import logging
-import re
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import numpy as np
 
 from src.llm_client import DualLLMClient
-from src.models import BotDBItem, DBViralMatch, ExternalTrendCluster, PreViralPick
+from src.models import BotDBItem, DBViralMatch, ExternalTrendCluster
+from src.previral_x import select_previral_standalone_picks
 from src.similarity import (
     EmbeddingEngine,
     compute_tfidf_sparse,
@@ -32,41 +30,10 @@ from src.similarity import (
 
 log = logging.getLogger(__name__)
 
-FLAGSHIP_ENTITIES: tuple[str, ...] = (
-    "nvidia", "tsmc", "asml", "openai", "anthropic", "google", "deepmind", "amd",
-    "intel", "broadcom", "meta", "apple", "tesla", "sk hynix", "micron", "samsung",
-    "deepseek", "xai", "spacex", "huawei", "smic", "arm", "qualcomm", "cerebras",
-    "groq", "blackwell", "rubin", "cowos", "hbm4", "hbm3e", "cuda", "sglang", "vllm",
-)
-
-SHOCK_NUMBER_RE = re.compile(
-    r"\b\d+(?:\.\d+)?\s*(?:%|x\b|nm\b|gb\b|tb\b|mw\b|gw\b|kw\b|ms\b|us\b|ns\b|"
-    r"tflops\b|tops\b|ghz\b|mhz\b|billion\b|million\b|kv\b|tok/s\b|tokens/s\b)|\$\d+(?:\.\d+)?[bmk]?\b",
-    re.IGNORECASE,
-)
-
-DEBATE_TRIGGER_TERMS: tuple[str, ...] = (
-    "bottleneck", "warpage", "yield", "shortage", "ceiling", "limit", "breakthrough",
-    "cuts", "replaces", "cheaper", "faster", "latency", "thermal", "power", "ban",
-    "tariff", "margin", "disaggregated", "collapse", "outperforms", "beats", "failure",
-)
-
-
-def _parse_pub_dt(raw: str) -> datetime | None:
-    if not raw:
-        return None
-    text = raw.strip()
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        pass
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-    return None
+__all__ = [
+    "match_db_items_to_external_trends",
+    "select_previral_standalone_picks",
+]
 
 
 def match_db_items_to_external_trends(
@@ -254,7 +221,7 @@ def match_db_items_to_external_trends(
                 url=item.url,
                 source=item.source,
                 domain=item.domain,
-                published_at=item.published_at,
+                published_at=item.published_at or item.created_at,
                 db_relevance_score=item.relevance_score,
                 bottleneck_addressed=item.bottleneck_addressed,
                 specific_tech=item.specific_tech,
@@ -302,148 +269,3 @@ def match_db_items_to_external_trends(
         ),
         "matched_database_items": [],
     }
-
-
-def _score_previral_deterministic(item: BotDBItem, now: datetime) -> tuple[float, list[str]]:
-    """Transparent heuristic pre-viral X score (0-100) used for shortlisting and --no-llm fallback."""
-    text = f"{item.title} {item.specific_tech} {item.bottleneck_addressed} {item.why_it_matters}"
-    low = text.lower()
-    drivers: list[str] = []
-
-    # 1. Base relevance (up to 30 pts)
-    rel_pts = max(0.0, min(30.0, (item.relevance_score - 6.0) * 7.5))
-
-    # 2. Flagship entity tie-in (up to 25 pts)
-    entities_hit = [ent for ent in FLAGSHIP_ENTITIES if re.search(rf"\b{re.escape(ent)}\b", low)]
-    ent_pts = min(25.0, 15.0 + 5.0 * (len(entities_hit) - 1)) if entities_hit else 0.0
-    if entities_hit:
-        drivers.append(f"Flagship entity: {', '.join(entities_hit[:3]).upper()}")
-
-    # 3. Concrete shock number / metric (up to 20 pts)
-    nums = SHOCK_NUMBER_RE.findall(text)
-    num_pts = min(20.0, 14.0 + 3.0 * (len(nums) - 1)) if nums else 0.0
-    if nums:
-        drivers.append(f"Concrete metric: {', '.join(n.strip() for n in nums[:2])}")
-
-    # 4. Debate / bottleneck trigger (up to 15 pts)
-    triggers = [t for t in DEBATE_TRIGGER_TERMS if t in low]
-    trig_pts = min(15.0, 9.0 + 3.0 * (len(triggers) - 1)) if triggers else 0.0
-    if triggers:
-        drivers.append(f"Bottleneck tension: {', '.join(triggers[:2])}")
-
-    # 5. Freshness bonus (up to 10 pts)
-    pub_dt = _parse_pub_dt(item.published_at)
-    fresh_pts = 5.0
-    if pub_dt is not None:
-        age_h = max(0.0, (now - pub_dt).total_seconds() / 3600.0)
-        if age_h <= 24.0:
-            fresh_pts = 10.0
-            drivers.append("Fresh (<24h)")
-        elif age_h <= 48.0:
-            fresh_pts = 7.0
-            drivers.append("Fresh (<48h)")
-        else:
-            fresh_pts = 3.0
-
-    total = round(min(100.0, rel_pts + ent_pts + num_pts + trig_pts + fresh_pts), 1)
-    return total, drivers[:4]
-
-
-def select_previral_standalone_picks(
-    db_items: list[BotDBItem],
-    exclude_urls: set[str] | None = None,
-    llm_client: DualLLMClient | None = None,
-    lookback_hours: int = 72,
-    min_relevance: float = 7.5,
-    max_picks: int = 3,
-) -> list[dict[str, Any]]:
-    """Track 2B: Surface fresh high-conviction DB items with high X viral potential before HN/GitHub notices."""
-    if not db_items or max_picks <= 0:
-        return []
-
-    now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(hours=lookback_hours)
-    excluded = exclude_urls or set()
-
-    fresh_candidates: list[tuple[float, list[str], BotDBItem]] = []
-    seen_urls: set[str] = set()
-    for item in db_items:
-        if not item.url or item.url in excluded or item.url in seen_urls:
-            continue
-        if item.relevance_score < min_relevance:
-            continue
-        pub_dt = _parse_pub_dt(item.published_at)
-        if pub_dt is not None and pub_dt < cutoff:
-            continue
-        seen_urls.add(item.url)
-        det_score, det_drivers = _score_previral_deterministic(item, now)
-        fresh_candidates.append((det_score, det_drivers, item))
-
-    if not fresh_candidates:
-        return []
-
-    fresh_candidates.sort(key=lambda row: (row[0], row[2].relevance_score), reverse=True)
-    shortlist_items = [row[2] for row in fresh_candidates[:15]]
-    by_cid = {item.composite_id: item for item in shortlist_items}
-
-    picks: list[PreViralPick] = []
-    use_llm = llm_client is not None and llm_client.has_available_provider()
-    if use_llm:
-        llm_picks = llm_client.score_previral_db_items(shortlist_items, max_picks=max_picks)
-        for lp in llm_picks:
-            it = by_cid.get(lp["composite_id"])
-            if it is None:
-                continue
-            picks.append(
-                PreViralPick(
-                    bot_name=it.bot_name,
-                    db_item_id=it.item_id,
-                    composite_id=it.composite_id,
-                    title=it.title,
-                    url=it.url,
-                    source=it.source,
-                    domain=it.domain,
-                    published_at=it.published_at,
-                    db_relevance_score=it.relevance_score,
-                    specific_tech=it.specific_tech,
-                    bottleneck_addressed=it.bottleneck_addressed,
-                    x_virality_score=float(lp["x_virality_score"]),
-                    virality_drivers=list(lp.get("virality_drivers") or []),
-                    scoring_mode="llm",
-                    x_hook=str(lp.get("x_hook") or ""),
-                    sniper_reply_angle=str(lp.get("sniper_reply_angle") or ""),
-                    reply_prompt=str(lp.get("reply_prompt") or ""),
-                    visual_idea=str(lp.get("visual_idea") or ""),
-                )
-            )
-
-    if not picks:
-        for det_score, det_drivers, it in fresh_candidates[:max_picks]:
-            if det_score < 50.0:
-                continue
-            bottleneck = it.bottleneck_addressed or it.domain or "this bottleneck"
-            tech = it.specific_tech or it.title[:70]
-            picks.append(
-                PreViralPick(
-                    bot_name=it.bot_name,
-                    db_item_id=it.item_id,
-                    composite_id=it.composite_id,
-                    title=it.title,
-                    url=it.url,
-                    source=it.source,
-                    domain=it.domain,
-                    published_at=it.published_at,
-                    db_relevance_score=it.relevance_score,
-                    specific_tech=it.specific_tech,
-                    bottleneck_addressed=it.bottleneck_addressed,
-                    x_virality_score=det_score,
-                    virality_drivers=det_drivers,
-                    scoring_mode="deterministic",
-                    x_hook=f"Most people are watching the headline layer, not {bottleneck}. {tech}: {it.why_it_matters}"[:240],
-                    sniper_reply_angle=f"Data point worth adding on {bottleneck}: {it.title[:140]}"[:220],
-                    reply_prompt=f"Does {tech[:60]} actually break {bottleneck[:60]}, or just shift the limit?",
-                    visual_idea="Crop key benchmark chart or build a 3-row before/after spec table from the source.",
-                )
-            )
-
-    return [p.to_dict() for p in picks]

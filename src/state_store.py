@@ -1,4 +1,4 @@
-"""SQLite WAL state store for real time-series snapshots, baselines, watermarks, and embedding cache."""
+"""SQLite WAL state store for real time-series snapshots, baselines, watermarks, and caches."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import math
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 
 class StateStore:
@@ -61,6 +62,15 @@ class StateStore:
                     vector_json TEXT NOT NULL,
                     created_at_utc TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS previral_history (
+                    url TEXT PRIMARY KEY,
+                    composite_id TEXT NOT NULL,
+                    last_surfaced_at_utc TEXT NOT NULL,
+                    surface_count INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE INDEX IF NOT EXISTS idx_previral_history_time
+                    ON previral_history (last_surfaced_at_utc DESC);
                 """
             )
 
@@ -173,11 +183,65 @@ class StateStore:
         std = math.sqrt(variance)
         return mean, max(std, 1e-6), n
 
+    def get_previral_history(self, lookback_hours: int = 168) -> dict[str, dict[str, Any]]:
+        """Return recently surfaced Track 2B picks keyed by URL."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=max(1, int(lookback_hours)))).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT url, composite_id, last_surfaced_at_utc, surface_count
+                FROM previral_history
+                WHERE last_surfaced_at_utc >= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+        return {
+            str(r["url"]): {
+                "composite_id": str(r["composite_id"]),
+                "last_surfaced_at_utc": str(r["last_surfaced_at_utc"]),
+                "surface_count": int(r["surface_count"] or 1),
+            }
+            for r in rows
+        }
+
+    def record_previral_picks(
+        self,
+        picks: list[dict[str, Any]],
+        surfaced_at_utc: str | None = None,
+    ) -> None:
+        """Persist surfaced Track 2B picks so recurring daemon runs rotate fresh stories."""
+        if not picks:
+            return
+        now_iso = surfaced_at_utc or datetime.now(timezone.utc).isoformat()
+        rows = [
+            (str(p.get("url") or "").strip(), str(p.get("composite_id") or "").strip(), now_iso)
+            for p in picks
+            if p.get("url")
+        ]
+        if not rows:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO previral_history (url, composite_id, last_surfaced_at_utc, surface_count)
+                VALUES (?, ?, ?, 1)
+                ON CONFLICT(url) DO UPDATE SET
+                    composite_id = excluded.composite_id,
+                    last_surfaced_at_utc = excluded.last_surfaced_at_utc,
+                    surface_count = previral_history.surface_count + 1
+                """,
+                rows,
+            )
+
     def prune_old_snapshots(self, retain_days: int = 30) -> int:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=retain_days)).isoformat()
         with self._connect() as conn:
             cur = conn.execute(
                 "DELETE FROM signal_snapshots WHERE observed_at_utc < ?",
+                (cutoff,),
+            )
+            conn.execute(
+                "DELETE FROM previral_history WHERE last_surfaced_at_utc < ?",
                 (cutoff,),
             )
             return cur.rowcount
