@@ -15,17 +15,21 @@ Multi-database trend researcher, cross-matcher, and pre-viral X/Twitter intellig
      - **Hugging Face Daily Papers (`/api/daily_papers`)**: Live AI/ML/systems paper upvotes and discussions.
      - **Lobste.rs (`/hottest.json`)**: High-signal engineering and systems discussions.
      - **Optional Authenticated Social Collectors**: Bluesky (PDS auth, labeled `bluesky`), Reddit (OAuth `client_credentials`), and X API v2 (`X_BEARER_TOKEN`). Disabled cleanly when credentials are unset — zero silent HTTP 403 failures or mislabeled platforms.
-2. **Read-Only Multi-DB Bridge (`src/db_bridge.py`)**:
-   - Reads all 3 bot SQLite databases across schema variants (`hardware_domain`/`stack_layer`, `ai_revolution_thesis`/`ai_stack_thesis`).
+2. **Read-Only Multi-DB Bridge (`src/db_bridge.py`, `src/time_utils.py`)**:
+   - Reads all 3 bot SQLite databases across schema variants (`hardware_domain`/`stack_layer`, `ai_revolution_thesis`/`ai_stack_thesis`) and parses heterogeneous RFC 2822 RSS, ISO-8601, scraped web, and Unix timestamps into UTC.
    - Works directly with the 3 bots' existing **Docker named volumes** mounted `:ro` — you do **not** need to convert the 3 bots to bind mounts. When a `:ro` mount or cross-UID permission blocks SQLite WAL `-shm` writes, `db_bridge.py` automatically snapshots `.db` + `.db-wal` into a private `/tmp` directory with retry logic so the bot volumes are never touched.
 3. **Order-Independent UPGMA Clustering, Scale-Invariant Velocity & Dual-Provider Embeddings (`src/similarity.py`, `src/trend_detector.py`)**:
    - Clusters external signals using **Average-Linkage Agglomerative Clustering (UPGMA)** so merging depends strictly on pairwise cosine similarity rather than arrival speed or platform volume.
    - Normalizes engagement velocity, intensity, cluster-lead selection, and snapshot acceleration **relative to each platform's own percentile and median rate**, preventing raw Hacker News scales from crowding out Hugging Face Daily Papers or Lobste.rs.
    - Supports **dual-provider dense embeddings** (`EMBEDDING_PROVIDER=gemini|openrouter|none` + optional `EMBEDDING_FALLBACK_PROVIDER`) cached in SQLite (`embedding_cache`) for both external signals and DB items, reusing L2-normalized cluster centroids directly in Track 2A to eliminate redundant embedding calls, with transparent fallback to **sparse TF-IDF + Szymkiewicz–Simpson overlap**.
    - Keeps a wider external cluster pool (`MATCH_TOP_N_TRENDS=60`) for DB matching while displaying the top `TOP_N_TRENDS=12` in Output 1.
-4. **Two-Track Output 2 (`src/matcher.py`, `src/llm_client.py`)**:
+4. **Two-Track Output 2 (`src/matcher.py`, `src/previral_x.py`, `src/llm_client.py`)**:
    - **Track 2A (Trend-Jacking Matches — Direct + Adjacent)**: Cross-compares all 3 bot DBs strictly against external trends (`Output 1` -> `Output 2A`), letting the LLM verify both direct and second-order/adjacent causal links and draft contrarian root hooks + sniper reply/quote-tweet angles (zero external URLs in root posts).
-   - **Track 2B (Pre-Viral Standalone X Picks)**: Scores fresh, high-relevance DB items (`<=72h`, `relevance >= 7.5`) in one batched LLM call on flagship entity tie-in, concrete shock numbers, contrarian/bottleneck tension, and visualizability — capturing first-mover X stories **before** HN or GitHub picks them up.
+   - **Track 2B (X-Native Pre-Viral Engine — Strict <=72h Fail-Closed)**:
+     - **Strict 72h Freshness Gate (`src/time_utils.py`)**: Parses RFC 2822 RSS dates, ISO-8601, scraped dates, and Unix timestamps; fails **closed** on unparseable/missing timestamps; rejects stale `published_at` even when `created_at` is today; catches old scraped URLs (`/YYYY/MM/DD/`, `arxiv.org/abs/YYMM.*`) stamped with `utc_now()`.
+     - **X Heavy-Ranker / Phoenix Expected Engagement Scoring**: Models reply-chain polarity (27x–150x weight), bookmark/DM quantitative density (10x–20x weight), out-of-network X cashtag/entity liquidity bridges (`$NVDA`, `$TSM`, `$ASML`, etc.), and PR-fluff negative-feedback penalties (`not_interested`).
+     - **Quantitative Pre-Viral Alpha**: Combines source information asymmetry (primary papers/releases vs. mainstream media), multi-source/cross-bot convergence (`<72h`), corpus surprise/novelty against the 14-day DB archive, Goldilocks adjacency to active Output 1 waves, 24h half-life exponential freshness decay, and SQLite cooldown rotation (`PREVIRAL_COOLDOWN_HOURS=24`).
+     - **Calibrated X-Native LLM Synthesis & Blending**: Feeds quantitative telemetry into a single batched anti-slop X strategist LLM call, blends final rankings (`0.60 * LLM + 0.40 * Quant`), and outputs archetype, cashtags, format, zero-URL root hook, sniper reply, visual spec, and a first-30-minute velocity playbook.
 5. **Resilient Daemon & HTML-Escaped Telegram Delivery (`src/autonomous_daemon.py`, `src/telegram_notifier.py`)**:
    - Watches all 3 bot DBs via lightweight `os.stat()` pre-checks before reading SQLite watermarks, isolates exceptions per cycle, handles `SIGTERM`/`SIGINT`, and sends HTML-escaped Telegram digests (Part 1 + Part 2A + Part 2B) + JSON/Markdown attachments.
 
