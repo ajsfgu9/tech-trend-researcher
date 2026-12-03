@@ -1,8 +1,9 @@
-"""Real similarity engine: Gemini Embedding API (with SQLite cache) + sparse corpus TF-IDF.
+"""Real similarity engine: Dual-provider embeddings (Gemini + OpenRouter, cached in SQLite) + sparse corpus TF-IDF.
 
 Never masquerades character n-gram heuristics as dense neural embeddings:
-every similarity computation explicitly declares whether it used
-`gemini-embedding-001` (or configured model) or `tfidf_bm25`.
+every similarity computation explicitly declares whether it used a dense
+embedding model (e.g. `gemini-embedding-001` or `openai/text-embedding-3-small`)
+or `tfidf_bm25`.
 """
 
 from __future__ import annotations
@@ -22,8 +23,10 @@ from src.state_store import StateStore
 
 log = logging.getLogger(__name__)
 
+SUPPORTED_EMBEDDING_PROVIDERS = {"gemini", "openrouter", "none"}
 AUTH_FAILURE_STATUS_CODES = frozenset({401, 402, 403})
 DEFAULT_AUTH_COOLDOWN_SECONDS = 3600.0
+OPENROUTER_EMBEDDINGS_URL = "https://openrouter.ai/api/v1/embeddings"
 
 STOPWORDS = frozenset(
     {
@@ -38,6 +41,13 @@ STOPWORDS = frozenset(
 )
 
 TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9\-\.\+/]{1,}")
+
+
+def normalize_embedding_provider(name: str | None) -> str:
+    val = (name or "").strip().lower()
+    if val in {"google", "gemini-official", "google-gemini"}:
+        return "gemini"
+    return val
 
 
 def tokenize_technical(text: str) -> list[str]:
@@ -190,40 +200,189 @@ def weighted_lexical_overlap(
     return float(score), top_shared
 
 
+def _l2_normalize_vector(values: list[float]) -> list[float]:
+    vec = np.asarray(values, dtype=np.float32)
+    norm = float(np.linalg.norm(vec))
+    if norm > 0.0:
+        vec = vec / norm
+    return vec.tolist()
+
+
 class EmbeddingEngine:
-    """Computes real dense embeddings via Gemini API (cached in SQLite) with TF-IDF fallback."""
+    """Computes real dense embeddings via Gemini and/or OpenRouter (cached in SQLite) with TF-IDF fallback.
+
+    Supports:
+    - Primary + optional automatic failover provider (`EMBEDDING_PROVIDER` / `EMBEDDING_FALLBACK_PROVIDER`)
+      across `gemini` (free tier via official `batchEmbedContents`) and `openrouter`
+      (`POST https://openrouter.ai/api/v1/embeddings`).
+    - Vector-space purity: every call to `embed_texts()` returns vectors strictly from one
+      model so embeddings from different providers are never mixed in the same dot product.
+    - Independent per-provider HTTP 401/402/403 circuit breakers and optional inter-batch delay
+      to stay comfortably within Gemini free-tier RPM limits.
+    """
 
     def __init__(
         self,
         state_store: StateStore | None = None,
         enable_embeddings: bool | None = None,
+        provider: str | None = None,
+        fallback_provider: str | None = None,
         gemini_api_key: str | None = None,
         model_name: str | None = None,
+        openrouter_api_key: str | None = None,
+        openrouter_model: str | None = None,
         dimensions: int | None = None,
         session: requests.Session | None = None,
         auth_cooldown_seconds: float | None = None,
+        batch_delay_seconds: float | None = None,
     ) -> None:
         self.state_store = state_store
         if enable_embeddings is None:
             enable_embeddings = os.getenv("ENABLE_SEMANTIC_EMBEDDINGS", "true").strip().lower() in (
                 "1", "true", "yes", "on"
             )
+
+        raw_primary = (
+            provider
+            if provider is not None
+            else os.getenv("EMBEDDING_PROVIDER", "gemini")
+        )
+        raw_fallback = (
+            fallback_provider
+            if fallback_provider is not None
+            else os.getenv("EMBEDDING_FALLBACK_PROVIDER", "")
+        )
+        self.primary = normalize_embedding_provider(raw_primary) or "none"
+        if self.primary not in SUPPORTED_EMBEDDING_PROVIDERS:
+            log.warning("Unsupported EMBEDDING_PROVIDER=%r; defaulting to 'gemini'.", raw_primary)
+            self.primary = "gemini"
+
+        self.fallback = normalize_embedding_provider(raw_fallback)
+        if self.fallback and (
+            self.fallback not in {"gemini", "openrouter"} or self.fallback == self.primary
+        ):
+            self.fallback = ""
+
         self.gemini_api_key = (
             gemini_api_key if gemini_api_key is not None else os.getenv("GEMINI_API_KEY", "")
         ).strip()
         self.model_name = (
             model_name or os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
         ).strip().removeprefix("models/")
-        self.dimensions = int(dimensions or os.getenv("EMBEDDING_DIMENSIONS", "768"))
-        self.enabled = bool(enable_embeddings and self.gemini_api_key)
+
+        self.openrouter_api_key = (
+            openrouter_api_key
+            if openrouter_api_key is not None
+            else os.getenv("OPENROUTER_API_KEY", "")
+        ).strip()
+        self.openrouter_model = (
+            openrouter_model
+            or os.getenv("OPENROUTER_EMBEDDING_MODEL", "openai/text-embedding-3-small")
+        ).strip()
+
+        raw_dims = (
+            dimensions
+            if dimensions is not None
+            else int(os.getenv("EMBEDDING_DIMENSIONS", "768"))
+        )
+        self.dimensions = max(0, int(raw_dims))
         self.session = session or build_http_session()
+
         raw_cooldown = (
             auth_cooldown_seconds
             if auth_cooldown_seconds is not None
             else float(os.getenv("LLM_AUTH_COOLDOWN_SECONDS", str(int(DEFAULT_AUTH_COOLDOWN_SECONDS))))
         )
         self.auth_cooldown_seconds = max(0.0, float(raw_cooldown))
-        self._disabled_until: float = 0.0
+
+        raw_delay = (
+            batch_delay_seconds
+            if batch_delay_seconds is not None
+            else float(os.getenv("EMBEDDING_BATCH_DELAY_SECONDS", "0.0"))
+        )
+        self.batch_delay_seconds = max(0.0, float(raw_delay))
+
+        self._provider_disabled_until: dict[str, float] = {}
+        self._provider_disabled_reason: dict[str, str] = {}
+        self._warned_missing_key: set[str] = set()
+        self._enable_flag = bool(enable_embeddings)
+        self.enabled = bool(self._enable_flag and self.available_providers())
+
+    def provider_chain(self) -> list[str]:
+        if not self._enable_flag or self.primary == "none":
+            return []
+        chain = [self.primary]
+        if self.fallback:
+            chain.append(self.fallback)
+        return chain
+
+    def _has_api_key(self, provider: str) -> bool:
+        if provider == "gemini":
+            return bool(self.gemini_api_key)
+        if provider == "openrouter":
+            return bool(self.openrouter_api_key)
+        return False
+
+    def _model_for_provider(self, provider: str) -> str:
+        return self.model_name if provider == "gemini" else self.openrouter_model
+
+    def _trip_provider(self, provider: str, status_code: int, detail: str) -> None:
+        self._provider_disabled_until[provider] = time.monotonic() + self.auth_cooldown_seconds
+        self._provider_disabled_reason[provider] = f"HTTP {status_code}"
+        title = "Gemini" if provider == "gemini" else "OpenRouter"
+        log.error(
+            "%s embeddings HTTP %s (auth/billing failure): %s — disabling %s embeddings for %ds.",
+            title,
+            status_code,
+            detail,
+            provider,
+            int(self.auth_cooldown_seconds),
+        )
+
+    def _is_provider_disabled(self, provider: str) -> bool:
+        until = self._provider_disabled_until.get(provider)
+        if until is None:
+            return False
+        if time.monotonic() >= until:
+            self._provider_disabled_until.pop(provider, None)
+            self._provider_disabled_reason.pop(provider, None)
+            log.info("Auth cooldown expired for %s embeddings; re-enabling provider.", provider)
+            return False
+        return True
+
+    def available_providers(self) -> list[str]:
+        """Return configured embedding providers with credentials that are not tripped."""
+        avail: list[str] = []
+        for prov in self.provider_chain():
+            if not self._has_api_key(prov):
+                if prov not in self._warned_missing_key:
+                    self._warned_missing_key.add(prov)
+                    env_name = "GEMINI_API_KEY" if prov == "gemini" else "OPENROUTER_API_KEY"
+                    log.warning("Missing %s; skipping %s embeddings.", env_name, prov)
+                continue
+            if self._is_provider_disabled(prov):
+                continue
+            avail.append(prov)
+        return avail
+
+    def active_label(self) -> str:
+        chain = self.provider_chain()
+        if not chain:
+            return "tfidf_bm25 (embeddings disabled)"
+        labels: list[str] = []
+        for p in chain:
+            base = (
+                f"Gemini ({self.model_name})"
+                if p == "gemini"
+                else f"OpenRouter ({self.openrouter_model})"
+            )
+            if not self._has_api_key(p):
+                base = f"{base} [no key]"
+            elif self._is_provider_disabled(p):
+                reason = self._provider_disabled_reason.get(p, "auth error")
+                base = f"{base} [disabled: {reason}]"
+            labels.append(base)
+        return " -> fallback ".join(labels)
 
     def _fetch_gemini_batch(self, texts: list[str]) -> list[list[float]] | None:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model_name}:batchEmbedContents"
@@ -236,8 +395,9 @@ class EmbeddingEngine:
             item: dict = {
                 "model": f"models/{self.model_name}",
                 "content": {"parts": [{"text": text[:4000]}]},
-                "outputDimensionality": self.dimensions,
             }
+            if self.dimensions > 0:
+                item["outputDimensionality"] = self.dimensions
             if self.model_name == "gemini-embedding-001":
                 item["taskType"] = "SEMANTIC_SIMILARITY"
             req_items.append(item)
@@ -251,13 +411,7 @@ class EmbeddingEngine:
             )
             if resp.status_code != 200:
                 if resp.status_code in AUTH_FAILURE_STATUS_CODES:
-                    self._disabled_until = time.monotonic() + self.auth_cooldown_seconds
-                    log.error(
-                        "Gemini batchEmbedContents HTTP %s (auth/billing failure): %s — disabling embeddings for %ds.",
-                        resp.status_code,
-                        resp.text[:240],
-                        int(self.auth_cooldown_seconds),
-                    )
+                    self._trip_provider("gemini", resp.status_code, resp.text[:240])
                 else:
                     log.warning(
                         "Gemini batchEmbedContents HTTP %s: %s",
@@ -275,48 +429,134 @@ class EmbeddingEngine:
                 )
                 return None
 
-            normalized: list[list[float]] = []
-            for emb in embeddings:
-                vec = np.asarray(emb.get("values") or [], dtype=np.float32)
-                norm = float(np.linalg.norm(vec))
-                if norm > 0.0:
-                    vec = vec / norm
-                normalized.append(vec.tolist())
-            return normalized
+            return [_l2_normalize_vector(emb.get("values") or []) for emb in embeddings]
         except Exception as exc:
             log.warning("Gemini batchEmbedContents failed: %s", exc)
             return None
 
-    def embed_texts(self, texts: list[str]) -> tuple[np.ndarray | None, str]:
-        """Return (L2-normalized embedding matrix, backend_name) or (None, 'tfidf_bm25')."""
-        if not texts or not self.enabled or time.monotonic() < self._disabled_until:
-            return None, "tfidf_bm25"
+    def _fetch_openrouter_batch(self, texts: list[str]) -> list[list[float]] | None:
+        headers = {
+            "Authorization": f"Bearer {self.openrouter_api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: dict = {
+            "model": self.openrouter_model,
+            "input": [t[:4000] for t in texts],
+        }
+        if self.dimensions > 0:
+            payload["dimensions"] = self.dimensions
 
+        try:
+            resp = self.session.post(
+                OPENROUTER_EMBEDDINGS_URL,
+                headers=headers,
+                json=payload,
+                timeout=45,
+            )
+            # Fixed-dimension models (e.g. baai/bge-m3) may reject custom `dimensions` with HTTP 400
+            if resp.status_code == 400 and "dimensions" in payload:
+                log.info(
+                    "OpenRouter model %s rejected custom dimensions=%d (HTTP 400); retrying with model default.",
+                    self.openrouter_model,
+                    self.dimensions,
+                )
+                retry_payload = {k: v for k, v in payload.items() if k != "dimensions"}
+                resp = self.session.post(
+                    OPENROUTER_EMBEDDINGS_URL,
+                    headers=headers,
+                    json=retry_payload,
+                    timeout=45,
+                )
+
+            if resp.status_code != 200:
+                if resp.status_code in AUTH_FAILURE_STATUS_CODES:
+                    self._trip_provider("openrouter", resp.status_code, resp.text[:240])
+                else:
+                    log.warning(
+                        "OpenRouter embeddings HTTP %s: %s",
+                        resp.status_code,
+                        resp.text[:240],
+                    )
+                return None
+
+            data = resp.json().get("data") or []
+            if len(data) != len(texts):
+                log.warning(
+                    "OpenRouter embeddings count mismatch: expected %d, got %d",
+                    len(texts),
+                    len(data),
+                )
+                return None
+
+            ordered = sorted(
+                enumerate(data),
+                key=lambda pair: int(pair[1].get("index", pair[0])),
+            )
+            return [_l2_normalize_vector(item.get("embedding") or []) for _, item in ordered]
+        except Exception as exc:
+            log.warning("OpenRouter embeddings failed: %s", exc)
+            return None
+
+    def _embed_with_provider(
+        self,
+        provider: str,
+        texts: list[str],
+    ) -> tuple[np.ndarray | None, str]:
+        model_id = self._model_for_provider(provider)
         keys = [
-            StateStore.make_embedding_cache_key(self.model_name, self.dimensions, t[:4000])
+            StateStore.make_embedding_cache_key(model_id, self.dimensions, t[:4000])
             for t in texts
         ]
         cached = self.state_store.get_cached_embeddings(keys) if self.state_store else {}
 
-        missing_indices = [i for i, k in enumerate(keys) if k not in cached]
+        # Deduplicate missing keys within the same call so repeated texts are fetched only once
+        missing_by_key: dict[str, str] = {}
+        for k, t in zip(keys, texts):
+            if k not in cached and k not in missing_by_key:
+                missing_by_key[k] = t
+
+        missing_keys = list(missing_by_key.keys())
         newly_computed: dict[str, list[float]] = {}
 
-        # Gemini batchEmbedContents supports up to 100 requests per call
-        batch_size = 50
-        for start in range(0, len(missing_indices), batch_size):
-            idx_chunk = missing_indices[start : start + batch_size]
-            text_chunk = [texts[i] for i in idx_chunk]
-            vecs = self._fetch_gemini_batch(text_chunk)
+        # Gemini batchEmbedContents supports up to 100 inputs per HTTP call (halves free-tier RPM)
+        batch_size = 100 if provider == "gemini" else 64
+        for start in range(0, len(missing_keys), batch_size):
+            if start > 0 and self.batch_delay_seconds > 0.0:
+                time.sleep(self.batch_delay_seconds)
+            key_chunk = missing_keys[start : start + batch_size]
+            text_chunk = [missing_by_key[k] for k in key_chunk]
+            vecs = (
+                self._fetch_gemini_batch(text_chunk)
+                if provider == "gemini"
+                else self._fetch_openrouter_batch(text_chunk)
+            )
             if vecs is None:
-                log.warning("Falling back to corpus TF-IDF similarity for this run.")
-                return None, "tfidf_bm25"
-            for idx, vec in zip(idx_chunk, vecs):
-                key = keys[idx]
-                cached[key] = vec
-                newly_computed[key] = vec
+                return None, model_id
+            for k, vec in zip(key_chunk, vecs):
+                cached[k] = vec
+                newly_computed[k] = vec
 
         if newly_computed and self.state_store:
-            self.state_store.save_cached_embeddings(self.model_name, newly_computed)
+            self.state_store.save_cached_embeddings(model_id, newly_computed)
 
         matrix = np.asarray([cached[k] for k in keys], dtype=np.float32)
-        return matrix, self.model_name
+        return matrix, model_id
+
+    def embed_texts(self, texts: list[str]) -> tuple[np.ndarray | None, str]:
+        """Return (L2-normalized embedding matrix, backend_name) or (None, 'tfidf_bm25')."""
+        if not texts or not self._enable_flag:
+            return None, "tfidf_bm25"
+
+        providers = self.available_providers()
+        if not providers:
+            return None, "tfidf_bm25"
+
+        for idx, prov in enumerate(providers):
+            if idx > 0:
+                log.warning("Primary embedding provider failed; failing over to %s.", prov)
+            matrix, model_id = self._embed_with_provider(prov, texts)
+            if matrix is not None:
+                return matrix, model_id
+
+        log.warning("All configured embedding providers failed; falling back to sparse TF-IDF.")
+        return None, "tfidf_bm25"

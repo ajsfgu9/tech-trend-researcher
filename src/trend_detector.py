@@ -1,13 +1,18 @@
-"""External trend detection using platform-normalized velocity and dynamic similarity clustering.
+"""External trend detection using platform-normalized velocity and Average-Linkage Agglomerative Clustering.
 
 Key guarantees:
 - Operates STRICTLY on external signals (never on upstream bot DB rows).
-- Computes real age-normalized engagement rates, per-platform percentile velocity
-  ranks (so lower-volume specialist platforms like HF Daily Papers compete fairly
-  against HN/GitHub), and real snapshot-to-snapshot engagement deltas from `StateStore`.
+- Computes real age-normalized engagement rates, within-platform percentile ranks,
+  median-normalized intensity and acceleration (so lower-volume specialist platforms
+  like HF Daily Papers and Lobste.rs compete fairly against HN/GitHub), and real
+  snapshot-to-snapshot engagement deltas from `StateStore`.
 - Computes z-scores ONLY when `StateStore` has >= 10 real historical snapshots
   for that platform (no fabricated history arrays).
-- Clusters related signals dynamically via cosine similarity (no hardcoded 10-bucket taxonomy).
+- Clusters related signals via order-independent Average-Linkage Agglomerative
+  Clustering (UPGMA) over pairwise cosine similarity, eliminating arrival-order
+  and raw-speed seed bias.
+- Attaches L2-normalized cluster centroids from Call #1 dense embeddings so Track 2A
+  can reuse them directly without re-embedding external clusters.
 """
 
 from __future__ import annotations
@@ -35,6 +40,61 @@ def _parse_iso(ts: str) -> datetime:
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except ValueError:
         return datetime.now(timezone.utc)
+
+
+def _agglomerative_average_linkage(
+    sim_matrix: np.ndarray,
+    threshold: float,
+) -> list[list[int]]:
+    """Order-independent Average-Linkage Agglomerative Clustering (UPGMA).
+
+    Repeatedly merges the globally closest pair of active clusters using the exact
+    Lance-Williams UPGMA average-linkage update rule until no remaining pair meets
+    `threshold`. Because merges depend strictly on pairwise similarity rather than
+    arrival speed, high-volume platforms cannot trap borderline posts into early seeds.
+    """
+    n = int(sim_matrix.shape[0])
+    if n == 0:
+        return []
+    if n == 1:
+        return [[0]]
+
+    work = np.asarray(sim_matrix, dtype=np.float64).copy()
+    work = 0.5 * (work + work.T)
+    np.fill_diagonal(work, -1.0)
+
+    clusters: dict[int, list[int]] = {i: [i] for i in range(n)}
+    sizes: dict[int, int] = {i: 1 for i in range(n)}
+    active = np.ones(n, dtype=bool)
+
+    while len(clusters) > 1:
+        flat_idx = int(np.argmax(work))
+        a, b = divmod(flat_idx, n)
+        best_sim = float(work[a, b])
+        if best_sim < threshold or a == b or not active[a] or not active[b]:
+            break
+
+        if a > b:
+            a, b = b, a
+
+        s_a = sizes[a]
+        s_b = sizes[b]
+        s_new = s_a + s_b
+
+        new_row = (s_a * work[a] + s_b * work[b]) / float(s_new)
+        work[a, :] = np.where(active, new_row, -1.0)
+        work[:, a] = work[a, :]
+        work[a, a] = -1.0
+
+        active[b] = False
+        work[b, :] = -1.0
+        work[:, b] = -1.0
+
+        clusters[a].extend(clusters.pop(b))
+        sizes[a] = s_new
+        del sizes[b]
+
+    return list(clusters.values())
 
 
 def enrich_signal_velocities(
@@ -88,20 +148,21 @@ def detect_external_trends(
     similarity_threshold: float = 0.28,
     top_n: int | None = 12,
 ) -> list[ExternalTrendCluster]:
-    """Enrich external signals with platform-normalized velocity, cluster dynamically, and rank."""
+    """Enrich external signals with platform-normalized velocity, cluster via UPGMA, and rank."""
     if not signals:
         return []
 
     enrich_signal_velocities(signals, state_store)
 
-    # Compute within-platform percentile ranks (0.0 -> 1.0) so top HF Daily Papers or
-    # Lobste.rs threads are not systematically drowned out by raw HN/GitHub scale.
+    # Compute within-platform percentile ranks (0.0 -> 1.0) and per-platform median rates
+    # so top HF Daily Papers or Lobste.rs threads compete fairly against raw HN/GitHub scales.
     by_platform: dict[str, list[ExternalSignal]] = defaultdict(list)
     for sig in signals:
         by_platform[sig.platform].append(sig)
 
     platform_pct: dict[str, float] = {}
     platform_sizes: dict[str, int] = {}
+    platform_median_rate: dict[str, float] = {}
     for plat, plat_sigs in by_platform.items():
         ordered = sorted(plat_sigs, key=lambda s: s.engagement_rate_per_hour)
         n = len(ordered)
@@ -109,8 +170,19 @@ def detect_external_trends(
         denom = max(1, n - 1)
         for rank, s in enumerate(ordered):
             platform_pct[s.signal_id] = (rank / denom) if n > 1 else 0.5
+        mid = n // 2
+        if n % 2 == 1:
+            med = ordered[mid].engagement_rate_per_hour
+        else:
+            med = 0.5 * (
+                ordered[mid - 1].engagement_rate_per_hour
+                + ordered[mid].engagement_rate_per_hour
+            )
+        platform_median_rate[plat] = max(1.0, float(med))
 
-    texts = [s.semantic_text() for s in signals]
+    # Use focused match_text() so external signal vectors stay cached and directly
+    # reusable as cluster centroids in Track 2A without re-embedding.
+    texts = [s.match_text() for s in signals]
     tfidf_sparse, idf, _ = compute_tfidf_sparse(texts)
 
     dense_mat: np.ndarray | None = None
@@ -127,39 +199,23 @@ def detect_external_trends(
         eff_threshold = similarity_threshold
         backend = "tfidf_bm25"
 
-    # Greedy single-pass clustering ordered by platform-normalized momentum & velocity
-    order = sorted(
-        range(len(signals)),
-        key=lambda i: (
-            signals[i].delta_rate_per_hour or 0.0,
-            platform_pct.get(signals[i].signal_id, 0.5),
-            signals[i].engagement_rate_per_hour,
-            signals[i].engagement_total,
-        ),
-        reverse=True,
-    )
-
-    cluster_indices: list[list[int]] = []
-    cluster_seeds: list[int] = []
-
-    for idx in order:
-        best_c = -1
-        best_sim = 0.0
-        for c_i, seed_idx in enumerate(cluster_seeds):
-            sim = float(sim_matrix[idx, seed_idx])
-            if sim >= eff_threshold and sim > best_sim:
-                best_sim = sim
-                best_c = c_i
-        if best_c >= 0:
-            cluster_indices[best_c].append(idx)
-        else:
-            cluster_seeds.append(idx)
-            cluster_indices.append([idx])
+    # Order-independent Average-Linkage Agglomerative Clustering (UPGMA)
+    cluster_indices = _agglomerative_average_linkage(sim_matrix, eff_threshold)
 
     clusters: list[ExternalTrendCluster] = []
     for members in cluster_indices:
         member_sigs = [signals[i] for i in members]
-        member_sigs.sort(key=lambda s: s.engagement_rate_per_hour, reverse=True)
+        # Rank cluster members by platform-normalized standing so a #1 HF paper or Lobste.rs
+        # thread leads the cluster rather than being overwritten by a mediocre HN thread.
+        member_sigs.sort(
+            key=lambda s: (
+                platform_pct.get(s.signal_id, 0.5),
+                s.engagement_rate_per_hour / platform_median_rate.get(s.platform, 1.0),
+                s.velocity_z_score if s.velocity_z_score is not None else -1e9,
+                s.engagement_rate_per_hour,
+            ),
+            reverse=True,
+        )
         lead = member_sigs[0]
         platforms = sorted({s.platform for s in member_sigs})
 
@@ -181,16 +237,17 @@ def detect_external_trends(
             reverse=True,
         )[:8]
 
-        # Transparent, interpretable 0-100 ranking score:
-        # 1. Platform-normalized engagement velocity (percentile rank + log rate blend)
+        # Transparent, scale-invariant 0-100 ranking score:
+        # 1. Platform-normalized engagement velocity (percentile rank + median-normalized intensity)
         # 2. Cross-platform corroboration bonus
         # 3. Cluster size corroboration bonus
-        # 4. Observed delta acceleration / baseline z-score bonus (only when real data exists)
+        # 4. Median-normalized snapshot acceleration + historical baseline z-score bonus
         best_vel_pts = 0.0
         for s in member_sigs:
             if platform_sizes.get(s.platform, 0) >= 3:
+                rel_rate = s.engagement_rate_per_hour / platform_median_rate.get(s.platform, 1.0)
                 pts = 32.0 * platform_pct.get(s.signal_id, 0.5) + min(
-                    13.0, 3.5 * math.log1p(s.engagement_rate_per_hour)
+                    13.0, 6.5 * math.log1p(rel_rate)
                 )
             else:
                 pts = min(45.0, 12.0 * math.log1p(s.engagement_rate_per_hour))
@@ -200,12 +257,29 @@ def detect_external_trends(
 
         platform_pts = min(25.0, 12.5 * (len(platforms) - 1))
         volume_pts = min(15.0, 5.0 * math.log1p(len(member_sigs)))
+
         accel_pts = 0.0
-        if max_delta is not None and max_delta > 0:
-            accel_pts += min(10.0, 3.0 * math.log1p(max_delta))
+        rel_deltas = [
+            s.delta_rate_per_hour / platform_median_rate.get(s.platform, 1.0)
+            for s in member_sigs
+            if s.delta_rate_per_hour is not None and s.delta_rate_per_hour > 0
+        ]
+        if rel_deltas:
+            accel_pts += min(10.0, 5.0 * math.log1p(max(rel_deltas)))
         if avg_z is not None and avg_z > 0:
             accel_pts += min(10.0, 4.0 * avg_z)
         trend_score = round(min(100.0, velocity_pts + platform_pts + volume_pts + accel_pts), 2)
+
+        # Compute L2-normalized centroid from member dense vectors for zero-cost Track 2A reuse
+        centroid_vec: list[float] | None = None
+        centroid_backend = ""
+        if dense_mat is not None and dense_mat.shape[0] == len(signals):
+            mean_vec = np.mean(dense_mat[members], axis=0).astype(np.float32)
+            norm = float(np.linalg.norm(mean_vec))
+            if norm > 0.0:
+                mean_vec = mean_vec / norm
+            centroid_vec = mean_vec.tolist()
+            centroid_backend = backend
 
         cid = hashlib.sha1(f"{lead.title}:{','.join(platforms)}".encode("utf-8")).hexdigest()[:12]
         clusters.append(
@@ -222,11 +296,19 @@ def detect_external_trends(
                 trend_score=trend_score,
                 top_terms=top_terms,
                 similarity_backend=backend,
+                centroid_embedding=centroid_vec,
+                centroid_backend=centroid_backend,
             )
         )
 
     clusters.sort(
-        key=lambda c: (c.trend_score, len(c.platforms), c.max_engagement_rate_per_hour),
+        key=lambda c: (
+            c.trend_score,
+            len(c.platforms),
+            max((platform_pct.get(s.signal_id, 0.5) for s in c.signals), default=0.0),
+            c.avg_velocity_z if c.avg_velocity_z is not None else -1e9,
+            c.max_engagement_rate_per_hour,
+        ),
         reverse=True,
     )
     return clusters if top_n is None else clusters[:top_n]

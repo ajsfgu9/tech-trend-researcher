@@ -18,10 +18,11 @@ Multi-database trend researcher, cross-matcher, and pre-viral X/Twitter intellig
 2. **Read-Only Multi-DB Bridge (`src/db_bridge.py`)**:
    - Reads all 3 bot SQLite databases across schema variants (`hardware_domain`/`stack_layer`, `ai_revolution_thesis`/`ai_stack_thesis`).
    - Works directly with the 3 bots' existing **Docker named volumes** mounted `:ro` — you do **not** need to convert the 3 bots to bind mounts. When a `:ro` mount or cross-UID permission blocks SQLite WAL `-shm` writes, `db_bridge.py` automatically snapshots `.db` + `.db-wal` into a private `/tmp` directory with retry logic so the bot volumes are never touched.
-3. **Platform-Normalized Velocity & Focused Similarity (`src/similarity.py`, `src/trend_detector.py`)**:
-   - Normalizes engagement velocity **within each platform** (percentile rank blend) so top Hugging Face Daily Papers and Lobste.rs threads compete fairly against raw HN/GitHub scales.
+3. **Order-Independent UPGMA Clustering, Scale-Invariant Velocity & Dual-Provider Embeddings (`src/similarity.py`, `src/trend_detector.py`)**:
+   - Clusters external signals using **Average-Linkage Agglomerative Clustering (UPGMA)** so merging depends strictly on pairwise cosine similarity rather than arrival speed or platform volume.
+   - Normalizes engagement velocity, intensity, cluster-lead selection, and snapshot acceleration **relative to each platform's own percentile and median rate**, preventing raw Hacker News scales from crowding out Hugging Face Daily Papers or Lobste.rs.
+   - Supports **dual-provider dense embeddings** (`EMBEDDING_PROVIDER=gemini|openrouter|none` + optional `EMBEDDING_FALLBACK_PROVIDER`) cached in SQLite (`embedding_cache`) for both external signals and DB items, reusing L2-normalized cluster centroids directly in Track 2A to eliminate redundant embedding calls, with transparent fallback to **sparse TF-IDF + Szymkiewicz–Simpson overlap**.
    - Keeps a wider external cluster pool (`MATCH_TOP_N_TRENDS=60`) for DB matching while displaying the top `TOP_N_TRENDS=12` in Output 1.
-   - Uses **Gemini Embedding API** (`gemini-embedding-001`, cached in SQLite) or real corpus **TF-IDF + overlap coefficient** over focused entity/tech `match_text()` representations (without thesis boilerplate dilution).
 4. **Two-Track Output 2 (`src/matcher.py`, `src/llm_client.py`)**:
    - **Track 2A (Trend-Jacking Matches — Direct + Adjacent)**: Cross-compares all 3 bot DBs strictly against external trends (`Output 1` -> `Output 2A`), letting the LLM verify both direct and second-order/adjacent causal links and draft contrarian root hooks + sniper reply/quote-tweet angles (zero external URLs in root posts).
    - **Track 2B (Pre-Viral Standalone X Picks)**: Scores fresh, high-relevance DB items (`<=72h`, `relevance >= 7.5`) in one batched LLM call on flagship entity tie-in, concrete shock numbers, contrarian/bottleneck tension, and visualizability — capturing first-mover X stories **before** HN or GitHub picks them up.
@@ -36,7 +37,7 @@ You do **not** need to modify your 3 bots to use bind mounts.
    ```bash
    docker volume ls | grep bot-data
    ```
-2. Copy `.env.example` to `.env`, set `HARDWARE_BOT_VOLUME`, `DEEPTECH_BOT_VOLUME`, `SOFTWARE_BOT_VOLUME`, your LLM keys (`OPENROUTER_API_KEY` and/or `GEMINI_API_KEY`), and your Telegram credentials:
+2. Copy `.env.example` to `.env`, set `HARDWARE_BOT_VOLUME`, `DEEPTECH_BOT_VOLUME`, `SOFTWARE_BOT_VOLUME`, your LLM/embedding keys (`OPENROUTER_API_KEY` and/or `GEMINI_API_KEY`), and your Telegram credentials:
    ```bash
    cp .env.example .env
    nano .env

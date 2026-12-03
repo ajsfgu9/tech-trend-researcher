@@ -45,6 +45,7 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
         f"- **Generated (UTC)**: `{payload['generated_at_utc']}`",
         f"- **Trigger**: `{payload['trigger_reason']}`",
         f"- **LLM Chain**: `{payload['llm_chain']}`",
+        f"- **Embedding Chain**: `{payload.get('embedding_chain', 'n/a')}`",
         "",
         "## Source Health",
         "",
@@ -190,7 +191,7 @@ def run_pipeline(
         len(db_configs),
     )
 
-    # Step 3: Output 1 — Strictly external trend clustering & platform-normalized ranking.
+    # Step 3: Output 1 — Strictly external UPGMA clustering & platform-normalized ranking.
     # Retain a wider pool (match_top_n) for matching so domain-niche trends aren't truncated
     # by general HN frontpage stories before Track 2A runs.
     all_external_trends = detect_external_trends(
@@ -232,6 +233,7 @@ def run_pipeline(
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "trigger_reason": trigger_reason,
         "llm_chain": llm.active_label(),
+        "embedding_chain": embedder.active_label(),
         "source_health": {
             "external_collectors": [st.to_dict() for st in collector_statuses],
             "bot_databases": db_health,
@@ -310,8 +312,10 @@ def main() -> None:
     auto_detect = os.getenv("AUTO_DETECT_SINGLE_DB", "true").strip().lower() in ("1", "true", "yes", "on")
 
     llm_client = DualLLMClient(provider="none") if args.no_llm else DualLLMClient()
+    embedder = EmbeddingEngine(state_store=StateStore(state_db))
 
     log.info("Configured LLM chain: %s", llm_client.active_label())
+    log.info("Configured embedding chain: %s", embedder.active_label())
     log.info("Configured source DBs: %s", [(c.name, c.db_path) for c in db_configs])
 
     daemon_enabled = (
@@ -339,6 +343,7 @@ def main() -> None:
             max_llm_trend_analyses=int(os.getenv("MAX_LLM_TREND_ANALYSES", "8")),
             max_llm_match_verifications=int(os.getenv("MAX_LLM_MATCH_VERIFICATIONS", "15")),
             llm_client=llm_client,
+            embedding_engine=embedder,
             auto_detect_single_db=auto_detect,
             trigger_reason=reason,
         )
