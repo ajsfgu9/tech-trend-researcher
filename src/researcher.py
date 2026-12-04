@@ -67,22 +67,24 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     else:
         lines.extend(
             [
-                "| Rank | Trend Score | Rate (/hr) | Velocity z | Platforms | Signals | Topic |",
-                "| --- | --- | --- | --- | --- | --- | --- |",
+                "| Rank | Trend Score | Conf | Rate (/hr) | Velocity z | Platforms | Signals | Topic |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for rank, tr in enumerate(out1, start=1):
             z_str = f"{tr['avg_velocity_z']:+.2f}" if tr.get("avg_velocity_z") is not None else "n/a"
+            conf_val = tr.get("evidence_confidence")
+            conf_str = f"{conf_val:.2f}" if isinstance(conf_val, (int, float)) else "-"
             plats = ", ".join(tr.get("platforms", []))
             lines.append(
-                f"| **{rank:02d}** | **{tr['trend_score']:.1f}** | {tr['max_engagement_rate_per_hour']:.1f} | "
+                f"| **{rank:02d}** | **{tr['trend_score']:.1f}** | `{conf_str}` | {tr['max_engagement_rate_per_hour']:.1f} | "
                 f"`{z_str}` | `{plats}` | {tr['signal_count']} | {tr['label'][:85]} |"
             )
 
     lines.extend(
         [
             "",
-            "## Output 2A: Trend-Jacking Bot DB Matches (Direct + Adjacent)",
+            "## Output 2A: Trend-Jacking Bot DB Matches (Utility + MMR Ranked)",
             "",
             f"- **Match Status**: **{out2['has_viral_db_matches']}**",
             f"- **Similarity Backend**: `{out2['similarity_backend']}`",
@@ -94,7 +96,7 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     if out2["has_viral_db_matches"] == "YES":
         lines.extend(
             [
-                "| Bot DB | ID | Type | Title | Domain | DB Rel | Match % | LLM Verified | Matched External Trend |",
+                "| Bot DB | ID | Type | Origin | Title | Utility | Match % | LLM Verified | Matched External Trend |",
                 "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
@@ -103,10 +105,11 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
                 "YES" if m["llm_verified"] is True else ("NO" if m["llm_verified"] is False else "n/a")
             )
             mtype = str(m.get("match_type") or "direct").upper()
+            corr = str(m.get("corroboration_type") or "cross_source")
+            util = float(m.get("match_utility_score") or 0.0)
             lines.append(
-                f"| `{m['bot_name']}` | `{m['db_item_id']}` | `{mtype}` | [{m['title'][:52]}]({m['url']}) | "
-                f"{m['domain'][:26]} | {m['db_relevance_score']:.1f} | **{m['combined_match_score']:.1f}%** | "
-                f"`{ver}` | {m['matched_trend_label'][:48]} |"
+                f"| `{m['bot_name']}` | `{m['db_item_id']}` | `{mtype}` | `{corr}` | [{m['title'][:48]}]({m['url']}) | "
+                f"**{util:.1f}** | {m['combined_match_score']:.1f}% | `{ver}` | {m['matched_trend_label'][:44]} |"
             )
 
     previral = out2.get("previral_standalone_picks") or []
@@ -155,6 +158,8 @@ def run_pipeline(
     db_match_threshold: float = 0.18,
     dense_match_threshold: float = 0.52,
     min_db_relevance: float = 7.0,
+    min_match_utility: float = 32.0,
+    match_mmr_lambda: float = 0.72,
     previral_lookback_hours: int = 72,
     previral_min_relevance: float = 7.5,
     max_previral_picks: int = 3,
@@ -198,7 +203,7 @@ def run_pipeline(
         len(db_configs),
     )
 
-    # Step 3: Output 1 — Strictly external UPGMA clustering & platform-normalized ranking.
+    # Step 3: Output 1 — Strictly external UPGMA clustering & Empirical-Bayes platform-normalized ranking.
     # Retain a wider pool (match_top_n) for matching so domain-niche trends aren't truncated
     # by general HN frontpage stories before Track 2A runs.
     all_external_trends = detect_external_trends(
@@ -212,7 +217,7 @@ def run_pipeline(
     for cluster in display_trends[:max_llm_trend_analyses]:
         cluster.llm_analysis = llm.analyze_external_trend(cluster)
 
-    # Step 4A: Track 2A — Cross-compare bot DB items strictly against the wider external pool
+    # Step 4A: Track 2A — Utility-first, Information-Gain & MMR cross-matching against external trends
     db_matches = match_db_items_to_external_trends(
         external_trends=all_external_trends,
         db_items=db_items,
@@ -221,6 +226,8 @@ def run_pipeline(
         match_threshold=db_match_threshold,
         dense_match_threshold=dense_match_threshold,
         max_llm_verifications=max_llm_match_verifications,
+        min_match_utility=min_match_utility,
+        mmr_lambda=match_mmr_lambda,
     )
 
     # Step 4B: Track 2B — X-native pre-viral engine on strictly fresh (<=72h) DB items
@@ -348,6 +355,8 @@ def main() -> None:
             db_match_threshold=float(os.getenv("DB_MATCH_THRESHOLD", "0.18")),
             dense_match_threshold=float(os.getenv("DENSE_MATCH_THRESHOLD", "0.52")),
             min_db_relevance=float(os.getenv("MIN_DB_RELEVANCE_SCORE", "7.0")),
+            min_match_utility=float(os.getenv("MIN_MATCH_UTILITY", "32.0")),
+            match_mmr_lambda=float(os.getenv("MATCH_MMR_LAMBDA", "0.72")),
             previral_lookback_hours=int(os.getenv("PREVIRAL_LOOKBACK_HOURS", "72")),
             previral_min_relevance=float(os.getenv("PREVIRAL_MIN_RELEVANCE", "7.5")),
             max_previral_picks=int(os.getenv("MAX_PREVIRAL_PICKS", "3")),

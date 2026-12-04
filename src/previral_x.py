@@ -22,7 +22,7 @@ engine operating strictly on fresh (<=72h fail-closed) upstream bot DB items:
 
 3. Quantitative Pre-Viral Alpha Signals (0-30 pts, zero extra external API calls):
    - Source Information Asymmetry (0-9): rewards primary engineering/preprints/releases
-     and specialist trade press over mainstream tech media already digested on X.
+     and specialist trade press over already-public aggregators or mainstream tech media.
    - Multi-Source / Cross-Bot Convergence (0-8): detects when >=2 independent sources
      or upstream bots converge on the same fresh bottleneck within 72h BEFORE HN/GitHub.
    - Corpus Surprise / Novelty vs. 14-Day Archive (0-7): rewards genuine breakthroughs
@@ -249,6 +249,17 @@ MAINSTREAM_SATURATED_SOURCES: tuple[str, ...] = (
     "gizmodo",
 )
 
+# Already-public social/aggregator feeds (lower pre-HN asymmetry, softly calibrated rather than banned)
+AGGREGATOR_PUBLIC_SOURCES: tuple[str, ...] = (
+    "hacker news",
+    "hackernews",
+    "ycombinator",
+    "show hn",
+    "ask hn",
+)
+
+_HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\b", re.IGNORECASE)
+
 FRESHNESS_HALF_LIFE_HOURS = 24.0
 
 
@@ -300,6 +311,14 @@ def _extract_entities_and_cashtags(low_text: str) -> tuple[list[str], list[str]]
 
 def _score_source_asymmetry(item: BotDBItem) -> tuple[float, str]:
     src = f"{item.source} {item.source_type} {item.url}".lower()
+    src_only = (item.source or "").strip().lower()
+    # Softly calibrate HN-sourced DB items (already visible on HN, still allowed to compete on merit)
+    if (
+        any(k in src for k in AGGREGATOR_PUBLIC_SOURCES)
+        or src_only in {"hn", "hn_algolia"}
+        or bool(_HN_PREFIX_RE.match((item.title or "").strip()))
+    ):
+        return 2.5, ""
     if any(k in src for k in PRIMARY_HIGH_ASYMMETRY_SOURCES) or item.source_type.lower() in {
         "research",
         "preprint",
