@@ -113,24 +113,30 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Output 2B: Pre-Viral Standalone X Picks (Before External Confirmation)",
+            "## Output 2B: Pre-Viral Standalone X Picks (Strict <=72h First-Mover)",
             "",
         ]
     )
     if not previral:
-        lines.append("_No fresh standalone pre-viral DB picks met the score threshold in this window._")
+        lines.append("_No fresh (<72h) standalone pre-viral DB picks met the score threshold in this window._")
     else:
         lines.extend(
             [
-                "| Bot DB | ID | X Virality | Mode | Title | Drivers |",
-                "| --- | --- | --- | --- | --- | --- |",
+                "| Bot DB | ID | Age | X Score | Quant | Archetype | Cashtags | Title | Drivers |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for p in previral:
-            drivers = "; ".join(p.get("virality_drivers") or [])[:70]
+            age_val = p.get("published_age_hours")
+            age_str = f"{age_val:.0f}h" if isinstance(age_val, (int, float)) else "-"
+            q_val = p.get("quant_previral_score")
+            q_str = f"{q_val:.1f}" if isinstance(q_val, (int, float)) else "-"
+            arch = str(p.get("x_archetype") or "-")
+            tags = " ".join(p.get("target_cashtags") or []) or "-"
+            drivers = "; ".join(p.get("virality_drivers") or [])[:65]
             lines.append(
-                f"| `{p['bot_name']}` | `{p['db_item_id']}` | **{p['x_virality_score']:.1f}** | "
-                f"`{p['scoring_mode']}` | [{p['title'][:52]}]({p['url']}) | {drivers} |"
+                f"| `{p['bot_name']}` | `{p['db_item_id']}` | `{age_str}` | **{p['x_virality_score']:.1f}** | "
+                f"`{q_str}` | `{arch}` | `{tags}` | [{p['title'][:48]}]({p['url']}) | {drivers} |"
             )
 
     return "\n".join(lines)
@@ -152,6 +158,7 @@ def run_pipeline(
     previral_lookback_hours: int = 72,
     previral_min_relevance: float = 7.5,
     max_previral_picks: int = 3,
+    previral_cooldown_hours: int = 24,
     max_llm_trend_analyses: int = 8,
     max_llm_match_verifications: int = 15,
     llm_client: DualLLMClient | None = None,
@@ -216,7 +223,7 @@ def run_pipeline(
         max_llm_verifications=max_llm_match_verifications,
     )
 
-    # Step 4B: Track 2B — Score fresh high-conviction DB items for standalone pre-viral X potential
+    # Step 4B: Track 2B — X-native pre-viral engine on strictly fresh (<=72h) DB items
     matched_urls = {str(m.get("url") or "") for m in db_matches.get("matched_database_items", [])}
     previral_picks = select_previral_standalone_picks(
         db_items=db_items,
@@ -225,6 +232,10 @@ def run_pipeline(
         lookback_hours=previral_lookback_hours,
         min_relevance=previral_min_relevance,
         max_picks=max_previral_picks,
+        external_trends=all_external_trends,
+        embedding_engine=embedder,
+        state_store=state_store,
+        cooldown_hours=previral_cooldown_hours,
     )
     db_matches["previral_standalone_picks"] = previral_picks
     db_matches["previral_count"] = len(previral_picks)
@@ -340,6 +351,7 @@ def main() -> None:
             previral_lookback_hours=int(os.getenv("PREVIRAL_LOOKBACK_HOURS", "72")),
             previral_min_relevance=float(os.getenv("PREVIRAL_MIN_RELEVANCE", "7.5")),
             max_previral_picks=int(os.getenv("MAX_PREVIRAL_PICKS", "3")),
+            previral_cooldown_hours=int(os.getenv("PREVIRAL_COOLDOWN_HOURS", "24")),
             max_llm_trend_analyses=int(os.getenv("MAX_LLM_TREND_ANALYSES", "8")),
             max_llm_match_verifications=int(os.getenv("MAX_LLM_MATCH_VERIFICATIONS", "15")),
             llm_client=llm_client,

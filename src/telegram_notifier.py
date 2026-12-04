@@ -123,12 +123,12 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
     lines.extend(
         [
             "━━━━━━━━━━━━━━━━━━━━",
-            "⚡ <b>PART 2B: PRE-VIRAL STANDALONE X PICKS (FIRST-MOVER)</b>",
+            "⚡ <b>PART 2B: PRE-VIRAL STANDALONE X PICKS (FIRST-MOVER &lt;=72h)</b>",
             "━━━━━━━━━━━━━━━━━━━━",
         ]
     )
     if not previral_picks:
-        lines.append("<i>No fresh standalone pre-viral DB picks above threshold in this window.</i>")
+        lines.append("<i>No fresh (&lt;=72h) standalone pre-viral DB picks above threshold in this window.</i>")
     else:
         for p in previral_picks[:4]:
             url = str(p.get("url") or "")
@@ -138,13 +138,28 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
                 if url.startswith(("http://", "https://"))
                 else title
             )
-            drivers = ", ".join(p.get("virality_drivers") or [])[:140]
+            age_val = p.get("published_age_hours")
+            age_part = f" | Age: <code>{age_val:.0f}h</code>" if isinstance(age_val, (int, float)) else ""
+            quant_val = p.get("quant_previral_score")
+            quant_part = f" (Quant: <code>{quant_val:.1f}</code>)" if isinstance(quant_val, (int, float)) and quant_val > 0 else ""
+            arch = str(p.get("x_archetype") or "").strip()
+            tags = " ".join(p.get("target_cashtags") or [])
+            fmt = str(p.get("recommended_format") or "").strip()
+            drivers = ", ".join(p.get("virality_drivers") or [])[:150]
             lines.append(
                 f"🚀 <b>[{_esc(p.get('bot_name'))} #{p.get('db_item_id')}] {title_link}</b>\n"
-                f"• X Virality: <code>{p.get('x_virality_score', 0):.1f}/100</code> | "
-                f"DB Rel: <code>{p.get('db_relevance_score', 0):.1f}</code> | "
+                f"• X Virality: <code>{p.get('x_virality_score', 0):.1f}/100</code>{quant_part}{age_part} | "
                 f"Mode: <code>{_esc(p.get('scoring_mode') or 'deterministic')}</code>"
             )
+            meta_bits = []
+            if arch:
+                meta_bits.append(f"Archetype: <code>{_esc(arch)}</code>")
+            if tags:
+                meta_bits.append(f"Cashtags: <code>{_esc(tags)}</code>")
+            if fmt:
+                meta_bits.append(f"Format: <code>{_esc(fmt)}</code>")
+            if meta_bits:
+                lines.append("• " + " | ".join(meta_bits))
             if drivers:
                 lines.append(f"• Drivers: {_esc(drivers)}")
             if p.get("x_hook"):
@@ -153,6 +168,8 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
                 lines.append(f"• Sniper Reply: <i>{_esc(str(p['sniper_reply_angle'])[:220])}</i>")
             if p.get("visual_idea"):
                 lines.append(f"• Visual: {_esc(str(p['visual_idea'])[:150])}")
+            if p.get("first_30m_playbook"):
+                lines.append(f"• 30m Playbook: {_esc(str(p['first_30m_playbook'])[:180])}")
             lines.append("")
 
     return "\n".join(lines).strip()
@@ -209,6 +226,7 @@ def send_telegram_message(
         except Exception as exc:
             log.warning("Telegram sendMessage failed: %s", exc)
             all_ok = False
+
     return all_ok
 
 
@@ -227,6 +245,7 @@ def send_telegram_document(
     api_url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
     bio = io.BytesIO(content_str.encode("utf-8"))
     bio.name = filename
+
     try:
         resp = http.post(
             api_url,

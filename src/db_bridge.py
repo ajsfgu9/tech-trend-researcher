@@ -24,6 +24,7 @@ from typing import Iterator
 
 from src.models import BotDBItem, SourceDBConfig
 from src.state_store import StateStore
+from src.time_utils import is_placeholder_timestamp, parse_timestamp_utc
 
 log = logging.getLogger(__name__)
 
@@ -99,23 +100,6 @@ def resolve_db_path(db_path: str, auto_detect_single_db: bool = True) -> str | N
         parent,
         ", ".join(os.path.basename(c) for c in candidates),
     )
-    return None
-
-
-def _parse_iso_utc(raw_ts: str) -> datetime | None:
-    if not raw_ts:
-        return None
-    text = raw_ts.strip()
-    try:
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        pass
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
     return None
 
 
@@ -227,9 +211,20 @@ def load_bot_db_items(
 
             for row in rows:
                 d = dict(row)
-                pub_str = str(d.get("published_at") or d.get("created_at") or "").strip()
-                pub_dt = _parse_iso_utc(pub_str)
-                if pub_dt is not None and pub_dt < cutoff:
+                raw_pub = str(d.get("published_at") or "").strip()
+                raw_created = str(d.get("created_at") or "").strip()
+                pub_dt = parse_timestamp_utc(raw_pub)
+                created_dt = parse_timestamp_utc(raw_created)
+
+                # Enforce lookback accurately across RFC 2822 RSS dates, ISO-8601, and scraped strings.
+                if pub_dt is not None:
+                    if pub_dt < cutoff:
+                        continue
+                elif created_dt is not None:
+                    if created_dt < cutoff:
+                        continue
+                elif not is_placeholder_timestamp(raw_pub):
+                    # Unparseable published_at with no valid created_at: do not leak stale rows
                     continue
 
                 rel = float(d.get("relevance_score") or 0.0)
@@ -258,7 +253,7 @@ def load_bot_db_items(
                         title=str(d.get("title") or "").strip(),
                         source=str(d.get("source") or config.name).strip(),
                         source_type=str(d.get("source_type") or "").strip(),
-                        published_at=pub_str,
+                        published_at=raw_pub,
                         domain=domain,
                         bottleneck_addressed=str(d.get("bottleneck_addressed") or "").strip(),
                         specific_tech=str(d.get("specific_tech") or "").strip(),
@@ -266,6 +261,7 @@ def load_bot_db_items(
                         why_it_matters=str(d.get("why_it_matters") or "").strip(),
                         thesis=thesis,
                         raw_summary=str(d.get("raw_summary") or d.get("summary") or "").strip(),
+                        created_at=raw_created,
                     )
                 )
         return items, "ok"

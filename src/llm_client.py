@@ -34,6 +34,22 @@ log = logging.getLogger(__name__)
 SUPPORTED_LLM_PROVIDERS = {"openrouter", "gemini", "none"}
 AUTH_FAILURE_STATUS_CODES = frozenset({401, 402, 403})
 DEFAULT_AUTH_COOLDOWN_SECONDS = 3600.0
+VALID_X_ARCHETYPES = frozenset(
+    {
+        "contrarian_bottleneck",
+        "benchmark_shock",
+        "supply_chain_alpha",
+        "architecture_breakdown",
+        "david_vs_goliath",
+    }
+)
+VALID_X_FORMATS = frozenset(
+    {
+        "single_post_with_chart",
+        "3_post_mini_thread",
+        "quote_tweet_sniper",
+    }
+)
 
 
 def normalize_provider(name: str | None) -> str:
@@ -458,54 +474,90 @@ class DualLLMClient:
         self,
         db_items: list[BotDBItem],
         max_picks: int = 3,
+        candidate_context: dict[str, dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Score fresh high-relevance DB items directly for standalone pre-viral X/Twitter potential.
+        """Score strictly fresh DB items for standalone X/Twitter pre-viral breakout potential.
 
-        Runs in a single batched LLM call so stories discovered early by your 3 bots
-        are surfaced BEFORE Hacker News or GitHub picks them up.
+        Calibrated to X's 2026 Phoenix (`xai-org/x-algorithm`) ranking mechanics:
+        - Reply, Quote & Mutual-Reply Polarity (0-30, models Phoenix reply/QT/mutual-follow reply multipliers)
+        - Copy-Link & DM-Share Reference Density (0-25, models Phoenix `share_via_copy_link` ~28x & `share_via_dm`)
+        - Out-of-Network X Liquidity Bridge (0-20, links niche mechanisms to $NVDA/$TSM/flagship debates)
+        - Pre-Viral Timing & Info Asymmetry (0-15, rewards primary papers/supply-chain edge over PR fluff)
+        - Native Visual & Dwell Potential (0-10, chart/table/die-shot; ZERO root URL)
         """
         if not db_items or not self.has_available_provider() or max_picks <= 0:
             return []
 
         shortlist = db_items[:15]
         valid_ids = {item.composite_id for item in shortlist}
-        items_block = "\n".join(
-            (
-                f"- ID: {it.composite_id} | DB: {it.bot_name} | Rel: {it.relevance_score:.1f} | "
-                f"Domain: {it.domain} | Tech: {it.specific_tech}\n"
+        ctx_map = candidate_context or {}
+
+        lines: list[str] = []
+        for it in shortlist:
+            ctx = ctx_map.get(it.composite_id) or {}
+            age_h = ctx.get("age_hours")
+            age_str = f"{age_h:.1f}h" if isinstance(age_h, (int, float)) else "fresh"
+            q_score = ctx.get("quant_previral_score")
+            q_str = f"{q_score:.1f}" if isinstance(q_score, (int, float)) else "n/a"
+            conv = int(ctx.get("convergence_count") or 1)
+            nov = ctx.get("corpus_novelty_pct")
+            nov_str = f"{nov}%" if isinstance(nov, (int, float)) else "n/a"
+            tags = " ".join(ctx.get("target_cashtags") or []) or "-"
+            adj = str(ctx.get("adjacent_external_trend") or "").strip()
+            adj_line = f"\n  Adjacent Hot Debate: {adj}" if adj else ""
+            lines.append(
+                f"- ID: {it.composite_id} | DB: {it.bot_name} | Age: {age_str} | "
+                f"Source: {it.source} ({it.source_type or 'rss'}) | Rel: {it.relevance_score:.1f} | "
+                f"QuantX: {q_str} | Conv: {conv}x | Novelty: {nov_str} | Cashtags: {tags}\n"
                 f"  Title: {it.title}\n"
+                f"  Domain: {it.domain} | Tech: {it.specific_tech}\n"
                 f"  Bottleneck: {it.bottleneck_addressed}\n"
-                f"  Why: {it.why_it_matters[:240]}"
+                f"  Why: {it.why_it_matters[:260]}\n"
+                f"  Thesis: {it.thesis[:180]}{adj_line}"
             )
-            for it in shortlist
-        )
+        items_block = "\n".join(lines)
 
         system_prompt = (
-            "You are an elite tech & markets X/Twitter strategist identifying PRE-VIRAL stories "
-            "from private intelligence databases BEFORE mainstream tech Twitter notices them. "
-            "Score each candidate 0-100 across 4 equal criteria (0-25 each):\n"
-            "1. Flagship Entity Tie-in (NVIDIA, TSMC, ASML, OpenAI, Anthropic, Google, AMD, Meta, Apple, Tesla, etc.)\n"
-            "2. Concrete Shock Number (verifiable %, latency cut, yield ceiling, cost drop, physical metric)\n"
-            "3. Debate / Contrarian Trigger (challenges consensus or exposes an overlooked bottleneck)\n"
-            "4. Visualizability (pairs cleanly with a cropped paper chart, architecture diagram, or 3-row table)\n"
-            "Never write boring news summaries ('New paper shows...'). Lead with tension, stakes, or a "
-            "hidden bottleneck. Put ZERO external URLs in x_hook. Return strict JSON only."
+            "You are a ruthless X/Twitter (FinTwit + AI/Semiconductor Engineering Twitter) growth "
+            "strategist hunting PRE-VIRAL breakthroughs from private research databases BEFORE "
+            "mainstream X accounts or Hacker News catch on.\n"
+            "Score each candidate 0-100 using X's 2026 Phoenix (`xai-org/x-algorithm`) ranking mechanics:\n"
+            "1. Reply, Quote & Mutual-Reply Polarity (0-30): Will engineers/traders reply and quote-tweet "
+            "with strong takes? (Phoenix heavily weights replies, quotes, and mutual-follow replies over likes.)\n"
+            "2. Copy-Link & DM-Share Reference Density (0-25): Hard numbers, yield/latency/cost deltas, "
+            "or physical limits people copy-link (~28x a like in Phoenix) and paste into Slack/Discord/DMs.\n"
+            "3. Out-of-Network X Liquidity Bridge (0-20): Connects a niche mechanism to high-liquidity "
+            "X tickers/entities ($NVDA, $TSM, $ASML, $AMD, $AVGO, $MU, OpenAI, Anthropic, etc.).\n"
+            "4. Pre-Viral Timing & Info Asymmetry (0-15): Primary research/supply-chain edge X hasn't "
+            "digested yet. HARD REJECT corporate PR, partnerships, incremental patch notes, or stale consensus.\n"
+            "5. Native Visual & Dwell Potential (0-10): Pairs cleanly with one cropped chart, die-shot, "
+            "or 3-row table that holds dwell time.\n"
+            "STRICT ANTI-SLOP RULES:\n"
+            "- BANNED openers: 'Most people are watching...', 'Everyone is talking about...', "
+            "'New paper shows...', 'In a groundbreaking...', 'Thread', hashtag/emoji spam.\n"
+            "- Sound like a sharp semiconductor/AI systems insider dropping concrete stakes in <=240 chars.\n"
+            "- ZERO external URLs in x_hook (links destroy X reach; link goes in reply #1).\n"
+            "Return strict JSON only."
         )
         user_prompt = (
-            f"Evaluate these {len(shortlist)} fresh database items and select up to {max_picks} "
-            "highest-potential PRE-VIRAL picks (score >= 60):\n\n"
+            f"Evaluate these {len(shortlist)} fresh (<72h) database items and pick up to {max_picks} "
+            "true PRE-VIRAL X/Twitter bangers (score >= 62; return fewer if none deserve it):\n\n"
             f"{items_block}\n\n"
             "Return JSON with exact schema:\n"
             "{\n"
             '  "picks": [\n'
             "    {\n"
             '      "composite_id": "exact ID from above",\n'
-            '      "x_virality_score": 85,\n'
-            '      "virality_drivers": ["short driver 1", "short driver 2", "short driver 3"],\n'
-            '      "x_hook": "Contrarian/stakes-first <=240 char root post with concrete numbers (NO URL)",\n'
-            '      "sniper_reply_angle": "<=220 char data-backed reply/QT angle to drop under big threads in this vertical",\n'
-            '      "reply_prompt": "1 sharp question that triggers engineer/investor debate in replies",\n'
-            '      "visual_idea": "1 specific native chart/table/diagram screenshot to attach"\n'
+            '      "x_virality_score": 86,\n'
+            '      "x_archetype": "contrarian_bottleneck" | "benchmark_shock" | "supply_chain_alpha" | "architecture_breakdown" | "david_vs_goliath",\n'
+            '      "target_cashtags": ["$TSM", "$NVDA"],\n'
+            '      "recommended_format": "single_post_with_chart" | "3_post_mini_thread" | "quote_tweet_sniper",\n'
+            '      "virality_drivers": ["specific driver 1", "specific driver 2", "specific driver 3"],\n'
+            '      "x_hook": "Insider, concrete-numbers <=240 char root post (NO URL, NO cliché opener)",\n'
+            '      "sniper_reply_angle": "<=220 char data-backed reply/QT to drop under a big active X thread",\n'
+            '      "reply_prompt": "1 polarizing engineering/market question that forces replies",\n'
+            '      "visual_idea": "1 specific native chart/table/die-shot crop to attach",\n'
+            '      "first_30m_playbook": "1 concise action plan to clear X\'s early velocity window (native visual, link in reply #1, reply fast to pushbacks)"\n'
             "    }\n"
             "  ]\n"
             "}"
@@ -532,15 +584,22 @@ class DualLLMClient:
                 continue
             seen.add(cid)
             drivers = [str(d).strip() for d in (entry.get("virality_drivers") or []) if str(d).strip()][:5]
+            raw_arch = str(entry.get("x_archetype") or "").strip().lower()
+            raw_fmt = str(entry.get("recommended_format") or "").strip().lower()
+            raw_tags = [str(t).strip() for t in (entry.get("target_cashtags") or []) if str(t).strip()][:5]
             cleaned.append(
                 {
                     "composite_id": cid,
                     "x_virality_score": round(score, 1),
+                    "x_archetype": raw_arch if raw_arch in VALID_X_ARCHETYPES else "",
+                    "target_cashtags": raw_tags,
+                    "recommended_format": raw_fmt if raw_fmt in VALID_X_FORMATS else "",
                     "virality_drivers": drivers,
                     "x_hook": str(entry.get("x_hook") or "").strip(),
                     "sniper_reply_angle": str(entry.get("sniper_reply_angle") or "").strip(),
                     "reply_prompt": str(entry.get("reply_prompt") or "").strip(),
                     "visual_idea": str(entry.get("visual_idea") or "").strip(),
+                    "first_30m_playbook": str(entry.get("first_30m_playbook") or "").strip(),
                 }
             )
 

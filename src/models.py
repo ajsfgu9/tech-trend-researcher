@@ -33,6 +33,7 @@ class BotDBItem:
     why_it_matters: str
     thesis: str
     raw_summary: str
+    created_at: str = ""
 
     def semantic_text(self) -> str:
         parts = [
@@ -220,7 +221,7 @@ class DBViralMatch:
 
 @dataclass
 class PreViralPick:
-    """Track 2B: Fresh high-conviction bot DB item scored directly for pre-viral X/Twitter potential."""
+    """Track 2B: Fresh high-conviction bot DB item scored for X/Twitter pre-viral breakout potential."""
 
     bot_name: str
     db_item_id: int
@@ -240,6 +241,17 @@ class PreViralPick:
     sniper_reply_angle: str = ""
     reply_prompt: str = ""
     visual_idea: str = ""
+    published_age_hours: float | None = None
+    quant_previral_score: float = 0.0
+    blended_previral_score: float = 0.0
+    x_archetype: str = ""
+    target_cashtags: list[str] = field(default_factory=list)
+    recommended_format: str = ""
+    first_30m_playbook: str = ""
+    convergence_count: int = 1
+    corpus_novelty: float = 1.0
+    adjacent_external_trend: str = ""
+    x_signal_breakdown: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
