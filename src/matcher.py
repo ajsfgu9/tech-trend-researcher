@@ -1,23 +1,39 @@
 """Cross-matcher (Track 2A) and Track 2B pre-viral facade for the 3 upstream bot databases.
 
-Zero circular leakage:
+Architectural guarantees (zero brittle platform bans, zero circular leakage):
 - Track 2A compares upstream bot DB items strictly against live external trend clusters
-  using focused `match_text()` representations and overlap-coefficient lexical scoring.
-  When clusters already carry L2-normalized dense centroids from external clustering
-  (matching the active embedding backend), Track 2A reuses them directly so external
-  clusters are never re-embedded unnecessarily.
-  If Output 1 is empty, Track 2A strictly returns `has_viral_db_matches: "NO"` with 0 matches.
+  using focused `match_text()` representations, dense centroid reuse, and
+  Szymkiewicz–Simpson lexical overlap.
+- Utility-First Pairing & Continuous Information Gain:
+  Instead of sorting solely by raw text similarity (which lets a 100%-similar self-echo
+  on a weak 1-signal cluster beat a 75%-similar specialist report on a major wave) or
+  hard-banning any platform (which would blind the radar to genuine HN-first breakouts),
+  every `(db_item, external_cluster)` pair is scored by continuous Match Utility:
+      U = 100 * (0.45 * S_match + 0.35 * T_norm + 0.20 * Q_db) * I_gain
+  where `I_gain` continuously rewards independent cross-source corroboration (1.0),
+  mildly discounts same-platform related threads (0.68..0.85), and scales exact
+  same-origin self-echoes by genuine breakout strength (0.20..0.58) so weak self-echoes
+  sink naturally below `min_match_utility` while explosive exclusive breakouts survive.
+- Online Maximal Marginal Relevance (MMR) Diversity Reranking:
+  Balances utility against semantic, cluster, and source-bucket redundancy without rigid
+  hard caps—and updates only on accepted matches so LLM-rejected false positives never
+  penalize subsequent valid candidates.
+- If Output 1 is empty, Track 2A strictly returns `has_viral_db_matches: "NO"` with 0 matches.
 - Track 2B (`src/previral_x.py`) scores strictly fresh (<=72h fail-closed) high-conviction
-  DB items using an X/Twitter Heavy-Ranker / Phoenix-calibrated pre-viral engine.
+  DB items using an X/Twitter Phoenix-calibrated pre-viral engine.
 """
 
 from __future__ import annotations
 
 import logging
+import re
+from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import numpy as np
 
+from src.external_collectors import canonicalize_url
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, DBViralMatch, ExternalTrendCluster
 from src.previral_x import select_previral_standalone_picks
@@ -30,10 +46,163 @@ from src.similarity import (
 
 log = logging.getLogger(__name__)
 
+_HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\s*[:\-–—]?\s*", re.IGNORECASE)
+_SHOW_HN_PREFIX_RE = re.compile(r"^show\s+hn\b", re.IGNORECASE)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
 __all__ = [
     "match_db_items_to_external_trends",
     "select_previral_standalone_picks",
 ]
+
+
+@dataclass
+class _MatchCandidate:
+    db_idx: int
+    utility: float
+    combined: float
+    info_gain: float
+    corroboration_type: str
+    trend: ExternalTrendCluster
+    item: BotDBItem
+    sem_sim: float
+    lex_sim: float
+    shared_terms: list[str]
+    source_bucket: str
+
+
+def _normalize_title_for_dedup(title: str) -> str:
+    """Normalize a title for self-echo detection across HN/aggregator prefixes."""
+    stripped = _HN_PREFIX_RE.sub("", (title or "").strip().lower())
+    return _NON_ALNUM_RE.sub(" ", stripped).strip()
+
+
+def _infer_db_origin_platform(item: BotDBItem) -> str | None:
+    """Infer whether a DB item originated from one of the same live platforms as Output 1."""
+    src = (item.source or "").strip().lower()
+    src_type = (item.source_type or "").strip().lower()
+    title_low = (item.title or "").strip().lower()
+    host = urlsplit((item.url or "").strip()).netloc.lower().removeprefix("www.")
+
+    if (
+        "hacker news" in src
+        or "hackernews" in src
+        or src in {"hn", "hn_algolia", "show_hn", "ask_hn"}
+        or "hacker_news" in src_type
+        or src_type in {"hn", "hn_algolia"}
+        or host == "news.ycombinator.com"
+        or bool(_HN_PREFIX_RE.match(title_low))
+    ):
+        return "hacker_news"
+
+    if "github" in src or "github" in src_type or host == "github.com":
+        return "github"
+
+    if "hugging face" in src or "huggingface" in src or host == "huggingface.co":
+        return "hf_daily_papers"
+
+    if "lobste.rs" in src or "lobsters" in src or host == "lobste.rs":
+        return "lobsters"
+
+    if "reddit" in src or src.startswith("r/") or host.endswith("reddit.com"):
+        return "reddit"
+
+    if "bluesky" in src or host in {"bsky.app", "bsky.social"}:
+        return "bluesky"
+
+    if "twitter" in src or "x (api" in src or "x/twitter" in src or host in {"x.com", "twitter.com"}:
+        return "x_twitter"
+
+    return None
+
+
+def _source_bucket_key(item: BotDBItem) -> str:
+    """Group items by source bucket for soft MMR source-diversity scoring."""
+    if _SHOW_HN_PREFIX_RE.match((item.title or "").strip()):
+        return "show_hn"
+    src = (item.source or "").strip().lower()
+    if "hacker news" in src or "hackernews" in src or src in {"hn", "hn_algolia"}:
+        return "hacker_news"
+    return src or item.bot_name
+
+
+def _compute_information_gain(
+    db_origin: str | None,
+    canon_db_url: str,
+    norm_db_title: str,
+    trend: ExternalTrendCluster,
+    cluster_urls: set[str],
+    cluster_titles: set[str],
+    cluster_platforms: set[str],
+) -> tuple[float, str]:
+    """Compute continuous Information Gain factor in [0.20, 1.00] without hard platform bans.
+
+    - Independent cross-source validation (specialist DB -> HN, OR HN DB -> multi-platform wave):
+      `1.00` (`cross_source`).
+    - Same-platform related (different URL & title on single-platform cluster):
+      `0.68 .. 0.85` scaled by cluster evidence confidence (`same_platform_related`).
+    - Exact same-origin self-echo (same URL or title on single-platform cluster from own origin):
+      `0.20 .. 0.58` scaled smoothly by `evidence_confidence * min(1, trend_score / 75)` (`self_echo`).
+      Weak self-echoes drop below the utility floor naturally; genuinely explosive exclusive
+      breakouts are never forcefully deleted and can still surface cleanly.
+    """
+    if db_origin is None or cluster_platforms != {db_origin}:
+        return 1.0, "cross_source"
+
+    conf = max(0.0, min(1.0, float(trend.evidence_confidence)))
+    is_exact_self = (
+        canon_db_url in cluster_urls
+        or (bool(norm_db_title) and norm_db_title in cluster_titles)
+    )
+    if is_exact_self:
+        breakout = min(1.0, max(0.0, float(trend.trend_score) / 75.0))
+        gain = 0.20 + 0.38 * conf * breakout
+        return round(gain, 3), "self_echo"
+
+    gain = 0.68 + 0.17 * conf
+    return round(gain, 3), "same_platform_related"
+
+
+def _compute_match_utility(
+    combined_sim: float,
+    trend: ExternalTrendCluster,
+    item: BotDBItem,
+    info_gain: float,
+) -> float:
+    """Unified 0-100 Track 2A Match Utility fusing semantic fit, trend momentum, DB conviction & info gain."""
+    s_fit = max(0.0, min(1.0, float(combined_sim)))
+    t_norm = max(0.0, min(1.0, float(trend.trend_score) / 100.0))
+    q_db = 0.65 + 0.35 * max(0.0, min(1.0, (float(item.relevance_score) - 7.0) / 3.0))
+    base_utility = 0.45 * s_fit + 0.35 * t_norm + 0.20 * q_db
+    return round(min(100.0, max(0.0, 100.0 * base_utility * info_gain)), 1)
+
+
+def _compute_candidate_item_similarity(
+    candidates: list[_MatchCandidate],
+    db_dense: np.ndarray | None,
+    db_sparse: list[dict[str, float]],
+) -> np.ndarray:
+    """Compute pairwise semantic similarity among surviving Track 2A candidates for MMR."""
+    m = len(candidates)
+    if m == 0:
+        return np.zeros((0, 0), dtype=np.float32)
+    idxs = [c.db_idx for c in candidates]
+    if db_dense is not None:
+        sub = db_dense[idxs]
+        return np.clip(sub @ sub.T, 0.0, 1.0)
+    sub_sparse = [db_sparse[i] for i in idxs]
+    return sparse_cosine_similarity_matrix(sub_sparse, sub_sparse)
+
+
+def _pairwise_redundancy(
+    cand_a: _MatchCandidate,
+    cand_b: _MatchCandidate,
+    item_sim: float,
+) -> float:
+    """Soft redundancy in [0, 1] combining semantic overlap, shared cluster, and shared source bucket."""
+    same_cluster = 1.0 if cand_a.trend.cluster_id == cand_b.trend.cluster_id else 0.0
+    same_source = 1.0 if cand_a.source_bucket == cand_b.source_bucket else 0.0
+    return min(1.0, 0.50 * max(0.0, item_sim) + 0.30 * same_cluster + 0.25 * same_source)
 
 
 def match_db_items_to_external_trends(
@@ -44,6 +213,8 @@ def match_db_items_to_external_trends(
     match_threshold: float = 0.18,
     dense_match_threshold: float = 0.52,
     max_llm_verifications: int = 15,
+    min_match_utility: float = 32.0,
+    mmr_lambda: float = 0.72,
 ) -> dict[str, Any]:
     """Track 2A: Cross-compare upstream bot DB items strictly against live external trend clusters."""
     if not external_trends or not db_items:
@@ -128,18 +299,34 @@ def match_db_items_to_external_trends(
         eff_threshold = match_threshold
         backend = "tfidf_bm25"
 
-    candidates: list[tuple[float, ExternalTrendCluster, BotDBItem, float, float, list[str]]] = []
+    # Precompute cluster metadata for continuous information-gain evaluation
+    cluster_urls: list[set[str]] = [
+        {canonicalize_url(s.url) for s in t.signals if s.url}
+        for t in external_trends
+    ]
+    cluster_titles: list[set[str]] = [
+        {nt for s in t.signals if (nt := _normalize_title_for_dedup(s.title))}
+        for t in external_trends
+    ]
+    cluster_platforms: list[set[str]] = [
+        {p.strip().lower() for p in t.platforms if p}
+        for t in external_trends
+    ]
+
+    candidates: list[_MatchCandidate] = []
     seen_urls: set[str] = set()
+    below_utility_floor = 0
 
     for db_idx, item in enumerate(db_items):
-        if not item.url or item.url in seen_urls:
+        canon_db_url = canonicalize_url(item.url)
+        if not canon_db_url or canon_db_url in seen_urls:
             continue
 
-        best_score = 0.0
-        best_trend: ExternalTrendCluster | None = None
-        best_sem = 0.0
-        best_lex = 0.0
-        best_shared: list[str] = []
+        db_origin = _infer_db_origin_platform(item)
+        norm_db_title = _normalize_title_for_dedup(item.title)
+
+        best_cand: _MatchCandidate | None = None
+        any_above_sim = False
 
         for t_idx, trend in enumerate(external_trends):
             sem_sim = float(semantic_sim_mat[db_idx, t_idx])
@@ -160,26 +347,92 @@ def match_db_items_to_external_trends(
                     continue
                 combined = 0.60 * sem_sim + 0.40 * lex_sim
 
-            if combined > best_score:
-                best_score = combined
-                best_trend = trend
-                best_sem = sem_sim
-                best_lex = lex_sim
-                best_shared = shared_terms
+            if combined < eff_threshold:
+                continue
 
-        if best_trend is not None and best_score >= eff_threshold:
-            seen_urls.add(item.url)
-            candidates.append((best_score, best_trend, item, best_sem, best_lex, best_shared))
+            any_above_sim = True
+            info_gain, corr_type = _compute_information_gain(
+                db_origin=db_origin,
+                canon_db_url=canon_db_url,
+                norm_db_title=norm_db_title,
+                trend=trend,
+                cluster_urls=cluster_urls[t_idx],
+                cluster_titles=cluster_titles[t_idx],
+                cluster_platforms=cluster_platforms[t_idx],
+            )
+            utility = _compute_match_utility(combined, trend, item, info_gain)
 
-    candidates.sort(
-        key=lambda row: (row[0], row[1].trend_score, row[2].relevance_score),
+            if best_cand is None or (utility, combined, trend.trend_score) > (
+                best_cand.utility,
+                best_cand.combined,
+                best_cand.trend.trend_score,
+            ):
+                best_cand = _MatchCandidate(
+                    db_idx=db_idx,
+                    utility=utility,
+                    combined=combined,
+                    info_gain=info_gain,
+                    corroboration_type=corr_type,
+                    trend=trend,
+                    item=item,
+                    sem_sim=sem_sim,
+                    lex_sim=lex_sim,
+                    shared_terms=shared_terms,
+                    source_bucket=_source_bucket_key(item),
+                )
+
+        if best_cand is not None:
+            if best_cand.utility >= float(min_match_utility):
+                seen_urls.add(canon_db_url)
+                candidates.append(best_cand)
+            elif any_above_sim:
+                below_utility_floor += 1
+
+    if below_utility_floor:
+        log.info(
+            "Track 2A utility gate (min=%.1f) filtered %d low-utility/weak self-echo candidate(s).",
+            min_match_utility,
+            below_utility_floor,
+        )
+
+    # Online Maximal Marginal Relevance (MMR) selection over utility-scored candidates.
+    # Balances match utility against semantic + cluster + source-bucket redundancy, and
+    # updates the selected set ONLY on LLM-accepted matches so false positives never distort diversity.
+    cand_sim_mat = _compute_candidate_item_similarity(candidates, db_dense, db_sparse)
+    lam = max(0.0, min(1.0, float(mmr_lambda)))
+
+    remaining: list[int] = sorted(
+        range(len(candidates)),
+        key=lambda i: (candidates[i].utility, candidates[i].combined, candidates[i].item.relevance_score),
         reverse=True,
     )
-
+    accepted_cand_indices: list[int] = []
     verified_matches: list[DBViralMatch] = []
     llm_checks = 0
 
-    for combined, trend, item, sem_sim, lex_sim, shared_terms in candidates:
+    while remaining:
+        if not accepted_cand_indices:
+            pick_pos = 0
+        else:
+            best_pos = 0
+            best_mmr = -1e9
+            for pos, ci in enumerate(remaining):
+                c_i = candidates[ci]
+                max_red = max(
+                    _pairwise_redundancy(c_i, candidates[sj], float(cand_sim_mat[ci, sj]))
+                    for sj in accepted_cand_indices
+                )
+                mmr_val = lam * (c_i.utility / 100.0) - (1.0 - lam) * max_red
+                if mmr_val > best_mmr:
+                    best_mmr = mmr_val
+                    best_pos = pos
+            pick_pos = best_pos
+
+        ci = remaining.pop(pick_pos)
+        cand = candidates[ci]
+        trend = cand.trend
+        item = cand.item
+
         llm_verified: bool | None = None
         match_type = "direct"
         rationale = ""
@@ -212,6 +465,7 @@ def match_db_items_to_external_trends(
                 )
                 continue
 
+        accepted_cand_indices.append(ci)
         verified_matches.append(
             DBViralMatch(
                 bot_name=item.bot_name,
@@ -231,11 +485,14 @@ def match_db_items_to_external_trends(
                 matched_trend_label=trend.label,
                 matched_platforms=trend.platforms,
                 matched_trend_score=trend.trend_score,
-                combined_match_score=round(combined * 100.0, 1),
-                semantic_similarity=round(sem_sim, 3),
-                lexical_overlap=round(lex_sim, 3),
+                combined_match_score=round(cand.combined * 100.0, 1),
+                semantic_similarity=round(cand.sem_sim, 3),
+                lexical_overlap=round(cand.lex_sim, 3),
                 similarity_backend=backend,
-                shared_terms=shared_terms,
+                shared_terms=cand.shared_terms,
+                match_utility_score=cand.utility,
+                information_gain=cand.info_gain,
+                corroboration_type=cand.corroboration_type,
                 match_type=match_type if match_type in {"direct", "adjacent"} else "direct",
                 llm_verified=llm_verified,
                 llm_rationale=rationale,
@@ -252,6 +509,7 @@ def match_db_items_to_external_trends(
             "has_viral_db_matches": "YES",
             "matched_count": len(verified_matches),
             "similarity_backend": backend,
+            "filtered_low_utility_count": below_utility_floor,
             "summary": (
                 f"YES — {len(verified_matches)} database item(s) across {', '.join(bots_hit)} "
                 f"matched active external trends (backend: {backend})."
@@ -263,6 +521,7 @@ def match_db_items_to_external_trends(
         "has_viral_db_matches": "NO",
         "matched_count": 0,
         "similarity_backend": backend,
+        "filtered_low_utility_count": below_utility_floor,
         "summary": (
             f"NO — None of the {len(db_items)} loaded bot DB items met the external trend match "
             f"criteria (backend: {backend})."
