@@ -6,6 +6,8 @@ Design guarantees:
 - Non-200 HTTP errors are logged explicitly and surfaced in `CollectorStatus`.
 - Authenticated social APIs (Bluesky PDS, Reddit OAuth, X API v2) run ONLY when
   valid credentials are configured and are always labeled with their real platform.
+- Filters low-traction `Show HN` self-promotion and `Ask HN`/`Tell HN` chatter so
+  individual project launches do not flood domain queries or crowd out real trends.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -40,6 +43,9 @@ DEFAULT_HN_DOMAIN_QUERIES: tuple[str, ...] = (
     "robotics",
     "fusion",
 )
+
+_SHOW_HN_TITLE_RE = re.compile(r"^show\s+hn\b", re.IGNORECASE)
+_ASK_HN_TITLE_RE = re.compile(r"^(?:ask|tell)\s+hn\b", re.IGNORECASE)
 
 
 def canonicalize_url(url: str) -> str:
@@ -86,12 +92,31 @@ def _make_signal_id(platform: str, canonical_url: str) -> str:
     return hashlib.sha1(f"{platform}:{canonical_url}".encode("utf-8")).hexdigest()[:16]
 
 
+def _is_show_hn_hit(hit: dict, title: str) -> bool:
+    tags = {str(t).strip().lower() for t in (hit.get("_tags") or []) if t}
+    if "show_hn" in tags:
+        return True
+    return bool(_SHOW_HN_TITLE_RE.match(title))
+
+
+def _is_ask_hn_hit(hit: dict, title: str) -> bool:
+    tags = {str(t).strip().lower() for t in (hit.get("_tags") or []) if t}
+    if "ask_hn" in tags:
+        return True
+    return bool(_ASK_HN_TITLE_RE.match(title))
+
+
 def _parse_hn_hits(
     hits: list[dict],
     seen_urls: set[str],
     now: datetime,
     now_iso: str,
     tag_hint: str = "",
+    *,
+    exclude_show_hn: bool = False,
+    show_hn_min_points: int = 80,
+    exclude_ask_hn: bool = True,
+    filter_stats: dict[str, int] | None = None,
 ) -> list[ExternalSignal]:
     out: list[ExternalSignal] = []
     for hit in hits:
@@ -100,10 +125,21 @@ def _parse_hn_hits(
         url = canonicalize_url(raw_url)
         if not title or not url or url in seen_urls:
             continue
+
+        points = float(hit.get("points") or 0.0)
+        if _is_ask_hn_hit(hit, title) and exclude_ask_hn:
+            if filter_stats is not None:
+                filter_stats["ask_hn"] = filter_stats.get("ask_hn", 0) + 1
+            continue
+        if _is_show_hn_hit(hit, title):
+            if exclude_show_hn or points < float(show_hn_min_points):
+                if filter_stats is not None:
+                    filter_stats["show_hn"] = filter_stats.get("show_hn", 0) + 1
+                continue
+
         seen_urls.add(url)
         pub_dt = _parse_dt_utc(hit.get("created_at_i") or hit.get("created_at"), now)
         age_h = max(1.0, (now - pub_dt).total_seconds() / 3600.0)
-        points = float(hit.get("points") or 0.0)
         comments = float(hit.get("num_comments") or 0.0)
         tags = [tag_hint] if tag_hint else []
         out.append(
@@ -132,8 +168,16 @@ def collect_hacker_news(
     max_items: int = 60,
     domain_queries: list[str] | None = None,
     domain_min_points: int = 5,
+    exclude_show_hn: bool = False,
+    show_hn_min_points: int = 80,
+    exclude_ask_hn: bool = True,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Fetch fresh surging HN stories + domain-targeted niche stories via Algolia `search_by_date`."""
+    """Fetch fresh surging HN stories + domain-targeted niche stories via Algolia `search_by_date`.
+
+    Applies a stricter points floor to `Show HN` self-promotion posts (`show_hn_min_points`,
+    or excludes them entirely via `exclude_show_hn`) and drops `Ask HN`/`Tell HN` chatter
+    by default so individual launches cannot crowd out genuine industry trends.
+    """
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     cutoff_unix = int((now - timedelta(hours=lookback_hours)).timestamp())
@@ -142,6 +186,7 @@ def collect_hacker_news(
     general_signals: list[ExternalSignal] = []
     domain_signals: list[ExternalSignal] = []
     errors: list[str] = []
+    filter_stats: dict[str, int] = {"show_hn": 0, "ask_hn": 0}
 
     try:
         resp = session.get(
@@ -160,7 +205,16 @@ def collect_hacker_news(
             if resp.status_code in (401, 403, 429):
                 return [], CollectorStatus("hacker_news", True, "error", 0, msg)
         else:
-            general_signals = _parse_hn_hits(resp.json().get("hits", []), seen_urls, now, now_iso)
+            general_signals = _parse_hn_hits(
+                resp.json().get("hits", []),
+                seen_urls,
+                now,
+                now_iso,
+                exclude_show_hn=exclude_show_hn,
+                show_hn_min_points=show_hn_min_points,
+                exclude_ask_hn=exclude_ask_hn,
+                filter_stats=filter_stats,
+            )
     except Exception as exc:
         log.warning("HN Algolia collector exception: %s", exc)
         return [], CollectorStatus("hacker_news", True, "error", 0, repr(exc))
@@ -185,7 +239,17 @@ def collect_hacker_news(
                     break
                 continue
             domain_signals.extend(
-                _parse_hn_hits(resp.json().get("hits", []), seen_urls, now, now_iso, tag_hint=term.lower())
+                _parse_hn_hits(
+                    resp.json().get("hits", []),
+                    seen_urls,
+                    now,
+                    now_iso,
+                    tag_hint=term.lower(),
+                    exclude_show_hn=exclude_show_hn,
+                    show_hn_min_points=show_hn_min_points,
+                    exclude_ask_hn=exclude_ask_hn,
+                    filter_stats=filter_stats,
+                )
             )
         except Exception as exc:
             log.warning("HN Algolia domain query '%s' exception: %s", term, exc)
@@ -209,10 +273,17 @@ def collect_hacker_news(
     signals = signals[:max_items]
 
     status = "ok" if signals or not errors else "error"
-    detail = "; ".join(errors[:2]) if errors else (
-        f"general={len(general_signals)}, domain={len(domain_signals)}" if clean_queries else ""
-    )
-    return signals, CollectorStatus("hacker_news", True, status, len(signals), detail)
+    detail_parts: list[str] = []
+    if errors:
+        detail_parts.append("; ".join(errors[:2]))
+    else:
+        if clean_queries:
+            detail_parts.append(f"general={len(general_signals)}, domain={len(domain_signals)}")
+        if filter_stats["show_hn"] or filter_stats["ask_hn"]:
+            detail_parts.append(
+                f"filtered_show_hn={filter_stats['show_hn']}, filtered_ask_hn={filter_stats['ask_hn']}"
+            )
+    return signals, CollectorStatus("hacker_news", True, status, len(signals), "; ".join(detail_parts))
 
 
 def collect_github_velocity(
@@ -664,6 +735,9 @@ def collect_all_external_signals(
             max_items=int(os.getenv("HN_MAX_ITEMS", "60")),
             domain_queries=hn_domain_queries,
             domain_min_points=int(os.getenv("HN_DOMAIN_MIN_POINTS", "5")),
+            exclude_show_hn=_env_bool("HN_EXCLUDE_SHOW_HN", False),
+            show_hn_min_points=int(os.getenv("HN_SHOW_HN_MIN_POINTS", "80")),
+            exclude_ask_hn=_env_bool("HN_EXCLUDE_ASK_HN", True),
         )
         all_signals.extend(sigs)
         statuses.append(st)

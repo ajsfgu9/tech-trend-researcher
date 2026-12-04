@@ -6,7 +6,13 @@ Zero circular leakage:
   When clusters already carry L2-normalized dense centroids from external clustering
   (matching the active embedding backend), Track 2A reuses them directly so external
   clusters are never re-embedded unnecessarily.
-  If Output 1 is empty, Track 2A strictly returns `has_viral_db_matches: "NO"` with 0 matches.
+- Anti-self-match & origin-independence guards prevent circular echo matches where an
+  item scraped from Hacker News (e.g. a `Show HN:` launch) matches an external
+  `hacker_news`-only cluster on the exact same story/platform, while preserving genuine
+  cross-source validation (specialist DB -> HN, or HN DB -> multi-platform breakout).
+- Diversity caps (`max_matches_per_cluster`, `max_matches_per_source`) prevent any single
+  external topic or noisy feed (like `Show HN`) from dominating Track 2A output.
+- If Output 1 is empty, Track 2A strictly returns `has_viral_db_matches: "NO"` with 0 matches.
 - Track 2B (`src/previral_x.py`) scores strictly fresh (<=72h fail-closed) high-conviction
   DB items using an X/Twitter Heavy-Ranker / Phoenix-calibrated pre-viral engine.
 """
@@ -14,10 +20,14 @@ Zero circular leakage:
 from __future__ import annotations
 
 import logging
+import re
+from collections import defaultdict
 from typing import Any
+from urllib.parse import urlsplit
 
 import numpy as np
 
+from src.external_collectors import canonicalize_url
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, DBViralMatch, ExternalTrendCluster
 from src.previral_x import select_previral_standalone_picks
@@ -30,10 +40,69 @@ from src.similarity import (
 
 log = logging.getLogger(__name__)
 
+_HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\s*[:\-–—]?\s*", re.IGNORECASE)
+_SHOW_HN_PREFIX_RE = re.compile(r"^show\s+hn\b", re.IGNORECASE)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
 __all__ = [
     "match_db_items_to_external_trends",
     "select_previral_standalone_picks",
 ]
+
+
+def _normalize_title_for_dedup(title: str) -> str:
+    """Normalize a title for exact self-match detection across HN/aggregator prefixes."""
+    stripped = _HN_PREFIX_RE.sub("", (title or "").strip().lower())
+    return _NON_ALNUM_RE.sub(" ", stripped).strip()
+
+
+def _infer_db_origin_platform(item: BotDBItem) -> str | None:
+    """Infer whether a DB item was ingested from one of the same live platforms as Output 1."""
+    src = (item.source or "").strip().lower()
+    src_type = (item.source_type or "").strip().lower()
+    title_low = (item.title or "").strip().lower()
+    host = urlsplit((item.url or "").strip()).netloc.lower().removeprefix("www.")
+
+    if (
+        "hacker news" in src
+        or "hackernews" in src
+        or src in {"hn", "hn_algolia", "show_hn", "ask_hn"}
+        or "hacker_news" in src_type
+        or src_type in {"hn", "hn_algolia"}
+        or host == "news.ycombinator.com"
+        or bool(_HN_PREFIX_RE.match(title_low))
+    ):
+        return "hacker_news"
+
+    if "github" in src or "github" in src_type or host == "github.com":
+        return "github"
+
+    if "hugging face" in src or "huggingface" in src or host == "huggingface.co":
+        return "hf_daily_papers"
+
+    if "lobste.rs" in src or "lobsters" in src or host == "lobste.rs":
+        return "lobsters"
+
+    if "reddit" in src or src.startswith("r/") or host.endswith("reddit.com"):
+        return "reddit"
+
+    if "bluesky" in src or host in {"bsky.app", "bsky.social"}:
+        return "bluesky"
+
+    if "twitter" in src or "x (api" in src or "x/twitter" in src or host in {"x.com", "twitter.com"}:
+        return "x_twitter"
+
+    return None
+
+
+def _source_bucket_key(item: BotDBItem) -> str:
+    """Group matches by source bucket for diversity capping (isolating `Show HN` launches)."""
+    if _SHOW_HN_PREFIX_RE.match((item.title or "").strip()):
+        return "show_hn"
+    src = (item.source or "").strip().lower()
+    if "hacker news" in src or "hackernews" in src or src in {"hn", "hn_algolia"}:
+        return "hacker_news"
+    return src or item.bot_name
 
 
 def match_db_items_to_external_trends(
@@ -44,6 +113,9 @@ def match_db_items_to_external_trends(
     match_threshold: float = 0.18,
     dense_match_threshold: float = 0.52,
     max_llm_verifications: int = 15,
+    exclude_same_origin_echo: bool = True,
+    max_matches_per_cluster: int = 2,
+    max_matches_per_source: int = 2,
 ) -> dict[str, Any]:
     """Track 2A: Cross-compare upstream bot DB items strictly against live external trend clusters."""
     if not external_trends or not db_items:
@@ -56,6 +128,7 @@ def match_db_items_to_external_trends(
             "has_viral_db_matches": "NO",
             "matched_count": 0,
             "similarity_backend": "none",
+            "skipped_same_origin_echo": 0,
             "summary": f"NO — {reason}",
             "matched_database_items": [],
         }
@@ -128,12 +201,31 @@ def match_db_items_to_external_trends(
         eff_threshold = match_threshold
         backend = "tfidf_bm25"
 
+    # Precompute cluster URLs, normalized titles, and platform sets for anti-self-match checks
+    cluster_urls: list[set[str]] = [
+        {canonicalize_url(s.url) for s in t.signals if s.url}
+        for t in external_trends
+    ]
+    cluster_titles: list[set[str]] = [
+        {nt for s in t.signals if (nt := _normalize_title_for_dedup(s.title))}
+        for t in external_trends
+    ]
+    cluster_platforms: list[set[str]] = [
+        {p.strip().lower() for p in t.platforms if p}
+        for t in external_trends
+    ]
+
     candidates: list[tuple[float, ExternalTrendCluster, BotDBItem, float, float, list[str]]] = []
     seen_urls: set[str] = set()
+    skipped_same_origin_echo = 0
 
     for db_idx, item in enumerate(db_items):
-        if not item.url or item.url in seen_urls:
+        canon_db_url = canonicalize_url(item.url)
+        if not canon_db_url or canon_db_url in seen_urls:
             continue
+
+        db_origin = _infer_db_origin_platform(item)
+        norm_db_title = _normalize_title_for_dedup(item.title)
 
         best_score = 0.0
         best_trend: ExternalTrendCluster | None = None
@@ -142,6 +234,20 @@ def match_db_items_to_external_trends(
         best_shared: list[str] = []
 
         for t_idx, trend in enumerate(external_trends):
+            # Anti-circular self-match & same-origin echo guard:
+            # If the DB item was scraped from platform X (e.g. Hacker News / Show HN) and the
+            # external cluster ONLY exists on platform X, reject the circular echo.
+            # Specialist DB items (arXiv, SemiEngineering, etc.) matching HN remain fully allowed,
+            # and HN DB items that break out onto another platform (e.g. GitHub/HF) remain allowed.
+            if db_origin is not None and cluster_platforms[t_idx] == {db_origin}:
+                is_exact_self = (
+                    canon_db_url in cluster_urls[t_idx]
+                    or (bool(norm_db_title) and norm_db_title in cluster_titles[t_idx])
+                )
+                if exclude_same_origin_echo or is_exact_self:
+                    skipped_same_origin_echo += 1
+                    continue
+
             sem_sim = float(semantic_sim_mat[db_idx, t_idx])
             lex_sim, shared_terms = weighted_lexical_overlap(
                 db_tokens[db_idx],
@@ -168,8 +274,14 @@ def match_db_items_to_external_trends(
                 best_shared = shared_terms
 
         if best_trend is not None and best_score >= eff_threshold:
-            seen_urls.add(item.url)
+            seen_urls.add(canon_db_url)
             candidates.append((best_score, best_trend, item, best_sem, best_lex, best_shared))
+
+    if skipped_same_origin_echo:
+        log.info(
+            "Track 2A anti-circular guard skipped %d same-origin DB-to-external pair(s).",
+            skipped_same_origin_echo,
+        )
 
     candidates.sort(
         key=lambda row: (row[0], row[1].trend_score, row[2].relevance_score),
@@ -178,8 +290,16 @@ def match_db_items_to_external_trends(
 
     verified_matches: list[DBViralMatch] = []
     llm_checks = 0
+    cluster_match_counts: dict[str, int] = defaultdict(int)
+    source_match_counts: dict[str, int] = defaultdict(int)
 
     for combined, trend, item, sem_sim, lex_sim, shared_terms in candidates:
+        src_bucket = _source_bucket_key(item)
+        if max_matches_per_cluster > 0 and cluster_match_counts[trend.cluster_id] >= max_matches_per_cluster:
+            continue
+        if max_matches_per_source > 0 and source_match_counts[src_bucket] >= max_matches_per_source:
+            continue
+
         llm_verified: bool | None = None
         match_type = "direct"
         rationale = ""
@@ -211,6 +331,9 @@ def match_db_items_to_external_trends(
                     rationale,
                 )
                 continue
+
+        cluster_match_counts[trend.cluster_id] += 1
+        source_match_counts[src_bucket] += 1
 
         verified_matches.append(
             DBViralMatch(
@@ -252,6 +375,7 @@ def match_db_items_to_external_trends(
             "has_viral_db_matches": "YES",
             "matched_count": len(verified_matches),
             "similarity_backend": backend,
+            "skipped_same_origin_echo": skipped_same_origin_echo,
             "summary": (
                 f"YES — {len(verified_matches)} database item(s) across {', '.join(bots_hit)} "
                 f"matched active external trends (backend: {backend})."
@@ -263,6 +387,7 @@ def match_db_items_to_external_trends(
         "has_viral_db_matches": "NO",
         "matched_count": 0,
         "similarity_backend": backend,
+        "skipped_same_origin_echo": skipped_same_origin_echo,
         "summary": (
             f"NO — None of the {len(db_items)} loaded bot DB items met the external trend match "
             f"criteria (backend: {backend})."

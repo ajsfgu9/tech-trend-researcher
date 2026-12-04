@@ -155,6 +155,9 @@ def run_pipeline(
     db_match_threshold: float = 0.18,
     dense_match_threshold: float = 0.52,
     min_db_relevance: float = 7.0,
+    exclude_same_origin_echo: bool = True,
+    max_matches_per_cluster: int = 2,
+    max_matches_per_source: int = 2,
     previral_lookback_hours: int = 72,
     previral_min_relevance: float = 7.5,
     max_previral_picks: int = 3,
@@ -221,6 +224,9 @@ def run_pipeline(
         match_threshold=db_match_threshold,
         dense_match_threshold=dense_match_threshold,
         max_llm_verifications=max_llm_match_verifications,
+        exclude_same_origin_echo=exclude_same_origin_echo,
+        max_matches_per_cluster=max_matches_per_cluster,
+        max_matches_per_source=max_matches_per_source,
     )
 
     # Step 4B: Track 2B — X-native pre-viral engine on strictly fresh (<=72h) DB items
@@ -321,6 +327,9 @@ def main() -> None:
     dash_md = os.getenv("DASHBOARD_MD_PATH", "./data/dashboard.md")
     hb_file = os.getenv("HEALTHCHECK_FILE", "./data/heartbeat.txt")
     auto_detect = os.getenv("AUTO_DETECT_SINGLE_DB", "true").strip().lower() in ("1", "true", "yes", "on")
+    exclude_same_origin = os.getenv("EXCLUDE_SAME_ORIGIN_ECHO", "true").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
 
     llm_client = DualLLMClient(provider="none") if args.no_llm else DualLLMClient()
     embedder = EmbeddingEngine(state_store=StateStore(state_db))
@@ -348,6 +357,9 @@ def main() -> None:
             db_match_threshold=float(os.getenv("DB_MATCH_THRESHOLD", "0.18")),
             dense_match_threshold=float(os.getenv("DENSE_MATCH_THRESHOLD", "0.52")),
             min_db_relevance=float(os.getenv("MIN_DB_RELEVANCE_SCORE", "7.0")),
+            exclude_same_origin_echo=exclude_same_origin,
+            max_matches_per_cluster=int(os.getenv("MAX_MATCHES_PER_CLUSTER", "2")),
+            max_matches_per_source=int(os.getenv("MAX_MATCHES_PER_SOURCE", "2")),
             previral_lookback_hours=int(os.getenv("PREVIRAL_LOOKBACK_HOURS", "72")),
             previral_min_relevance=float(os.getenv("PREVIRAL_MIN_RELEVANCE", "7.5")),
             max_previral_picks=int(os.getenv("MAX_PREVIRAL_PICKS", "3")),
