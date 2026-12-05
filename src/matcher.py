@@ -12,11 +12,15 @@ Architectural guarantees (zero brittle platform bans, zero circular leakage):
       U = 100 * (0.45 * S_match + 0.35 * T_norm + 0.20 * Q_db) * I_gain
   where `I_gain` continuously rewards independent cross-source corroboration (1.0),
   mildly discounts same-platform related threads (0.68..0.85), and scales exact
-  same-origin self-echoes by genuine breakout strength (0.20..0.58) so weak self-echoes
-  sink naturally below `min_match_utility` while explosive exclusive breakouts survive.
+  same-origin self-echoes solely by cluster evidence confidence (0.22..0.58) so weak
+  self-echoes sink naturally below `min_match_utility` while genuine mid-to-major
+  exclusive breakouts survive without quadratic trend_score double-damping.
 - Online Maximal Marginal Relevance (MMR) Diversity Reranking:
-  Balances utility against semantic, cluster, and source-bucket redundancy without rigid
-  hard caps—and updates only on accepted matches so LLM-rejected false positives never
+  Strongly diversifies overlapping topics and shared clusters (`0.55 * item_sim +
+  0.35 * same_cluster`) while using only a light same-source tie-breaker (`0.07`,
+  or `0.18` for consecutive same-origin self-echoes) so a prolific high-signal source
+  like `arXiv` or `Semiconductor Engineering` is never penalized across unrelated
+  topics. Updates only on LLM-accepted matches so rejected false positives never
   penalize subsequent valid candidates.
 - If Output 1 is empty, Track 2A strictly returns `has_viral_db_matches: "NO"` with 0 matches.
 - Track 2B (`src/previral_x.py`) scores strictly fresh (<=72h fail-closed) high-conviction
@@ -135,16 +139,18 @@ def _compute_information_gain(
     cluster_titles: set[str],
     cluster_platforms: set[str],
 ) -> tuple[float, str]:
-    """Compute continuous Information Gain factor in [0.20, 1.00] without hard platform bans.
+    """Compute continuous Information Gain factor in [0.22, 1.00] without hard platform bans.
 
     - Independent cross-source validation (specialist DB -> HN, OR HN DB -> multi-platform wave):
       `1.00` (`cross_source`).
     - Same-platform related (different URL & title on single-platform cluster):
       `0.68 .. 0.85` scaled by cluster evidence confidence (`same_platform_related`).
     - Exact same-origin self-echo (same URL or title on single-platform cluster from own origin):
-      `0.20 .. 0.58` scaled smoothly by `evidence_confidence * min(1, trend_score / 75)` (`self_echo`).
-      Weak self-echoes drop below the utility floor naturally; genuinely explosive exclusive
-      breakouts are never forcefully deleted and can still surface cleanly.
+      `0.22 .. 0.58` scaled linearly by `evidence_confidence` (`self_echo`). Because
+      `trend_score` already enters `base_utility` linearly, scaling `I_gain` strictly by
+      `evidence_confidence` avoids quadratic double-damping: weak low-confidence self-echoes
+      still drop below `min_match_utility`, while solid mid-to-major exclusive breakouts
+      remain eligible cleanly below independent cross-source matches.
     """
     if db_origin is None or cluster_platforms != {db_origin}:
         return 1.0, "cross_source"
@@ -155,8 +161,7 @@ def _compute_information_gain(
         or (bool(norm_db_title) and norm_db_title in cluster_titles)
     )
     if is_exact_self:
-        breakout = min(1.0, max(0.0, float(trend.trend_score) / 75.0))
-        gain = 0.20 + 0.38 * conf * breakout
+        gain = 0.22 + 0.36 * conf
         return round(gain, 3), "self_echo"
 
     gain = 0.68 + 0.17 * conf
@@ -199,10 +204,22 @@ def _pairwise_redundancy(
     cand_b: _MatchCandidate,
     item_sim: float,
 ) -> float:
-    """Soft redundancy in [0, 1] combining semantic overlap, shared cluster, and shared source bucket."""
+    """Soft redundancy in [0, 1] prioritizing topic/cluster diversity with a light source tie-breaker.
+
+    Strong topic/cluster terms (`0.55 * item_sim + 0.35 * same_cluster`) prevent duplicate
+    coverage of the same story, while the light same-source tie-breaker (`0.07`, ~2.7 utility pts)
+    ensures prolific specialist sources (e.g. arXiv, Semiconductor Engineering) are never
+    unfairly demoted below weaker sources when they legitimately cover distinct topics.
+    Consecutive same-origin `self_echo` matches carry a firmer `0.18` source penalty.
+    """
     same_cluster = 1.0 if cand_a.trend.cluster_id == cand_b.trend.cluster_id else 0.0
     same_source = 1.0 if cand_a.source_bucket == cand_b.source_bucket else 0.0
-    return min(1.0, 0.50 * max(0.0, item_sim) + 0.30 * same_cluster + 0.25 * same_source)
+    both_self_echo = (
+        cand_a.corroboration_type == "self_echo"
+        and cand_b.corroboration_type == "self_echo"
+    )
+    source_weight = 0.18 if both_self_echo else 0.07
+    return min(1.0, 0.55 * max(0.0, item_sim) + 0.35 * same_cluster + source_weight * same_source)
 
 
 def match_db_items_to_external_trends(
@@ -396,7 +413,7 @@ def match_db_items_to_external_trends(
         )
 
     # Online Maximal Marginal Relevance (MMR) selection over utility-scored candidates.
-    # Balances match utility against semantic + cluster + source-bucket redundancy, and
+    # Balances match utility against semantic + cluster + light source-bucket redundancy, and
     # updates the selected set ONLY on LLM-accepted matches so false positives never distort diversity.
     cand_sim_mat = _compute_candidate_item_similarity(candidates, db_dense, db_sparse)
     lam = max(0.0, min(1.0, float(mmr_lambda)))
