@@ -1,4 +1,5 @@
-"""External trend detection using platform-normalized velocity and Average-Linkage Agglomerative Clustering.
+"""External trend detection using Empirical-Bayes evidence confidence, platform-normalized velocity,
+and Average-Linkage Agglomerative Clustering (UPGMA).
 
 Key guarantees:
 - Operates STRICTLY on external signals (never on upstream bot DB rows).
@@ -6,6 +7,10 @@ Key guarantees:
   median-normalized intensity and acceleration (so lower-volume specialist platforms
   like HF Daily Papers and Lobste.rs compete fairly against HN/GitHub), and real
   snapshot-to-snapshot engagement deltas from `StateStore`.
+- Applies platform-relative Empirical-Bayes credibility shrinkage combined via a
+  Noisy-OR evidence confidence model: low-traction single-post flukes (e.g. a 5-point
+  domain-query hit) shrink smoothly without hard platform bans, while genuine
+  single-platform breakouts (e.g. an exclusive HN-first surge) retain high confidence.
 - Computes z-scores ONLY when `StateStore` has >= 10 real historical snapshots
   for that platform (no fabricated history arrays).
 - Clusters related signals via order-independent Average-Linkage Agglomerative
@@ -21,6 +26,7 @@ import hashlib
 import math
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import numpy as np
 
@@ -33,6 +39,8 @@ from src.similarity import (
 )
 from src.state_store import StateStore
 
+_SMALL_PLATFORM_ENGAGEMENT_PRIOR = 25.0
+
 
 def _parse_iso(ts: str) -> datetime:
     try:
@@ -40,6 +48,21 @@ def _parse_iso(ts: str) -> datetime:
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except ValueError:
         return datetime.now(timezone.utc)
+
+
+def _median(values: list[float]) -> float:
+    if not values:
+        return 1.0
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return float(ordered[mid])
+    return 0.5 * (float(ordered[mid - 1]) + float(ordered[mid]))
+
+
+def _extract_host(url: str) -> str:
+    return urlsplit((url or "").strip()).netloc.lower().removeprefix("www.")
 
 
 def _agglomerative_average_linkage(
@@ -148,14 +171,16 @@ def detect_external_trends(
     similarity_threshold: float = 0.28,
     top_n: int | None = 12,
 ) -> list[ExternalTrendCluster]:
-    """Enrich external signals with platform-normalized velocity, cluster via UPGMA, and rank."""
+    """Enrich external signals with platform-normalized velocity & Empirical-Bayes confidence,
+    cluster via UPGMA, and rank."""
     if not signals:
         return []
 
     enrich_signal_velocities(signals, state_store)
 
-    # Compute within-platform percentile ranks (0.0 -> 1.0) and per-platform median rates
-    # so top HF Daily Papers or Lobste.rs threads compete fairly against raw HN/GitHub scales.
+    # Compute within-platform percentile ranks (0.0 -> 1.0), median engagement rates,
+    # and median total engagement so both velocity AND Empirical-Bayes credibility
+    # are scale-invariant across HN, GitHub, HF Daily Papers, and Lobste.rs.
     by_platform: dict[str, list[ExternalSignal]] = defaultdict(list)
     for sig in signals:
         by_platform[sig.platform].append(sig)
@@ -163,6 +188,7 @@ def detect_external_trends(
     platform_pct: dict[str, float] = {}
     platform_sizes: dict[str, int] = {}
     platform_median_rate: dict[str, float] = {}
+    platform_median_eng: dict[str, float] = {}
     for plat, plat_sigs in by_platform.items():
         ordered = sorted(plat_sigs, key=lambda s: s.engagement_rate_per_hour)
         n = len(ordered)
@@ -170,15 +196,24 @@ def detect_external_trends(
         denom = max(1, n - 1)
         for rank, s in enumerate(ordered):
             platform_pct[s.signal_id] = (rank / denom) if n > 1 else 0.5
-        mid = n // 2
-        if n % 2 == 1:
-            med = ordered[mid].engagement_rate_per_hour
+        platform_median_rate[plat] = max(
+            1.0, _median([s.engagement_rate_per_hour for s in ordered])
+        )
+        platform_median_eng[plat] = max(
+            1.0, _median([s.engagement_total for s in ordered])
+        )
+
+    # Per-signal Empirical-Bayes credibility c(s) = E / (E + prior).
+    # Shrinks low-traction flukes (e.g., 5-pt domain-query noise against a 100-pt HN median)
+    # while preserving full credibility for genuine breakouts on any platform.
+    signal_credibility: dict[str, float] = {}
+    for sig in signals:
+        if platform_sizes.get(sig.platform, 0) >= 3:
+            prior = max(1.0, 0.5 * platform_median_eng.get(sig.platform, 1.0))
         else:
-            med = 0.5 * (
-                ordered[mid - 1].engagement_rate_per_hour
-                + ordered[mid].engagement_rate_per_hour
-            )
-        platform_median_rate[plat] = max(1.0, float(med))
+            prior = _SMALL_PLATFORM_ENGAGEMENT_PRIOR
+        eng = max(0.0, float(sig.engagement_total))
+        signal_credibility[sig.signal_id] = eng / (eng + prior) if (eng + prior) > 0 else 0.0
 
     # Use focused match_text() so external signal vectors stay cached and directly
     # reusable as cluster centroids in Track 2A without re-embedding.
@@ -226,6 +261,15 @@ def detect_external_trends(
         z_scores = [s.velocity_z_score for s in member_sigs if s.velocity_z_score is not None]
         avg_z = (sum(z_scores) / len(z_scores)) if z_scores else None
 
+        # Noisy-OR probabilistic evidence confidence across cluster signals:
+        # C = 1 - prod(1 - c_i). Single low-traction flukes shrink naturally;
+        # either a strong exclusive breakout OR multiple corroborating signals drive C -> 1.
+        miss_prob = 1.0
+        for s in member_sigs:
+            c_i = max(0.0, min(0.99, signal_credibility.get(s.signal_id, 0.5)))
+            miss_prob *= 1.0 - c_i
+        evidence_conf = max(0.0, min(1.0, 1.0 - miss_prob))
+
         # Top distinctive corpus-weighted terms across cluster
         term_counts: Counter[str] = Counter()
         for s in member_sigs:
@@ -237,11 +281,12 @@ def detect_external_trends(
             reverse=True,
         )[:8]
 
-        # Transparent, scale-invariant 0-100 ranking score:
+        # Transparent, scale-invariant, evidence-calibrated 0-100 ranking score:
         # 1. Platform-normalized engagement velocity (percentile rank + median-normalized intensity)
         # 2. Cross-platform corroboration bonus
-        # 3. Cluster size corroboration bonus
+        # 3. Independent domain/volume breadth bonus
         # 4. Median-normalized snapshot acceleration + historical baseline z-score bonus
+        # 5. Empirical-Bayes evidence confidence shrinkage: raw_score * (0.25 + 0.75 * C)
         best_vel_pts = 0.0
         for s in member_sigs:
             if platform_sizes.get(s.platform, 0) >= 3:
@@ -256,7 +301,10 @@ def detect_external_trends(
         velocity_pts = min(45.0, best_vel_pts)
 
         platform_pts = min(25.0, 12.5 * (len(platforms) - 1))
-        volume_pts = min(15.0, 5.0 * math.log1p(len(member_sigs)))
+
+        unique_hosts = {_extract_host(s.url) for s in member_sigs if s.url}
+        eff_volume = 0.5 * len(member_sigs) + 0.5 * max(1, len(unique_hosts))
+        volume_pts = min(15.0, 5.0 * math.log1p(eff_volume))
 
         accel_pts = 0.0
         rel_deltas = [
@@ -268,7 +316,10 @@ def detect_external_trends(
             accel_pts += min(10.0, 5.0 * math.log1p(max(rel_deltas)))
         if avg_z is not None and avg_z > 0:
             accel_pts += min(10.0, 4.0 * avg_z)
-        trend_score = round(min(100.0, velocity_pts + platform_pts + volume_pts + accel_pts), 2)
+
+        raw_score = min(100.0, velocity_pts + platform_pts + volume_pts + accel_pts)
+        credibility_mult = 0.25 + 0.75 * evidence_conf
+        trend_score = round(min(100.0, raw_score * credibility_mult), 2)
 
         # Compute L2-normalized centroid from member dense vectors for zero-cost Track 2A reuse
         centroid_vec: list[float] | None = None
@@ -293,6 +344,7 @@ def detect_external_trends(
                 max_delta_rate_per_hour=round(max_delta, 3) if max_delta is not None else None,
                 avg_velocity_z=round(avg_z, 3) if avg_z is not None else None,
                 has_historical_baseline=bool(z_scores),
+                evidence_confidence=round(evidence_conf, 3),
                 trend_score=trend_score,
                 top_terms=top_terms,
                 similarity_backend=backend,
@@ -304,6 +356,7 @@ def detect_external_trends(
     clusters.sort(
         key=lambda c: (
             c.trend_score,
+            c.evidence_confidence,
             len(c.platforms),
             max((platform_pct.get(s.signal_id, 0.5) for s in c.signals), default=0.0),
             c.avg_velocity_z if c.avg_velocity_z is not None else -1e9,

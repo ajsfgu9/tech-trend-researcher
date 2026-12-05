@@ -122,6 +122,7 @@ class ExternalTrendCluster:
     max_delta_rate_per_hour: float | None = None
     avg_velocity_z: float | None = None
     has_historical_baseline: bool = False
+    evidence_confidence: float = 1.0
     trend_score: float = 0.0
     top_terms: list[str] = field(default_factory=list)
     similarity_backend: str = "tfidf_bm25"
@@ -146,6 +147,7 @@ class ExternalTrendCluster:
             "cluster_id": self.cluster_id,
             "label": self.label,
             "trend_score": round(self.trend_score, 2),
+            "evidence_confidence": round(self.evidence_confidence, 3),
             "signal_count": len(self.signals),
             "platforms": self.platforms,
             "cross_platform_count": len(self.platforms),
@@ -207,6 +209,9 @@ class DBViralMatch:
     lexical_overlap: float
     similarity_backend: str
     shared_terms: list[str]
+    match_utility_score: float = 0.0
+    information_gain: float = 1.0
+    corroboration_type: str = "cross_source"  # cross_source | same_platform_related | self_echo
     match_type: str = "direct"  # direct | adjacent
     llm_verified: bool | None = None
     llm_rationale: str = ""

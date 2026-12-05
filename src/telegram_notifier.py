@@ -22,7 +22,7 @@ def _esc(value: Any) -> str:
 
 
 def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "scheduled") -> str:
-    """Format the two-part trend, Track 2A match, and Track 2B pre-viral report as valid Telegram HTML."""
+    """Format the two-part trend, Track 2A utility/MMR match, and Track 2B pre-viral report as valid Telegram HTML."""
     gen_at = _esc(payload.get("generated_at_utc", datetime.now(timezone.utc).isoformat()))
     out1 = payload.get("output_1_external_trends", [])
     out2 = payload.get("output_2_database_viral_matches", {})
@@ -66,6 +66,12 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
                 if lead_url.startswith(("http://", "https://"))
                 else _esc(tr.get("label", "Trend")[:100])
             )
+            conf_val = tr.get("evidence_confidence")
+            conf_part = (
+                f" | Conf: <code>{conf_val:.2f}</code>"
+                if isinstance(conf_val, (int, float))
+                else ""
+            )
             z_part = (
                 f" | z=<code>{tr['avg_velocity_z']:+.2f}</code>"
                 if tr.get("avg_velocity_z") is not None
@@ -73,7 +79,7 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
             )
             lines.append(
                 f"<b>{idx:02d}. {title_html}</b>\n"
-                f"• Score: <code>{tr.get('trend_score', 0):.1f}</code> | "
+                f"• Score: <code>{tr.get('trend_score', 0):.1f}</code>{conf_part} | "
                 f"Rate: <code>{tr.get('max_engagement_rate_per_hour', 0):.1f}/hr</code>{z_part}\n"
                 f"• Platforms: <code>{_esc(platforms)}</code> ({tr.get('signal_count', 0)} signal(s))"
             )
@@ -102,11 +108,18 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
                 else title
             )
             mtype = str(m.get("match_type") or "direct").upper()
+            corr = str(m.get("corroboration_type") or "cross_source")
+            util_val = m.get("match_utility_score")
+            util_part = (
+                f"Utility: <code>{util_val:.1f}</code> | "
+                if isinstance(util_val, (int, float)) and util_val > 0
+                else ""
+            )
             lines.append(
                 f"🎯 <b>[{_esc(m.get('bot_name'))} #{m.get('db_item_id')} | {_esc(mtype)}] {title_link}</b>\n"
-                f"• Domain: <code>{_esc(m.get('domain') or '-')}</code> | "
-                f"DB Rel: <code>{m.get('db_relevance_score', 0):.1f}</code> | "
-                f"Match: <code>{m.get('combined_match_score', 0):.1f}%</code>\n"
+                f"• {util_part}Match: <code>{m.get('combined_match_score', 0):.1f}%</code> | "
+                f"Origin: <code>{_esc(corr)}</code> | "
+                f"DB Rel: <code>{m.get('db_relevance_score', 0):.1f}</code>\n"
                 f"• Live Trend: <code>{_esc(str(m.get('matched_trend_label') or '')[:80])}</code>"
             )
             if m.get("llm_rationale"):
