@@ -4,6 +4,7 @@ online MMR diversity reranking, and non-restrictive HN-exclusive breakout preser
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -471,6 +472,123 @@ def test_mmr_does_not_penalize_prolific_high_signal_source_across_unrelated_topi
     ordered_ids = [m["db_item_id"] for m in res["matched_database_items"]]
     # Both unrelated strong arXiv breakthroughs must stay ahead of the weaker blog match
     assert ordered_ids == [1, 2, 3]
+
+
+def test_mmr_handles_large_candidate_pool_fast_and_respects_max_matches() -> None:
+    """Regression test for O(M^3) CPU spinlock: 1,500+ matching DB items must finish rapidly and cap output."""
+    clusters = [
+        _make_cluster(
+            cid="ext_fast_1",
+            title="TSMC CoWoS-L interposer warpage yield bottleneck",
+            url="https://github.com/org/cowos-yield",
+            platforms=["github", "hacker_news"],
+            top_terms=["tsmc", "cowos-l", "interposer", "warpage", "yield"],
+            trend_score=85.0,
+        ),
+        _make_cluster(
+            cid="ext_fast_2",
+            title="SGLang FP4 disaggregated KV-cache serving engine",
+            url="https://github.com/org/sglang-fp4",
+            platforms=["github", "hacker_news"],
+            top_terms=["sglang", "fp4", "disaggregated", "kv-cache", "serving"],
+            trend_score=82.0,
+        ),
+    ]
+
+    db_items = [
+        _make_db_item(
+            i,
+            title=(
+                f"TSMC CoWoS-L interposer warpage yield analysis #{i}"
+                if i % 2 == 0
+                else f"SGLang FP4 disaggregated KV-cache benchmark #{i}"
+            ),
+            url=f"https://semiengineering.com/article-{i}",
+            source="Semiconductor Engineering" if i % 2 == 0 else "arXiv",
+            tech="TSMC CoWoS-L interposer" if i % 2 == 0 else "SGLang FP4 KV-cache",
+            bottleneck="CoWoS-L warpage yield" if i % 2 == 0 else "KV-cache bandwidth",
+            rel=9.0,
+        )
+        for i in range(1, 1501)
+    ]
+
+    t0 = time.monotonic()
+    res = match_db_items_to_external_trends(
+        external_trends=clusters,
+        db_items=db_items,
+        embedding_engine=None,
+        llm_client=None,
+        max_matches=12,
+        min_match_utility=32.0,
+        mmr_lambda=0.72,
+    )
+    elapsed = time.monotonic() - t0
+
+    assert res["has_viral_db_matches"] == "YES"
+    assert res["matched_count"] == 12
+    assert elapsed < 5.0
+
+
+def test_mmr_stops_when_active_llm_verification_budget_is_exhausted() -> None:
+    """When an LLM provider is active, Track 2A must stop after max_llm_verifications instead of appending unverified tail rows."""
+    cluster = _make_cluster(
+        cid="ext_llm_cap",
+        title="TSMC CoWoS-L interposer warpage yield limits",
+        url="https://github.com/org/cowos-cap",
+        platforms=["github", "hacker_news"],
+        top_terms=["tsmc", "cowos-l", "interposer", "warpage", "yield"],
+        trend_score=85.0,
+    )
+    db_items = [
+        _make_db_item(
+            i,
+            title=f"TSMC CoWoS-L interposer warpage yield report #{i}",
+            url=f"https://semiengineering.com/cowos-report-{i}",
+            source="Semiconductor Engineering",
+            tech="TSMC CoWoS-L interposer",
+            bottleneck="CoWoS-L interposer warpage yield",
+            rel=9.2,
+        )
+        for i in range(1, 26)
+    ]
+
+    llm_calls = 0
+
+    class CountingAcceptSession:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+            nonlocal llm_calls
+            llm_calls += 1
+            payload = {
+                "is_true_match": True,
+                "match_type": "direct",
+                "rationale": "Direct CoWoS-L yield match",
+                "x_hook": "CoWoS-L yield hook.",
+                "sniper_reply_angle": "",
+                "reply_prompt": "",
+                "visual_idea": "",
+            }
+            return _DummyResponse(200, {"choices": [{"message": {"content": json.dumps(payload)}}]})
+
+    llm = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=CountingAcceptSession(),
+        max_retries=1,
+    )
+
+    res = match_db_items_to_external_trends(
+        external_trends=[cluster],
+        db_items=db_items,
+        embedding_engine=None,
+        llm_client=llm,
+        max_llm_verifications=5,
+        max_matches=15,
+        min_match_utility=32.0,
+    )
+
+    assert llm_calls == 5
+    assert res["matched_count"] == 5
+    assert all(m["llm_verified"] is True for m in res["matched_database_items"])
 
 
 def test_previral_soft_hn_source_asymmetry_calibration() -> None:

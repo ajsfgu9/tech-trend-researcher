@@ -15,13 +15,15 @@ Architectural guarantees (zero brittle platform bans, zero circular leakage):
   same-origin self-echoes solely by cluster evidence confidence (0.22..0.58) so weak
   self-echoes sink naturally below `min_match_utility` while genuine mid-to-major
   exclusive breakouts survive without quadratic trend_score double-damping.
-- Online Maximal Marginal Relevance (MMR) Diversity Reranking:
+- Incremental O(M*K) Online Maximal Marginal Relevance (MMR) Diversity Reranking:
   Strongly diversifies overlapping topics and shared clusters (`0.55 * item_sim +
   0.35 * same_cluster`) while using only a light same-source tie-breaker (`0.07`,
   or `0.18` for consecutive same-origin self-echoes) so a prolific high-signal source
   like `arXiv` or `Semiconductor Engineering` is never penalized across unrelated
-  topics. Updates only on LLM-accepted matches so rejected false positives never
-  penalize subsequent valid candidates.
+  topics. Maintains incremental `max_red` state (avoiding O(M^3) CPU spinlocks on
+  multi-thousand-item DBs), pre-caps the MMR pool before similarity matrix allocation,
+  stops cleanly at `max_matches` or once an active LLM verification budget is spent,
+  and updates redundancy only on LLM-accepted matches.
 - If Output 1 is empty, Track 2A strictly returns `has_viral_db_matches: "NO"` with 0 matches.
 - Track 2B (`src/previral_x.py`) scores strictly fresh (<=72h fail-closed) high-conviction
   DB items using an X/Twitter Phoenix-calibrated pre-viral engine.
@@ -230,6 +232,7 @@ def match_db_items_to_external_trends(
     match_threshold: float = 0.18,
     dense_match_threshold: float = 0.52,
     max_llm_verifications: int = 15,
+    max_matches: int = 15,
     min_match_utility: float = 32.0,
     mmr_lambda: float = 0.72,
 ) -> dict[str, Any]:
@@ -330,6 +333,7 @@ def match_db_items_to_external_trends(
         for t in external_trends
     ]
 
+    dense_sem_floor = min(0.40, eff_threshold - 0.06)
     candidates: list[_MatchCandidate] = []
     seen_urls: set[str] = set()
     below_utility_floor = 0
@@ -347,6 +351,14 @@ def match_db_items_to_external_trends(
 
         for t_idx, trend in enumerate(external_trends):
             sem_sim = float(semantic_sim_mat[db_idx, t_idx])
+
+            # Fast pre-filter before lexical overlap to avoid redundant set ops on low-sim pairs
+            if backend != "tfidf_bm25":
+                if sem_sim < dense_sem_floor:
+                    continue
+            elif sem_sim <= 0.0:
+                continue
+
             lex_sim, shared_terms = weighted_lexical_overlap(
                 db_tokens[db_idx],
                 trend_tokens[t_idx],
@@ -412,34 +424,55 @@ def match_db_items_to_external_trends(
             below_utility_floor,
         )
 
-    # Online Maximal Marginal Relevance (MMR) selection over utility-scored candidates.
-    # Balances match utility against semantic + cluster + light source-bucket redundancy, and
-    # updates the selected set ONLY on LLM-accepted matches so false positives never distort diversity.
+    # Sort descending by utility and cap MMR working pool BEFORE allocating cand_sim_mat
+    # so large multi-thousand-item DB corpora stay low-RAM and sub-millisecond on 1 GB droplets.
+    candidates.sort(
+        key=lambda c: (c.utility, c.combined, c.item.relevance_score),
+        reverse=True,
+    )
+    total_candidates = len(candidates)
+    pool_limit = max(150, max(0, int(max_matches)) * 8, max(0, int(max_llm_verifications)) * 10)
+    if total_candidates > pool_limit:
+        candidates = candidates[:pool_limit]
+    if total_candidates:
+        log.info(
+            "Track 2A MMR pool: %d candidate(s) above utility floor (evaluating top %d, max_matches=%d).",
+            total_candidates,
+            len(candidates),
+            max_matches,
+        )
+
+    # Incremental O(M*K) online Maximal Marginal Relevance (MMR) selection.
+    # Maintains `max_red[ci]` updated only against the newly accepted item — mathematically
+    # identical to full pairwise rescanning, immune to O(M^3) CPU spinlocks, and never
+    # distorted by LLM-rejected false positives.
     cand_sim_mat = _compute_candidate_item_similarity(candidates, db_dense, db_sparse)
     lam = max(0.0, min(1.0, float(mmr_lambda)))
 
-    remaining: list[int] = sorted(
-        range(len(candidates)),
-        key=lambda i: (candidates[i].utility, candidates[i].combined, candidates[i].item.relevance_score),
-        reverse=True,
-    )
-    accepted_cand_indices: list[int] = []
+    remaining: list[int] = list(range(len(candidates)))
+    max_red: list[float] = [0.0] * len(candidates)
+    has_accepted = False
     verified_matches: list[DBViralMatch] = []
     llm_checks = 0
 
     while remaining:
-        if not accepted_cand_indices:
+        if max_matches > 0 and len(verified_matches) >= max_matches:
+            break
+        if (
+            llm_client is not None
+            and max_llm_verifications > 0
+            and llm_checks >= max_llm_verifications
+            and llm_client.has_available_provider()
+        ):
+            break
+
+        if not has_accepted:
             pick_pos = 0
         else:
             best_pos = 0
             best_mmr = -1e9
             for pos, ci in enumerate(remaining):
-                c_i = candidates[ci]
-                max_red = max(
-                    _pairwise_redundancy(c_i, candidates[sj], float(cand_sim_mat[ci, sj]))
-                    for sj in accepted_cand_indices
-                )
-                mmr_val = lam * (c_i.utility / 100.0) - (1.0 - lam) * max_red
+                mmr_val = lam * (candidates[ci].utility / 100.0) - (1.0 - lam) * max_red[ci]
                 if mmr_val > best_mmr:
                     best_mmr = mmr_val
                     best_pos = pos
@@ -482,7 +515,12 @@ def match_db_items_to_external_trends(
                 )
                 continue
 
-        accepted_cand_indices.append(ci)
+        has_accepted = True
+        for rj in remaining:
+            red = _pairwise_redundancy(candidates[rj], cand, float(cand_sim_mat[rj, ci]))
+            if red > max_red[rj]:
+                max_red[rj] = red
+
         verified_matches.append(
             DBViralMatch(
                 bot_name=item.bot_name,
