@@ -160,6 +160,7 @@ def run_pipeline(
     min_db_relevance: float = 7.0,
     min_match_utility: float = 32.0,
     match_mmr_lambda: float = 0.72,
+    max_track2a_matches: int = 15,
     previral_lookback_hours: int = 72,
     previral_min_relevance: float = 7.5,
     max_previral_picks: int = 3,
@@ -217,7 +218,7 @@ def run_pipeline(
     for cluster in display_trends[:max_llm_trend_analyses]:
         cluster.llm_analysis = llm.analyze_external_trend(cluster)
 
-    # Step 4A: Track 2A — Utility-first, Information-Gain & MMR cross-matching against external trends
+    # Step 4A: Track 2A — Utility-first, Information-Gain & incremental MMR cross-matching
     db_matches = match_db_items_to_external_trends(
         external_trends=all_external_trends,
         db_items=db_items,
@@ -226,6 +227,7 @@ def run_pipeline(
         match_threshold=db_match_threshold,
         dense_match_threshold=dense_match_threshold,
         max_llm_verifications=max_llm_match_verifications,
+        max_matches=max_track2a_matches,
         min_match_utility=min_match_utility,
         mmr_lambda=match_mmr_lambda,
     )
@@ -357,6 +359,7 @@ def main() -> None:
             min_db_relevance=float(os.getenv("MIN_DB_RELEVANCE_SCORE", "7.0")),
             min_match_utility=float(os.getenv("MIN_MATCH_UTILITY", "32.0")),
             match_mmr_lambda=float(os.getenv("MATCH_MMR_LAMBDA", "0.72")),
+            max_track2a_matches=int(os.getenv("MAX_TRACK2A_MATCHES", "15")),
             previral_lookback_hours=int(os.getenv("PREVIRAL_LOOKBACK_HOURS", "72")),
             previral_min_relevance=float(os.getenv("PREVIRAL_MIN_RELEVANCE", "7.5")),
             max_previral_picks=int(os.getenv("MAX_PREVIRAL_PICKS", "3")),
