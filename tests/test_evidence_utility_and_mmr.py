@@ -1,5 +1,5 @@
 """Unit tests for Empirical-Bayes evidence confidence, continuous Information-Gain Match Utility,
-online MMR diversity reranking, and non-restrictive HN-exclusive breakout preservation."""
+online MMR diversity reranking, arXiv source normalization, and non-restrictive breakout preservation."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import json
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+import numpy as np
 
 from src.llm_client import DualLLMClient
 from src.matcher import match_db_items_to_external_trends
@@ -400,8 +402,8 @@ def test_online_mmr_diversifies_same_cluster_and_ignores_llm_rejected_false_posi
 
 
 def test_mmr_does_not_penalize_prolific_high_signal_source_across_unrelated_topics() -> None:
-    """When one strong source (arXiv) genuinely hits distinct unrelated clusters,
-    its 2nd strong paper must outrank a noticeably weaker match from another source."""
+    """When one strong source (arXiv) genuinely hits 2 distinct unrelated clusters,
+    its 2nd strong paper still outranks a noticeably weaker match from another source."""
     clusters = [
         _make_cluster(
             cid="ext_photonics",
@@ -472,6 +474,229 @@ def test_mmr_does_not_penalize_prolific_high_signal_source_across_unrelated_topi
     ordered_ids = [m["db_item_id"] for m in res["matched_database_items"]]
     # Both unrelated strong arXiv breakthroughs must stay ahead of the weaker blog match
     assert ordered_ids == [1, 2, 3]
+
+
+def test_arxiv_subcategories_collapse_and_progressive_fatigue_prevents_arxiv_flood() -> None:
+    """arXiv sub-feeds (`arXiv / cs.AR`, `arXiv / cs.LG`, etc.) must collapse into one source family,
+    exact arXiv<->HF Daily Papers mirrors must calibrate as `paper_mirror`, and progressive fatigue
+    must stop 6/6 arXiv flooding in the top 6 results."""
+    clusters = [
+        _make_cluster(
+            cid="ext_hf_mirror",
+            title="Sparse FlashAttention4 kernel for Blackwell GPUs tok0",
+            url="https://huggingface.co/papers/2612.11111",
+            platforms=["hf_daily_papers"],
+            top_terms=["sparse", "flashattention4", "kernel", "blackwell", "tok0"],
+            trend_score=70.0,
+            evidence_confidence=0.65,
+        ),
+        _make_cluster(
+            cid="ext_c1",
+            title="Optical silicon photonics chiplets interconnect tok1",
+            url="https://github.com/org/c1",
+            platforms=["github", "hacker_news"],
+            top_terms=["optical", "silicon", "photonics", "chiplets", "tok1"],
+            trend_score=86.0,
+        ),
+        _make_cluster(
+            cid="ext_c2",
+            title="Neutral atom logical qubit surface code tok2",
+            url="https://github.com/org/c2",
+            platforms=["github", "hacker_news"],
+            top_terms=["neutral", "atom", "logical", "qubit", "tok2"],
+            trend_score=85.0,
+        ),
+        _make_cluster(
+            cid="ext_c3",
+            title="Sub-4-bit KV-cache quantization inference tok3",
+            url="https://github.com/org/c3",
+            platforms=["github", "hacker_news"],
+            top_terms=["sub-4-bit", "kv-cache", "quantization", "inference", "tok3"],
+            trend_score=84.0,
+        ),
+        _make_cluster(
+            cid="ext_c4",
+            title="Glass core IC substrate thermal warpage tok4",
+            url="https://github.com/org/c4",
+            platforms=["github", "hacker_news"],
+            top_terms=["glass", "core", "substrate", "warpage", "tok4"],
+            trend_score=83.0,
+        ),
+        _make_cluster(
+            cid="ext_c5",
+            title="TSMC CoWoS-L reticle packaging capacity tok5",
+            url="https://github.com/org/c5",
+            platforms=["github", "hacker_news"],
+            top_terms=["tsmc", "cowos-l", "reticle", "packaging", "tok5"],
+            trend_score=78.0,
+        ),
+        _make_cluster(
+            cid="ext_c6",
+            title="HBM4 stacked DRAM bonding yield limits tok6",
+            url="https://github.com/org/c6",
+            platforms=["github", "hacker_news"],
+            top_terms=["hbm4", "stacked", "dram", "bonding", "tok6"],
+            trend_score=77.0,
+        ),
+    ]
+
+    # 5 arXiv items across DIFFERENT subcategory strings (`arXiv / cs.AR`, `arXiv / quant-ph`, etc.)
+    db_items = [
+        _make_db_item(
+            1,
+            title="Sparse FlashAttention4 kernel for Blackwell GPUs tok0",
+            url="https://arxiv.org/abs/2612.11111",
+            source="arXiv / cs.LG",
+            source_type="research",
+            tech="Sparse FlashAttention4 Blackwell tok0",
+            bottleneck="Blackwell kernel throughput tok0",
+            rel=9.4,
+        ),
+        _make_db_item(
+            2,
+            title="Optical silicon photonics chiplets interconnect tok1",
+            url="https://arxiv.org/abs/2612.22222",
+            source="arXiv / cs.AR",
+            source_type="research",
+            tech="Optical silicon photonics chiplets tok1",
+            bottleneck="Optical interconnect tok1",
+            rel=9.4,
+        ),
+        _make_db_item(
+            3,
+            title="Neutral atom logical qubit surface code tok2",
+            url="https://arxiv.org/abs/2612.33333",
+            source="arXiv / quant-ph",
+            source_type="research",
+            tech="Neutral atom logical qubit tok2",
+            bottleneck="Surface code decoding tok2",
+            rel=9.3,
+        ),
+        _make_db_item(
+            4,
+            title="Sub-4-bit KV-cache quantization inference tok3",
+            url="https://arxiv.org/abs/2612.44444",
+            source="arXiv / cs.AI",
+            source_type="research",
+            tech="Sub-4-bit KV-cache quantization tok3",
+            bottleneck="KV-cache quantization tok3",
+            rel=9.2,
+        ),
+        _make_db_item(
+            5,
+            title="Glass core IC substrate thermal warpage tok4",
+            url="https://arxiv.org/abs/2612.55555",
+            source="arXiv / cond-mat",
+            source_type="research",
+            tech="Glass core IC substrate warpage tok4",
+            bottleneck="Substrate warpage tok4",
+            rel=9.1,
+        ),
+        # 2 non-arXiv specialist trade items with slightly lower trend_score (78, 77 vs 83-86)
+        _make_db_item(
+            6,
+            title="TSMC CoWoS-L reticle packaging capacity tok5",
+            url="https://semiengineering.com/cowos-tok5",
+            source="Semiconductor Engineering",
+            source_type="specialist_rss",
+            tech="TSMC CoWoS-L reticle packaging tok5",
+            bottleneck="CoWoS-L packaging capacity tok5",
+            rel=9.0,
+        ),
+        _make_db_item(
+            7,
+            title="HBM4 stacked DRAM bonding yield limits tok6",
+            url="https://trendforce.com/hbm4-tok6",
+            source="TrendForce",
+            source_type="specialist_rss",
+            tech="HBM4 stacked DRAM bonding tok6",
+            bottleneck="HBM4 bonding yield tok6",
+            rel=8.9,
+        ),
+    ]
+
+    res = match_db_items_to_external_trends(
+        external_trends=clusters,
+        db_items=db_items,
+        embedding_engine=None,
+        llm_client=None,
+        max_matches=6,
+        min_match_utility=32.0,
+        mmr_lambda=0.72,
+    )
+
+    matches = res["matched_database_items"]
+    top6_ids = [m["db_item_id"] for m in matches[:6]]
+    # Both non-arXiv specialist trade items (#6, #7) must appear inside the top 6 instead of 5-6 arXiv!
+    assert 6 in top6_ids[:4]
+    assert 7 in top6_ids[:5]
+
+    # Check that arXiv <-> HF Daily Papers exact same arXiv ID was tagged `paper_mirror` with I_gain < 1.0
+    mirror = next((m for m in matches if m["db_item_id"] == 1), None)
+    if mirror is not None:
+        assert mirror["corroboration_type"] == "paper_mirror"
+        assert mirror["information_gain"] < 1.0
+
+
+def test_dense_zero_overlap_drift_guard_blocks_unrelated_physics_paper() -> None:
+    """In dense mode, a 0.56-cosine unrelated pair with zero shared tokens must be filtered
+    before reaching LLM verification, while a true conceptual match (>=0.64) still passes."""
+    cluster = _make_cluster(
+        cid="ext_local_llm",
+        title="Local models are good enough now",
+        url="https://news.ycombinator.com/item?id=12345",
+        platforms=["hacker_news"],
+        top_terms=["local", "models", "enough"],
+        trend_score=80.0,
+    )
+    cluster.centroid_embedding = [1.0, 0.0]
+    cluster.centroid_backend = "fake-dense"
+
+    # Unrelated droplet paper with 0.56 cosine drift and zero lexical overlap
+    droplet_paper = _make_db_item(
+        1,
+        title="Capillary viscous gravity scaling for droplet coalescence jumping",
+        url="https://arxiv.org/abs/2612.77777",
+        source="arXiv / physics.flu-dyn",
+        source_type="research",
+        tech="Droplet coalescence jumping",
+        bottleneck="Capillary viscous scaling",
+        rel=8.5,
+    )
+    # True conceptual paraphrase with zero exact word overlap but high semantic cosine (0.80)
+    paraphrase_item = _make_db_item(
+        2,
+        title="On-device quantized inference reaches desktop parity",
+        url="https://semiengineering.com/on-device-quantized-inference",
+        source="Semiconductor Engineering",
+        source_type="specialist_rss",
+        tech="4-bit edge inference",
+        bottleneck="Client RAM bandwidth",
+        rel=8.8,
+    )
+
+    class FakeDenseEmbedder:
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            vecs = []
+            for txt in texts:
+                if "droplet" in txt.lower():
+                    vecs.append([0.56, float(np.sqrt(1.0 - 0.56 ** 2))])
+                else:
+                    vecs.append([0.80, float(np.sqrt(1.0 - 0.80 ** 2))])
+            return np.asarray(vecs, dtype=np.float32), "fake-dense"
+
+    res = match_db_items_to_external_trends(
+        external_trends=[cluster],
+        db_items=[droplet_paper, paraphrase_item],
+        embedding_engine=FakeDenseEmbedder(),  # type: ignore[arg-type]
+        llm_client=None,
+        dense_match_threshold=0.58,
+        min_match_utility=32.0,
+    )
+
+    matched_ids = [m["db_item_id"] for m in res["matched_database_items"]]
+    assert 1 not in matched_ids  # Droplet paper drift blocked before LLM
+    assert 2 in matched_ids  # Strong conceptual paraphrase preserved
 
 
 def test_mmr_handles_large_candidate_pool_fast_and_respects_max_matches() -> None:
