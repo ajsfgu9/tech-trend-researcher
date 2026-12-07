@@ -14,6 +14,8 @@ Security & reliability:
 - Trips a per-provider circuit breaker on non-retryable auth/billing errors
   (HTTP 401/402/403) so an expired API key fails fast once instead of spamming
   dozens of doomed requests every pipeline cycle.
+- Prompts are intentionally lean: trend overview, match verification, and pre-viral
+  scoring only (no X hook, sniper reply, visual spec, or launch playbook generation).
 """
 
 from __future__ import annotations
@@ -34,22 +36,6 @@ log = logging.getLogger(__name__)
 SUPPORTED_LLM_PROVIDERS = {"openrouter", "gemini", "none"}
 AUTH_FAILURE_STATUS_CODES = frozenset({401, 402, 403})
 DEFAULT_AUTH_COOLDOWN_SECONDS = 3600.0
-VALID_X_ARCHETYPES = frozenset(
-    {
-        "contrarian_bottleneck",
-        "benchmark_shock",
-        "supply_chain_alpha",
-        "architecture_breakdown",
-        "david_vs_goliath",
-    }
-)
-VALID_X_FORMATS = frozenset(
-    {
-        "single_post_with_chart",
-        "3_post_mini_thread",
-        "quote_tweet_sniper",
-    }
-)
 
 
 def normalize_provider(name: str | None) -> str:
@@ -332,7 +318,7 @@ class DualLLMClient:
         return None
 
     def analyze_external_trend(self, cluster: ExternalTrendCluster) -> dict[str, Any]:
-        """Synthesize why an external trend cluster is gaining traction right now."""
+        """Generate a concise 1-sentence factual overview of an active external trend cluster."""
         if not self.provider_chain():
             return {
                 "mode": "deterministic",
@@ -340,122 +326,76 @@ class DualLLMClient:
                     f"Active across {', '.join(cluster.platforms)} ({len(cluster.signals)} signal(s), "
                     f"peak rate {cluster.max_engagement_rate_per_hour:.1f}/hr)."
                 ),
-                "core_debate": "",
-                "editorial_priority": "HIGH" if cluster.trend_score >= 65 else ("MEDIUM" if cluster.trend_score >= 40 else "LOW"),
             }
 
         if not self.has_available_provider():
             return {
                 "mode": "fallback_deterministic",
                 "summary": f"Active across {', '.join(cluster.platforms)} ({len(cluster.signals)} signal(s)).",
-                "core_debate": "",
-                "editorial_priority": "MEDIUM",
             }
 
         items_text = "\n".join(
-            f"- [{s.platform} | {s.engagement_rate_per_hour:.1f}/hr] {s.title} ({s.url})"
-            for s in cluster.signals[:6]
+            f"- [{s.platform} | {s.engagement_rate_per_hour:.1f}/hr] {s.title[:120]}"
+            for s in cluster.signals[:4]
         )
         system_prompt = (
-            "You are a concise technical intelligence editor covering AI hardware, AI software stacks, "
-            "and frontier deep-tech. Return strict JSON only."
+            "You are a concise technical editor. Summarize live tech trend clusters in one brief "
+            "factual sentence. Return strict JSON only."
         )
         user_prompt = (
             f"Analyze this live external trend cluster:\n"
-            f"Lead Label: {cluster.label}\n"
+            f"Lead: {cluster.label}\n"
             f"Platforms: {cluster.platforms}\n"
-            f"Top Terms: {cluster.top_terms}\n"
             f"Signals:\n{items_text}\n\n"
-            "Return JSON with exact keys:\n"
-            '  "summary": "1-2 factual sentences explaining what is actually happening",\n'
-            '  "core_debate": "1 sentence on the main engineering trade-off or controversy",\n'
-            '  "editorial_priority": "HIGH" | "MEDIUM" | "LOW"'
+            'Return JSON: {"summary": "1 brief factual sentence (<=120 chars) on what is happening"}'
         )
         parsed = self.generate_json(system_prompt, user_prompt)
         if not parsed:
             return {
                 "mode": "fallback_deterministic",
                 "summary": f"Active across {', '.join(cluster.platforms)} ({len(cluster.signals)} signal(s)).",
-                "core_debate": "",
-                "editorial_priority": "MEDIUM",
             }
-        parsed["mode"] = "llm"
-        return parsed
+        return {
+            "mode": "llm",
+            "summary": str(parsed.get("summary") or "").strip(),
+        }
 
     def verify_and_angle_db_match(
         self,
         cluster: ExternalTrendCluster,
         db_item: BotDBItem,
     ) -> dict[str, Any]:
-        """Verify direct or adjacent causal link between a DB item and a live trend, and draft X angles."""
-        if not self.provider_chain():
+        """Verify direct or adjacent causal link between a DB item and a live external trend."""
+        if not self.provider_chain() or not self.has_available_provider():
             return {
                 "is_true_match": None,
                 "match_type": "direct",
-                "rationale": "",
-                "x_hook": "",
-                "sniper_reply_angle": "",
-                "reply_prompt": "",
-                "visual_idea": "",
-            }
-
-        if not self.has_available_provider():
-            return {
-                "is_true_match": None,
-                "match_type": "direct",
-                "rationale": "LLM verification unavailable; kept based on similarity threshold.",
-                "x_hook": "",
-                "sniper_reply_angle": "",
-                "reply_prompt": "",
-                "visual_idea": "",
             }
 
         system_prompt = (
-            "You are a sharp technical strategist and X/Twitter content editor covering AI hardware, "
-            "AI software stacks, and frontier deep-tech. Accept BOTH:\n"
-            "1. 'direct' matches: same technology, paper, product, company, or engineering bottleneck.\n"
-            "2. 'adjacent' matches: genuine second-order supply-chain link, competing bottleneck, or "
-            "sharp counter-angle to the live debate (e.g., live debate on GPU power limits + DB item on "
-            "two-phase liquid cooling or solid-state transformers).\n"
-            "Reject ONLY superficial keyword coincidences with no real technical or market connection.\n"
-            "For accepted matches, write high-signal X posts: lead with stakes/tension/concrete numbers "
-            "(never dry 'New paper shows...' phrasing), put ZERO external URLs in the root post, and "
-            "provide a concise sniper reply/quote-tweet angle to drop under larger active X threads. "
+            "Decide if an archived tech DB item genuinely connects to a live external trend:\n"
+            "- 'direct': same technology, paper, product, company, or engineering bottleneck.\n"
+            "- 'adjacent': real second-order supply-chain link, competing bottleneck, or counter-angle.\n"
+            "- 'none': superficial keyword coincidence with no real technical or market link.\n"
             "Return strict JSON only."
         )
         user_prompt = (
             "LIVE EXTERNAL TREND:\n"
             f"- Label: {cluster.label}\n"
-            f"- Platforms: {cluster.platforms}\n"
-            f"- Top Terms: {cluster.top_terms}\n"
-            f"- Sample Titles: {[s.title for s in cluster.signals[:4]]}\n\n"
-            "ARCHIVED BOT DATABASE ITEM:\n"
-            f"- Bot Source DB: {db_item.bot_name}\n"
+            f"- Terms: {cluster.top_terms[:6]}\n"
+            f"- Titles: {[s.title[:100] for s in cluster.signals[:3]]}\n\n"
+            "DB ITEM:\n"
             f"- Title: {db_item.title}\n"
-            f"- Domain/Layer: {db_item.domain}\n"
+            f"- Domain: {db_item.domain} | Tech: {db_item.specific_tech}\n"
             f"- Bottleneck: {db_item.bottleneck_addressed}\n"
-            f"- Specific Tech: {db_item.specific_tech}\n"
-            f"- Why It Matters: {db_item.why_it_matters}\n"
-            f"- Thesis: {db_item.thesis}\n\n"
-            "Return JSON with exact keys:\n"
-            '  "is_true_match": true or false,\n'
-            '  "match_type": "direct" | "adjacent" | "none",\n'
-            '  "rationale": "1 sentence explaining the exact direct or second-order technical link (or why false positive)",\n'
-            '  "x_hook": "If true, a contrarian/stakes-first <=240 char root post with concrete numbers (NO URL, NO hype); empty string if false",\n'
-            '  "sniper_reply_angle": "If true, a <=220 char data-backed reply/QT to post under a big X thread on this trend; empty string if false",\n'
-            '  "reply_prompt": "If true, 1 sharp technical/market question that sparks replies; empty string if false",\n'
-            '  "visual_idea": "If true, 1 concrete chart, die-shot, or 3-row spec table to attach natively; empty string if false"'
+            f"- Why: {db_item.why_it_matters[:180]}\n\n"
+            'Return JSON: {"is_true_match": true|false, "match_type": "direct"|"adjacent"|"none"}'
         )
         parsed = self.generate_json(system_prompt, user_prompt)
         if not parsed:
             return {
                 "is_true_match": None,
                 "match_type": "direct",
-                "rationale": "LLM verification unavailable; kept based on similarity threshold.",
-                "x_hook": "",
-                "sniper_reply_angle": "",
-                "reply_prompt": "",
-                "visual_idea": "",
             }
         is_match = bool(parsed.get("is_true_match", False))
         raw_type = str(parsed.get("match_type") or "").strip().lower()
@@ -463,11 +403,6 @@ class DualLLMClient:
         return {
             "is_true_match": is_match,
             "match_type": match_type,
-            "rationale": str(parsed.get("rationale") or "").strip(),
-            "x_hook": str(parsed.get("x_hook") or "").strip(),
-            "sniper_reply_angle": str(parsed.get("sniper_reply_angle") or "").strip(),
-            "reply_prompt": str(parsed.get("reply_prompt") or "").strip(),
-            "visual_idea": str(parsed.get("visual_idea") or "").strip(),
         }
 
     def score_previral_db_items(
@@ -479,11 +414,12 @@ class DualLLMClient:
         """Score strictly fresh DB items for standalone X/Twitter pre-viral breakout potential.
 
         Calibrated to X's 2026 Phoenix (`xai-org/x-algorithm`) ranking mechanics:
-        - Reply, Quote & Mutual-Reply Polarity (0-30, models Phoenix reply/QT/mutual-follow reply multipliers)
-        - Copy-Link & DM-Share Reference Density (0-25, models Phoenix `share_via_copy_link` ~28x & `share_via_dm`)
-        - Out-of-Network X Liquidity Bridge (0-20, links niche mechanisms to $NVDA/$TSM/flagship debates)
-        - Pre-Viral Timing & Info Asymmetry (0-15, rewards primary papers/supply-chain edge over PR fluff)
-        - Native Visual & Dwell Potential (0-10, chart/table/die-shot; ZERO root URL)
+        - Reply, Quote & Mutual-Reply Polarity (0-30)
+        - Copy-Link & DM-Share Reference Density (0-25)
+        - Out-of-Network X Liquidity Bridge (0-20)
+        - Pre-Viral Timing & Info Asymmetry (0-15)
+        - Native Visual & Dwell Potential (0-10)
+        Returns lean scores, cashtags, and brief drivers only (no tweet drafting).
         """
         if not db_items or not self.has_available_provider() or max_picks <= 0:
             return []
@@ -504,60 +440,40 @@ class DualLLMClient:
             nov_str = f"{nov}%" if isinstance(nov, (int, float)) else "n/a"
             tags = " ".join(ctx.get("target_cashtags") or []) or "-"
             adj = str(ctx.get("adjacent_external_trend") or "").strip()
-            adj_line = f"\n  Adjacent Hot Debate: {adj}" if adj else ""
+            adj_line = f"\n  Adjacent Debate: {adj[:80]}" if adj else ""
             lines.append(
-                f"- ID: {it.composite_id} | DB: {it.bot_name} | Age: {age_str} | "
-                f"Source: {it.source} ({it.source_type or 'rss'}) | Rel: {it.relevance_score:.1f} | "
-                f"QuantX: {q_str} | Conv: {conv}x | Novelty: {nov_str} | Cashtags: {tags}\n"
+                f"- ID: {it.composite_id} | Age: {age_str} | Source: {it.source} | "
+                f"Rel: {it.relevance_score:.1f} | QuantX: {q_str} | Conv: {conv}x | "
+                f"Novelty: {nov_str} | Cashtags: {tags}\n"
                 f"  Title: {it.title}\n"
-                f"  Domain: {it.domain} | Tech: {it.specific_tech}\n"
-                f"  Bottleneck: {it.bottleneck_addressed}\n"
-                f"  Why: {it.why_it_matters[:260]}\n"
-                f"  Thesis: {it.thesis[:180]}{adj_line}"
+                f"  Tech: {it.specific_tech} | Bottleneck: {it.bottleneck_addressed}\n"
+                f"  Why: {it.why_it_matters[:180]}{adj_line}"
             )
         items_block = "\n".join(lines)
 
         system_prompt = (
-            "You are a ruthless X/Twitter (FinTwit + AI/Semiconductor Engineering Twitter) growth "
-            "strategist hunting PRE-VIRAL breakthroughs from private research databases BEFORE "
-            "mainstream X accounts or Hacker News catch on.\n"
-            "Score each candidate 0-100 using X's 2026 Phoenix (`xai-org/x-algorithm`) ranking mechanics:\n"
-            "1. Reply, Quote & Mutual-Reply Polarity (0-30): Will engineers/traders reply and quote-tweet "
-            "with strong takes? (Phoenix heavily weights replies, quotes, and mutual-follow replies over likes.)\n"
-            "2. Copy-Link & DM-Share Reference Density (0-25): Hard numbers, yield/latency/cost deltas, "
-            "or physical limits people copy-link (~28x a like in Phoenix) and paste into Slack/Discord/DMs.\n"
-            "3. Out-of-Network X Liquidity Bridge (0-20): Connects a niche mechanism to high-liquidity "
-            "X tickers/entities ($NVDA, $TSM, $ASML, $AMD, $AVGO, $MU, OpenAI, Anthropic, etc.).\n"
-            "4. Pre-Viral Timing & Info Asymmetry (0-15): Primary research/supply-chain edge X hasn't "
-            "digested yet. HARD REJECT corporate PR, partnerships, incremental patch notes, or stale consensus.\n"
-            "5. Native Visual & Dwell Potential (0-10): Pairs cleanly with one cropped chart, die-shot, "
-            "or 3-row table that holds dwell time.\n"
-            "STRICT ANTI-SLOP RULES:\n"
-            "- BANNED openers: 'Most people are watching...', 'Everyone is talking about...', "
-            "'New paper shows...', 'In a groundbreaking...', 'Thread', hashtag/emoji spam.\n"
-            "- Sound like a sharp semiconductor/AI systems insider dropping concrete stakes in <=240 chars.\n"
-            "- ZERO external URLs in x_hook (links destroy X reach; link goes in reply #1).\n"
-            "Return strict JSON only."
+            "Score fresh (<72h) AI/semiconductor/deep-tech DB items 0-100 for pre-viral X/Twitter "
+            "breakout potential using Phoenix ranking signals:\n"
+            "1. Reply & QT Polarity (0-30): strong engineering/market trade-offs or bottlenecks.\n"
+            "2. Copy-Link & DM Density (0-25): concrete %, yield, latency, cost, or physical deltas.\n"
+            "3. X Liquidity Bridge (0-20): links niche tech to high-liquidity tickers/ecosystems "
+            "($NVDA, $TSM, $ASML, $AMD, $AVGO, $MU, OpenAI, Anthropic, etc.).\n"
+            "4. Pre-Viral Asymmetry (0-15): primary research/supply-chain edge. Hard-reject corporate PR, "
+            "partnerships, webinars, or incremental patch notes.\n"
+            "5. Visual/Dwell Potential (0-10): clear benchmark or architecture takeaway.\n"
+            "Return strict JSON only. Do NOT write tweets, hooks, replies, or playbooks."
         )
         user_prompt = (
-            f"Evaluate these {len(shortlist)} fresh (<72h) database items and pick up to {max_picks} "
-            "true PRE-VIRAL X/Twitter bangers (score >= 62; return fewer if none deserve it):\n\n"
+            f"Select up to {max_picks} highest-potential pre-viral picks (score >= 62; fewer if none qualify):\n\n"
             f"{items_block}\n\n"
-            "Return JSON with exact schema:\n"
+            "Return JSON:\n"
             "{\n"
             '  "picks": [\n'
             "    {\n"
             '      "composite_id": "exact ID from above",\n'
             '      "x_virality_score": 86,\n'
-            '      "x_archetype": "contrarian_bottleneck" | "benchmark_shock" | "supply_chain_alpha" | "architecture_breakdown" | "david_vs_goliath",\n'
             '      "target_cashtags": ["$TSM", "$NVDA"],\n'
-            '      "recommended_format": "single_post_with_chart" | "3_post_mini_thread" | "quote_tweet_sniper",\n'
-            '      "virality_drivers": ["specific driver 1", "specific driver 2", "specific driver 3"],\n'
-            '      "x_hook": "Insider, concrete-numbers <=240 char root post (NO URL, NO cliché opener)",\n'
-            '      "sniper_reply_angle": "<=220 char data-backed reply/QT to drop under a big active X thread",\n'
-            '      "reply_prompt": "1 polarizing engineering/market question that forces replies",\n'
-            '      "visual_idea": "1 specific native chart/table/die-shot crop to attach",\n'
-            '      "first_30m_playbook": "1 concise action plan to clear X\'s early velocity window (native visual, link in reply #1, reply fast to pushbacks)"\n'
+            '      "virality_drivers": ["short driver 1", "short driver 2"]\n'
             "    }\n"
             "  ]\n"
             "}"
@@ -583,23 +499,14 @@ class DualLLMClient:
             if score < 55.0:
                 continue
             seen.add(cid)
-            drivers = [str(d).strip() for d in (entry.get("virality_drivers") or []) if str(d).strip()][:5]
-            raw_arch = str(entry.get("x_archetype") or "").strip().lower()
-            raw_fmt = str(entry.get("recommended_format") or "").strip().lower()
+            drivers = [str(d).strip() for d in (entry.get("virality_drivers") or []) if str(d).strip()][:3]
             raw_tags = [str(t).strip() for t in (entry.get("target_cashtags") or []) if str(t).strip()][:5]
             cleaned.append(
                 {
                     "composite_id": cid,
                     "x_virality_score": round(score, 1),
-                    "x_archetype": raw_arch if raw_arch in VALID_X_ARCHETYPES else "",
                     "target_cashtags": raw_tags,
-                    "recommended_format": raw_fmt if raw_fmt in VALID_X_FORMATS else "",
                     "virality_drivers": drivers,
-                    "x_hook": str(entry.get("x_hook") or "").strip(),
-                    "sniper_reply_angle": str(entry.get("sniper_reply_angle") or "").strip(),
-                    "reply_prompt": str(entry.get("reply_prompt") or "").strip(),
-                    "visual_idea": str(entry.get("visual_idea") or "").strip(),
-                    "first_30m_playbook": str(entry.get("first_30m_playbook") or "").strip(),
                 }
             )
 

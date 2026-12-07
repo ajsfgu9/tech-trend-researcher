@@ -406,7 +406,7 @@ def test_platform_normalized_velocity_prevents_hn_crowding_hf_papers(tmp_path) -
 
 
 def test_overlap_coefficient_and_llm_adjacent_plus_previral_scoring(tmp_path) -> None:
-    """Overlap coefficient handles asymmetric lengths, and LLM supports adjacent + Track 2B picks."""
+    """Overlap coefficient handles asymmetric lengths, and lean LLM prompts omit bulky X copy."""
     idf = {"tsmc": 3.0, "cowos": 3.2, "warpage": 2.8, "generic": 1.0, "other": 1.0, "extra": 1.0}
     score, shared = weighted_lexical_overlap(
         {"tsmc", "cowos"},
@@ -435,28 +435,22 @@ def test_overlap_coefficient_and_llm_adjacent_plus_previral_scoring(tmp_path) ->
         )
     ]
 
+    captured_prompts: list[str] = []
+
     class FakeLLMSession:
         def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> DummyResponse:
+            sys_txt = json["messages"][0]["content"]
             user_txt = json["messages"][1]["content"]
+            captured_prompts.append(sys_txt + "\n" + user_txt)
             if "Analyze this live external trend cluster" in user_txt:
-                content = '{"summary": "CoWoS supply squeeze.", "core_debate": "Packaging vs wafer.", "editorial_priority": "HIGH"}'
+                content = '{"summary": "CoWoS supply squeeze limits 2027 AI GPU packaging."}'
             elif "LIVE EXTERNAL TREND" in user_txt:
-                content = (
-                    '{"is_true_match": true, "match_type": "adjacent", '
-                    '"rationale": "3.5x reticle warpage directly caps CoWoS-L yield.", '
-                    '"x_hook": "Everyone models 2027 GPU supply on wafer starts. Wrong bottleneck: 3.5x reticle CoWoS-L warpage breaks packaging yield.", '
-                    '"sniper_reply_angle": "Worth noting FEA shows warpage above 3.5x reticle is the actual CoWoS-L yield cliff.", '
-                    '"reply_prompt": "Does glass substrate arrive fast enough to relieve CoWoS-L?", '
-                    '"visual_idea": "Crop the 3.5x reticle warpage curve."}'
-                )
+                content = '{"is_true_match": true, "match_type": "adjacent"}'
             else:
                 content = (
                     '{"picks": [{"composite_id": "ai_software_stack:1", "x_virality_score": 88, '
-                    '"virality_drivers": ["38% FP4 latency cut", "Disaggregated serving debate"], '
-                    '"x_hook": "Raw FLOPS are no longer the inference bottleneck. SGLang disaggregated KV-cache just cut FP4 latency 38%.", '
-                    '"sniper_reply_angle": "SGLang v0.6 disaggregated prefill-decode just posted a 38% FP4 latency drop on MoE.", '
-                    '"reply_prompt": "Will disaggregated serving kill monolithic GPU racks?", '
-                    '"visual_idea": "3-row FP4 latency comparison table."}]}'
+                    '"target_cashtags": ["$NVDA"], '
+                    '"virality_drivers": ["38% FP4 latency cut", "Disaggregated serving"]}]}'
                 )
             return DummyResponse(200, {"choices": [{"message": {"content": content}}]})
 
@@ -477,17 +471,44 @@ def test_overlap_coefficient_and_llm_adjacent_plus_previral_scoring(tmp_path) ->
         trigger_reason="test_llm",
     )
 
+    # Confirm bulky tweet-drafting fields are not requested in any LLM prompt
+    joined_prompts = "\n".join(captured_prompts)
+    for removed_key in (
+        "x_hook",
+        "sniper_reply_angle",
+        "reply_prompt",
+        "visual_idea",
+        "first_30m_playbook",
+        "x_archetype",
+        "recommended_format",
+        "core_debate",
+    ):
+        assert removed_key not in joined_prompts
+
     out2 = payload["output_2_database_viral_matches"]
     assert out2["has_viral_db_matches"] == "YES"
     m0 = out2["matched_database_items"][0]
     assert m0["match_type"] == "adjacent"
-    assert "3.5x reticle" in m0["llm_sniper_reply"]
+    assert m0["llm_verified"] is True
+    for removed_field in ("llm_rationale", "llm_x_hook", "llm_sniper_reply", "llm_reply_prompt", "llm_visual_idea"):
+        assert removed_field not in m0
 
     picks = out2["previral_standalone_picks"]
     assert len(picks) == 1
     assert picks[0]["composite_id"] == "ai_software_stack:1"
     assert picks[0]["scoring_mode"] == "llm"
     assert picks[0]["x_virality_score"] == 88.0
+    assert "Separating prefill and decode" in picks[0]["why_it_matters"]
+    for removed_field in (
+        "x_hook",
+        "sniper_reply_angle",
+        "reply_prompt",
+        "visual_idea",
+        "x_archetype",
+        "recommended_format",
+        "first_30m_playbook",
+    ):
+        assert removed_field not in picks[0]
     assert "Output 2B: Pre-Viral Standalone X Picks" in md
 
 
@@ -572,7 +593,7 @@ def test_dual_llm_provider_failover_and_header_auth() -> None:
                             "content": {
                                 "parts": [
                                     {"text": "internal chain of thought", "thought": True},
-                                    {"text": '{"is_true_match": true, "rationale": "Exact SGLang FP4 match"}'},
+                                    {"text": '{"is_true_match": true, "match_type": "direct"}'},
                                 ]
                             }
                         }
@@ -591,7 +612,7 @@ def test_dual_llm_provider_failover_and_header_auth() -> None:
         max_retries=1,
     )
     res = client.generate_json("sys", "usr")
-    assert res == {"is_true_match": True, "rationale": "Exact SGLang FP4 match"}
+    assert res == {"is_true_match": True, "match_type": "direct"}
     assert len(calls) == 2
     gem_url, gem_headers = calls[1]
     assert "gemini-3.5-flash-lite:generateContent" in gem_url

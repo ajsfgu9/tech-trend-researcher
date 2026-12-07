@@ -373,11 +373,6 @@ def test_online_mmr_diversifies_same_cluster_and_ignores_llm_rejected_false_posi
             payload = {
                 "is_true_match": not is_reject,
                 "match_type": "none" if is_reject else "direct",
-                "rationale": "False positive" if is_reject else "Valid link",
-                "x_hook": "" if is_reject else "Grounded technical hook.",
-                "sniper_reply_angle": "",
-                "reply_prompt": "",
-                "visual_idea": "",
             }
             return _DummyResponse(200, {"choices": [{"message": {"content": json.dumps(payload)}}]})
 
@@ -786,11 +781,6 @@ def test_mmr_stops_when_active_llm_verification_budget_is_exhausted() -> None:
             payload = {
                 "is_true_match": True,
                 "match_type": "direct",
-                "rationale": "Direct CoWoS-L yield match",
-                "x_hook": "CoWoS-L yield hook.",
-                "sniper_reply_angle": "",
-                "reply_prompt": "",
-                "visual_idea": "",
             }
             return _DummyResponse(200, {"choices": [{"message": {"content": json.dumps(payload)}}]})
 
