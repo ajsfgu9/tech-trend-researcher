@@ -211,7 +211,7 @@ class DBViralMatch:
     shared_terms: list[str]
     match_utility_score: float = 0.0
     information_gain: float = 1.0
-    corroboration_type: str = "cross_source"  # cross_source | same_platform_related | self_echo
+    corroboration_type: str = "cross_source"  # cross_source | same_platform_related | paper_mirror | self_echo
     match_type: str = "direct"  # direct | adjacent
     llm_verified: bool | None = None
     llm_rationale: str = ""
