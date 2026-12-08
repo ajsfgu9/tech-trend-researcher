@@ -128,7 +128,7 @@ ENTITY_TO_CASHTAG: dict[str, str] = {
 
 # Contextual Arm Holdings silicon/ISA matcher (avoids humanoid/robotic/clinical "arm")
 _ARM_SILICON_RE = re.compile(
-    r"(?:(?<![a-z0-9-])arm(?:'s)?\s+(?:cpu|cpus|core|cores|soc|socs|chip|chips|isa|"
+    r"(?:(?<![a-z0-9-])arm(?:'s|-based)?\s+(?:cpu|cpus|core|cores|soc|socs|chip|chips|isa|"
     r"architecture|processor|processors|server|servers|silicon|foundry|license|licensing|ipo)\b"
     r"|\b(?:cpu|soc|isa|neoverse|cortex|graviton|grace)\s+arm(?![a-z0-9-]))",
     re.IGNORECASE,

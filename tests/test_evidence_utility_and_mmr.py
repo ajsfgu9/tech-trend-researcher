@@ -629,10 +629,8 @@ def test_empirical_bayes_cluster_precision_prevents_hub_starvation_and_recovers_
         min_match_utility=32.0,
     )
 
-    # 1) Hub cluster yielded to real_cluster (`cowos_accept`) after <= 2 rejections (no starvation)
     cowos_pos = check_order.index("cowos_accept")
     assert cowos_pos <= 2
-    # 2) Remaining budget looped back and STILL recovered hidden valid match #4 behind 3 rejections!
     assert "hub_real_accept" in check_order
     assert res["has_viral_db_matches"] == "YES"
     assert [m["db_item_id"] for m in res["matched_database_items"]] == [99, 4]
@@ -641,8 +639,9 @@ def test_empirical_bayes_cluster_precision_prevents_hub_starvation_and_recovers_
 def test_dense_generic_term_overlap_and_fit_first_pairing_prevents_hub_hijacking() -> None:
     """In dense mode:
     1) Sharing only generic terms ('agent', 'model', 'engine') at 0.62 cosine is blocked before LLM.
-    2) A DB item with 0.84 match on a mid-tier cluster (trend=55) pairs with that cluster and
-       outranks a weak 0.60 match on a #1 trend (trend=92) instead of getting hijacked."""
+    2) When a DB item clears the dense threshold on BOTH clusters (0.70 cosine to trend=92 hub
+       AND 0.89 cosine to trend=55 vLLM cluster), fit-anchored pairing selects vLLM rather than
+       letting the high-trend_score hub hijack the DB item."""
     hub_cluster = _make_cluster(
         cid="ext_hub_92",
         title="sculta: pure-Rust 3D modeling engine for AI agents",
@@ -662,7 +661,9 @@ def test_dense_generic_term_overlap_and_fit_first_pairing_prevents_hub_hijacking
         top_terms=["vllm", "speculative", "decoding", "moe", "latency"],
         trend_score=55.0,
     )
-    vllm_cluster.centroid_embedding = [0.0, 1.0, 0.0]
+    # Unit vector with dot(vllm, hub) = 0.30 so a candidate can simultaneously have
+    # dot(v, hub) = 0.70 (>= 0.68 zero-overlap gate!) and dot(v, vllm) = 0.891.
+    vllm_cluster.centroid_embedding = [0.30, float(np.sqrt(1.0 - 0.30 ** 2)), 0.0]
     vllm_cluster.centroid_backend = "fake-3d"
 
     generic_overlap_item = _make_db_item(
@@ -690,10 +691,10 @@ def test_dense_generic_term_overlap_and_fit_first_pairing_prevents_hub_hijacking
             for txt in texts:
                 low = txt.lower()
                 if "speculative" in low:
-                    v = np.array([0.69, 0.86, 0.0], dtype=np.float32)
-                    v /= np.linalg.norm(v)
-                    vecs.append(v.tolist())
+                    # Exact unit vector: dot(v, hub) = 0.70 >= 0.68; dot(v, vllm) = 0.891
+                    vecs.append([0.70, float(np.sqrt(1.0 - 0.70 ** 2)), 0.0])
                 else:
+                    # 0.62 cosine to hub, 0.186 to vllm
                     vecs.append([0.62, 0.0, float(np.sqrt(1.0 - 0.62 ** 2))])
             return np.asarray(vecs, dtype=np.float32), "fake-3d"
 

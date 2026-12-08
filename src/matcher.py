@@ -6,15 +6,15 @@ Discovery-first architectural guarantees (zero arbitrary caps/quotas, zero circu
   URL / arXiv ID artifact linking, and Szymkiewicz–Simpson lexical overlap.
 - Specific-Term Dense Drift Guard:
   In dense embedding mode, generic domain-wide words (`agent`, `ai`, `model`, `llm`,
-  `engine`, `rust`, etc.) or high-frequency corpus terms (>=5% DF) cannot lower the
+  `engine`, `tool`, etc.) or high-frequency corpus terms (>=5% DF) cannot lower the
   dense similarity bar or inflate lexical overlap scores. Without a specific shared
   technical term, pairs must clear `max(eff_threshold + 0.08, 0.68)` cosine similarity.
 - Match-Fit-Anchored Pairing & Rescaled Discovery Utility:
   Each DB item pairs with its best external cluster anchored on rescaled match fit
   `s_fit_eff` (subtracting dense background cosine baseline) rather than letting a
-  high-`trend_score` hub cluster hijack unrelated DB items. Match Utility weights fit
-  strongly and multiplicatively:
-      U = 100 * (0.50 * s_fit_eff + 0.28 * T_norm + 0.22 * Q_db) * (0.55 + 0.45 * s_fit_eff) * I_gain
+  high-`trend_score` hub cluster hijack unrelated DB items. Match Utility weights rescaled
+  fit cleanly without double-penalizing sparse TF-IDF or borderline valid dense matches:
+      U = 100 * (0.52 * s_fit_eff + 0.26 * T_norm + 0.22 * Q_db) * I_gain
   so genuine high-similarity matches on mid-tier trends cleanly outrank weak borderline
   overlaps on #1 trends, while `I_gain` performs factual corroboration accounting:
   - `cross_source` (`1.00`): independent external validation.
@@ -321,15 +321,15 @@ def _compute_match_utility(
     Returns `(utility, pair_quality)`:
     - `pair_quality` anchors each DB item to its strongest genuine semantic match rather
       than letting a high-`trend_score` unrelated hub cluster hijack the DB item.
-    - `utility` weights rescaled match fit strongly and multiplicatively so a weak 0.59
-      borderline overlap on trend #1 never outranks a true 0.85 match on trend #5.
+    - `utility` weights rescaled match fit strongly (`0.52 * s_fit_eff + 0.26 * t_norm + 0.22 * q_db`)
+      so a true 0.85 match on a mid-tier trend cleanly outranks a weak 0.59 overlap on trend #1
+      without over-penalizing valid sparse TF-IDF or threshold-passing dense matches.
     """
     s_fit_eff = _effective_match_fit(combined_sim, eff_threshold=eff_threshold, is_dense=is_dense)
     t_norm = max(0.0, min(1.0, float(trend.trend_score) / 100.0))
     q_db = 0.40 + 0.60 * max(0.0, min(1.0, (float(item.relevance_score) - 7.0) / 3.0))
 
-    fit_gate = 0.55 + 0.45 * s_fit_eff
-    base_utility = (0.50 * s_fit_eff + 0.28 * t_norm + 0.22 * q_db) * fit_gate
+    base_utility = 0.52 * s_fit_eff + 0.26 * t_norm + 0.22 * q_db
     utility = round(min(100.0, max(0.0, 100.0 * base_utility * info_gain)), 1)
     pair_quality = round((0.75 * s_fit_eff + 0.25 * t_norm) * info_gain, 4)
     return utility, pair_quality
