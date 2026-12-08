@@ -1,4 +1,4 @@
-"""Unit tests for compact discovery-first Telegram digest formatting."""
+"""Unit tests for compact discovery & pre-viral X Telegram digest formatting."""
 
 from __future__ import annotations
 
@@ -81,10 +81,10 @@ def test_telegram_report_omits_bulky_x_copy_and_keeps_brief_overview() -> None:
 
     rendered = format_telegram_report_html(payload, trigger_reason="test")
 
-    # Section headers reflect technological discovery mission
+    # Section headers reflect discovery + pre-viral X qualification
     assert "PART 1: LIVE EXTERNAL TRENDS" in rendered
     assert "PART 2A: LIVE TREND × BOT DB MATCHES" in rendered
-    assert "PART 2B: EARLY BREAKTHROUGH PICKS" in rendered
+    assert "PART 2B: PRE-VIRAL X PICKS" in rendered
 
     # Bulky tweet-drafting / playbook fields stripped
     for forbidden in (
@@ -107,7 +107,7 @@ def test_telegram_report_omits_bulky_x_copy_and_keeps_brief_overview() -> None:
     assert "Utility: <code>68.4</code>" in rendered
     assert "Match: <code>74.2%</code>" in rendered
     assert "Interposer warpage limits AI accelerator packaging yields above 3.5x reticle." in rendered
-    assert "Impact: <code>90.0</code> (Quant: <code>76.5</code>) | <code>5h</code> | <code>$ASML $TSM</code>" in rendered
+    assert "X Score: <code>90.0</code> (Quant: <code>76.5</code>) | <code>5h</code> | <code>$ASML $TSM</code>" in rendered
     assert "High-NA EUV stochastic defect ceiling at 1.4nm pitch" in rendered
     assert "• Platforms:" not in rendered
 

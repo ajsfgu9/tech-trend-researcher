@@ -39,7 +39,7 @@ def _brief_overview(*candidates: Any, max_len: int = 120) -> str:
 
 
 def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "scheduled") -> str:
-    """Format a compact discovery digest (Part 1 + Part 2A + Part 2B) as valid Telegram HTML."""
+    """Format a compact discovery & pre-viral X digest (Part 1 + Part 2A + Part 2B) as valid Telegram HTML."""
     gen_at = _esc(payload.get("generated_at_utc", datetime.now(timezone.utc).isoformat()))
     out1 = payload.get("output_1_external_trends", [])
     out2 = payload.get("output_2_database_viral_matches", {})
@@ -154,12 +154,12 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
     lines.extend(
         [
             "━━━━━━━━━━━━━━━━━━━━",
-            "⚡ <b>PART 2B: EARLY BREAKTHROUGH PICKS (&lt;=72h)</b>",
+            "⚡ <b>PART 2B: PRE-VIRAL X PICKS (&lt;=72h)</b>",
             "━━━━━━━━━━━━━━━━━━━━",
         ]
     )
     if not previral_picks:
-        lines.append("<i>No fresh (&lt;=72h) early breakthrough DB picks above threshold in this window.</i>")
+        lines.append("<i>No fresh (&lt;=72h) pre-viral X tech picks above threshold in this window.</i>")
     else:
         for p in previral_picks[:4]:
             url = str(p.get("url") or "")
@@ -181,7 +181,7 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
             tags_part = f" | <code>{_esc(tags)}</code>" if tags else ""
             lines.append(
                 f"🚀 <b>[{_esc(p.get('bot_name'))} #{p.get('db_item_id')}] {title_link}</b>\n"
-                f"• Impact: <code>{p.get('x_virality_score', 0):.1f}</code>{quant_part}{age_part}{tags_part}"
+                f"• X Score: <code>{p.get('x_virality_score', 0):.1f}</code>{quant_part}{age_part}{tags_part}"
             )
             overview = _brief_overview(
                 p.get("why_it_matters"),

@@ -336,7 +336,7 @@ def test_end_to_end_multi_db_match_telegram_html_and_watcher(tmp_path) -> None:
     assert tg.messages[0]["parse_mode"] == "HTML"
     assert "PART 1: LIVE EXTERNAL TRENDS" in tg.messages[0]["text"]
     assert "PART 2A: LIVE TREND × BOT DB MATCHES" in tg.messages[0]["text"]
-    assert "PART 2B: EARLY BREAKTHROUGH PICKS" in tg.messages[0]["text"]
+    assert "PART 2B: PRE-VIRAL X PICKS" in tg.messages[0]["text"]
     assert len(tg.documents) == 2
 
     watcher = MultiDBStateWatcher(configs, StateStore(state_db))
@@ -508,7 +508,7 @@ def test_overlap_coefficient_and_llm_adjacent_plus_previral_scoring(tmp_path) ->
         "first_30m_playbook",
     ):
         assert removed_field not in picks[0]
-    assert "Output 2B: Early Breakthrough Picks" in md
+    assert "Output 2B: Pre-Viral X Picks" in md
 
 
 def test_hn_domain_queries_capture_niche_stories_deduplicate_and_filter_hiring_meta() -> None:
@@ -578,8 +578,8 @@ def test_hn_domain_queries_capture_niche_stories_deduplicate_and_filter_hiring_m
     assert st.status == "ok"
     assert len(sigs) == 2
     assert any("TSMC CoWoS-L" in s.title for s in sigs)
-    assert any("Show HN:" in s.title for s in sigs)  # Never bans Show HN technical launches
-    assert not any("Who is hiring" in s.title for s in sigs)  # Filters non-tech job meta-threads
+    assert any("Show HN:" in s.title for s in sigs)
+    assert not any("Who is hiring" in s.title for s in sigs)
     queries_sent = [p.get("query") for p in seen_params if "query" in p]
     assert queries_sent == ["tsmc", "quantum"]
 

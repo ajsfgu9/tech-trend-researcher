@@ -1,4 +1,4 @@
-"""Unit tests for Track 2B strict fail-closed 72h freshness and discovery-first breakthrough engine."""
+"""Unit tests for Track 2B strict fail-closed 72h freshness and Tech Breakthrough × X Phoenix engine."""
 
 from __future__ import annotations
 
@@ -266,7 +266,7 @@ def test_db_bridge_filters_old_rfc2822_rows_and_preserves_created_at(tmp_path) -
 
 
 def test_previral_x_ranks_high_polarity_metrics_and_convergence_over_pr_fluff() -> None:
-    """Breakthrough scorer must promote primary technical bottlenecks with convergence and reject PR fluff."""
+    """Tech × X Phoenix scorer promotes primary technical bottlenecks with convergence and rejects PR fluff."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_4h = (now - timedelta(hours=4)).isoformat()
     fresh_6h = (now - timedelta(hours=6)).isoformat()
@@ -352,12 +352,14 @@ def test_previral_x_ranks_high_polarity_metrics_and_convergence_over_pr_fluff() 
     assert top["published_age_hours"] == 4.0
     assert top["quant_previral_score"] >= 65.0
     assert top["x_signal_breakdown"]["convergence"] >= 5.0
+    assert top["x_signal_breakdown"]["x_liquidity_bridge"] >= 7.0
     assert "Interposer warpage caps" in top["why_it_matters"]
 
 
-def test_discovery_scorer_ranks_non_ticker_lab_breakthrough_above_ticker_corporate_news() -> None:
+def test_substance_gated_bridge_ranks_lab_breakthrough_above_ticker_corporate_fluff() -> None:
     """A foundational lab breakthrough with zero stock tickers must decisively outrank
-    a newer ticker-stuffed corporate news item without hard technical evidence."""
+    ticker-stuffed corporate commentary without hard technical evidence, while substantive
+    tech tied to major X entities gets full X liquidity credit."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_24h = (now - timedelta(hours=24)).isoformat()
     fresh_3h = (now - timedelta(hours=3)).isoformat()
@@ -465,7 +467,7 @@ def test_previral_cooldown_rotates_to_unseen_fresh_items_across_runs(tmp_path) -
 
 
 def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
-    """LLM Track 2B prompt receives full context + discovery rubric, blends 60/40, and omits tweet copy."""
+    """LLM Track 2B prompt receives full context + Tech × X Phoenix rubric, blends 60/40, and omits tweet copy."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_5h = (now - timedelta(hours=5)).isoformat()
     captured_prompts: list[str] = []
@@ -553,8 +555,8 @@ def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
     assert p["blended_previral_score"] == round(0.60 * 90.0 + 0.40 * p["quant_previral_score"], 1)
     assert captured_prompts and "Age: 5.0h" in captured_prompts[0] and "$ASML" in captured_prompts[0]
     assert "Domain:" in captured_prompts[0] and "Thesis:" in captured_prompts[0]
-    assert "Technical & Physical Impact" in captured_prompts[0]
-    assert "Phoenix" not in captured_prompts[0]
+    assert "Technological Breakthrough & Physical Impact" in captured_prompts[0]
+    assert "Phoenix" in captured_prompts[0]
     for removed in ("x_hook", "sniper_reply_angle", "visual_idea", "first_30m_playbook", "x_archetype", "recommended_format"):
         assert removed not in captured_prompts[0]
         assert removed not in p

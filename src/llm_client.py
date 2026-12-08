@@ -14,10 +14,9 @@ Security & reliability:
 - Trips a per-provider circuit breaker on non-retryable auth/billing errors
   (HTTP 401/402/403) so an expired API key fails fast once instead of spamming
   dozens of doomed requests every pipeline cycle.
-- Preserves full technical input context and discovery-first scoring rubrics while
-  keeping LLM output schemas lean: factual trend overview, match verification (with a
-  concise internal rationale for rejection logging), and technological significance
-  scoring only (no social copywriting).
+- Preserves full technical input context and combined technological-significance +
+  X Phoenix qualification rubrics while keeping LLM output schemas lean (no tweet
+  drafting inside this repo; downstream publishing consumes the qualified items).
 """
 
 from __future__ import annotations
@@ -438,20 +437,19 @@ class DualLLMClient:
         max_picks: int = 3,
         candidate_context: dict[str, dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Score strictly fresh DB items for technological breakthrough importance (0-100).
+        """Score strictly fresh DB items for technological breakthrough importance AND X Phoenix virality (0-100).
 
-        Evaluates 5 discovery-first technical pillars:
-        - Technical & Physical Impact (0-30): breaks a fundamental compute, silicon, algorithmic,
-          energy, materials, quantum, or biomedical bottleneck.
-        - Empirical Proof & Verifiability (0-25): hard measurements, reproducible benchmarks,
-          wafer/silicon/clinical data, or open weights/code.
-        - Structural Novelty & Paradigm Shift (0-20): genuinely new mechanism/architecture vs.
-          incremental point releases or recycled coverage.
-        - Downstream Industry & Scientific Leverage (0-15): real-world impact across infrastructure,
-          supply chains, models, robotics, energy, or science (not social/ticker hype).
-        - Early-Discovery Advantage (0-10): primary research or specialist engineering intelligence
-          ahead of mainstream saturation; hard-rejects corporate PR fluff.
-        Returns lean scores, relevant entities/tickers, and concise technical drivers only.
+        Combines technical merit with Dec 2026 X Phoenix (`xai-org/x-algorithm` `param.rs`) distribution:
+        - Technological Breakthrough & Physical Impact (0-30): real compute/silicon/algorithmic/deep-tech step-change.
+        - Copy-Link & DM-Share Proof Density (0-25): hard metrics, benchmarks, or visualizable data driving
+          Phoenix `share_via_copy_link` (+20), `share_via_dm` (+5), and read-through dwell (+0.385 / +0.05).
+        - Substantive Reply & Quote-Tweet Polarity (0-20): engineering trade-offs and stakes driving
+          Phoenix replies (+5 / +20 mutual) and quote-tweets (+5).
+        - Out-of-Network X Ecosystem Reach (0-15): bridges real technical mechanisms to major ecosystems/tickers
+          without rewarding empty ticker name-dropping over foundational breakthroughs.
+        - Pre-Viral Timing & Anti-PR Rigor (0-10): primary research/specialist edge ahead of saturation;
+          hard-rejects corporate PR fluff that triggers `not_interested` (-55.72) or `mute` (-58.8).
+        Returns lean scores, cashtags, and concise drivers only (no tweet drafting).
         """
         if not db_items or not self.has_available_provider() or max_picks <= 0:
             return []
@@ -476,7 +474,7 @@ class DualLLMClient:
             lines.append(
                 f"- ID: {it.composite_id} | DB: {it.bot_name} | Age: {age_str} | "
                 f"Source: {it.source} ({it.source_type or 'rss'}) | Rel: {it.relevance_score:.1f} | "
-                f"QuantScore: {q_str} | Conv: {conv}x | Novelty: {nov_str} | Entities: {tags}\n"
+                f"QuantX: {q_str} | Conv: {conv}x | Novelty: {nov_str} | Cashtags: {tags}\n"
                 f"  Title: {it.title}\n"
                 f"  Domain: {it.domain} | Tech: {it.specific_tech}\n"
                 f"  Bottleneck: {it.bottleneck_addressed}\n"
@@ -486,27 +484,30 @@ class DualLLMClient:
         items_block = "\n".join(lines)
 
         system_prompt = (
-            "You are a principal technology research scientist and semiconductor/systems architect "
-            "whose sole mission is discovering genuinely important technological developments early.\n"
-            "Score each candidate 0-100 across 5 technical significance pillars:\n"
-            "1. Technical & Physical Impact (0-30): Does this break a fundamental hardware, compute, "
-            "algorithmic, energy, materials, robotics, quantum, or biomedical bottleneck, or unlock a "
-            "step-change capability?\n"
-            "2. Empirical Proof & Verifiability (0-25): Concrete measurements, reproducible benchmarks, "
-            "silicon/wafer/yield data, open weights/code, or experimental/clinical proof vs. vague claims.\n"
-            "3. Structural Novelty & Paradigm Shift (0-20): Genuinely new mechanism, architecture, or "
-            "scientific discovery vs. routine point releases or recycled news.\n"
-            "4. Downstream Industry & Scientific Leverage (0-15): Magnitude of downstream impact on "
-            "compute infrastructure, supply chains, models, or science — do NOT reward stock-ticker "
-            "name-dropping over substantive foundational breakthroughs.\n"
-            "5. Early-Discovery Advantage (0-10): Primary research, release, or specialist engineering "
-            "signal ahead of mainstream saturation. HARD REJECT corporate PR, partnerships, awards, "
-            "webinars, executive hires, or incremental patch notes.\n"
+            "You are a principal technology research scientist and X/Twitter (AI, Semiconductor & Deep-Tech) "
+            "curator selecting fresh (<72h) technological developments that are BOTH technically important "
+            "AND primed to travel organically when turned into X posts.\n"
+            "Score each candidate 0-100 across 5 pillars calibrated to technical rigor and X's Dec 2026 "
+            "Phoenix (`xai-org/x-algorithm` `param.rs`) weights:\n"
+            "1. Technological Breakthrough & Physical Impact (0-30): Prerequisite — breaks a fundamental "
+            "hardware, compute, algorithmic, energy, materials, robotics, quantum, or biomedical bottleneck, "
+            "or unlocks a step-change capability.\n"
+            "2. Copy-Link & DM-Share Proof Density (0-25): Concrete numbers, yield/latency/cost deltas, "
+            "open weights, or visualizable chart/table proof that engineers & analysts copy-link (+20 in Phoenix), "
+            "DM-share (+5), and read to the end (click/dwell).\n"
+            "3. Substantive Reply & Quote-Tweet Polarity (0-20): Real engineering trade-offs, architectural "
+            "shifts, or supply-chain stakes that spark strong replies (+5 / +20 mutual) and quote-tweets (+5).\n"
+            "4. Out-of-Network X Ecosystem Reach (0-15): Connects a real technical mechanism to major "
+            "ecosystems/tickers ($NVDA, $TSM, $ASML, $AMD, $AVGO, $MU, OpenAI, Anthropic, etc.) — do NOT "
+            "reward empty ticker name-dropping over substantive foundational breakthroughs.\n"
+            "5. Pre-Viral Timing & Anti-PR Rigor (0-10): Primary research/specialist edge ahead of mainstream "
+            "X saturation. HARD REJECT corporate PR, partnerships, awards, webinars, or incremental patch notes "
+            "that trigger X's heavy `not_interested` (-55.72) / `mute` (-58.8) penalties.\n"
             "Return strict JSON only. Do NOT write tweets, hooks, replies, or playbooks."
         )
         user_prompt = (
             f"Evaluate these {len(shortlist)} fresh (<72h) database items and select up to {max_picks} "
-            "most important technological developments (score >= 62; return fewer if none qualify):\n\n"
+            "most important, tweet-worthy pre-viral tech breakthroughs (score >= 62; return fewer if none qualify):\n\n"
             f"{items_block}\n\n"
             "Return JSON with exact schema:\n"
             "{\n"
@@ -515,7 +516,7 @@ class DualLLMClient:
             '      "composite_id": "exact ID from above",\n'
             '      "x_virality_score": 86,\n'
             '      "target_cashtags": ["$TSM", "$NVDA"],\n'
-            '      "virality_drivers": ["short technical driver 1", "short technical driver 2"]\n'
+            '      "virality_drivers": ["short technical/X driver 1", "short driver 2"]\n'
             "    }\n"
             "  ]\n"
             "}"

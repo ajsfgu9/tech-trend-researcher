@@ -40,7 +40,7 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     health = payload["source_health"]
 
     lines = [
-        "# Tech Trend Researcher — Technological Developments & Multi-DB Discovery Report",
+        "# Tech Trend Researcher — Technological Developments & Pre-Viral X Report",
         "",
         f"- **Generated (UTC)**: `{payload['generated_at_utc']}`",
         f"- **Trigger**: `{payload['trigger_reason']}`",
@@ -116,16 +116,16 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Output 2B: Early Breakthrough Picks (Strict <=72h)",
+            "## Output 2B: Pre-Viral X Picks (Strict <=72h Tech Breakthroughs)",
             "",
         ]
     )
     if not previral:
-        lines.append("_No fresh (<72h) early breakthrough DB picks met the score threshold in this window._")
+        lines.append("_No fresh (<72h) pre-viral X tech picks met the score threshold in this window._")
     else:
         lines.extend(
             [
-                "| Bot DB | ID | Age | Impact | Quant | Entities | Title | Drivers |",
+                "| Bot DB | ID | Age | X Score | Quant | Cashtags | Title | Drivers |",
                 "| --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
@@ -231,7 +231,7 @@ def run_pipeline(
         mmr_lambda=match_mmr_lambda,
     )
 
-    # Step 4B: Track 2B — Early-signal technological breakthrough discovery on strictly fresh (<=72h) DB items
+    # Step 4B: Track 2B — Tech Breakthrough × X Phoenix pre-viral engine on strictly fresh (<=72h) DB items
     matched_urls = {str(m.get("url") or "") for m in db_matches.get("matched_database_items", [])}
     previral_picks = select_previral_standalone_picks(
         db_items=db_items,
@@ -283,7 +283,7 @@ def run_pipeline(
 
     log.info(
         "Run complete (%s): Output 1 = %d external trend(s) (matched against %d); "
-        "Output 2A = %s (%d match(es)); Output 2B = %d early breakthrough pick(s).",
+        "Output 2A = %s (%d match(es)); Output 2B = %d pre-viral X pick(s).",
         trigger_reason,
         len(display_trends),
         len(all_external_trends),
@@ -299,7 +299,7 @@ def main() -> None:
     _configure_logging()
 
     parser = argparse.ArgumentParser(
-        description="Tech Trend Researcher — Technological Developments Discovery & Multi-DB Matcher"
+        description="Tech Trend Researcher — Technological Discovery & Pre-Viral X Qualification Engine"
     )
     parser.add_argument(
         "--external-hours",
