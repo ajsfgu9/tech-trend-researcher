@@ -40,7 +40,7 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     health = payload["source_health"]
 
     lines = [
-        "# Tech Trend Researcher — External Trends & Multi-DB Match Report",
+        "# Tech Trend Researcher — Technological Developments & Multi-DB Discovery Report",
         "",
         f"- **Generated (UTC)**: `{payload['generated_at_utc']}`",
         f"- **Trigger**: `{payload['trigger_reason']}`",
@@ -84,7 +84,7 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Output 2A: Trend-Jacking Bot DB Matches (Utility + MMR Ranked)",
+            "## Output 2A: Live Trend × Bot DB Matches (Full-Corpus MMR)",
             "",
             f"- **Match Status**: **{out2['has_viral_db_matches']}**",
             f"- **Similarity Backend**: `{out2['similarity_backend']}`",
@@ -116,16 +116,16 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## Output 2B: Pre-Viral Standalone X Picks (Strict <=72h First-Mover)",
+            "## Output 2B: Early Breakthrough Picks (Strict <=72h)",
             "",
         ]
     )
     if not previral:
-        lines.append("_No fresh (<72h) standalone pre-viral DB picks met the score threshold in this window._")
+        lines.append("_No fresh (<72h) early breakthrough DB picks met the score threshold in this window._")
     else:
         lines.extend(
             [
-                "| Bot DB | ID | Age | X Score | Quant | Cashtags | Title | Drivers |",
+                "| Bot DB | ID | Age | Impact | Quant | Entities | Title | Drivers |",
                 "| --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
@@ -217,7 +217,7 @@ def run_pipeline(
     for cluster in display_trends[:max_llm_trend_analyses]:
         cluster.llm_analysis = llm.analyze_external_trend(cluster)
 
-    # Step 4A: Track 2A — Utility-first, Information-Gain & incremental MMR cross-matching
+    # Step 4A: Track 2A — Discovery-first Utility & full-corpus topic/cluster MMR cross-matching
     db_matches = match_db_items_to_external_trends(
         external_trends=all_external_trends,
         db_items=db_items,
@@ -231,7 +231,7 @@ def run_pipeline(
         mmr_lambda=match_mmr_lambda,
     )
 
-    # Step 4B: Track 2B — X-native pre-viral engine on strictly fresh (<=72h) DB items
+    # Step 4B: Track 2B — Early-signal technological breakthrough discovery on strictly fresh (<=72h) DB items
     matched_urls = {str(m.get("url") or "") for m in db_matches.get("matched_database_items", [])}
     previral_picks = select_previral_standalone_picks(
         db_items=db_items,
@@ -283,7 +283,7 @@ def run_pipeline(
 
     log.info(
         "Run complete (%s): Output 1 = %d external trend(s) (matched against %d); "
-        "Output 2A = %s (%d match(es)); Output 2B = %d pre-viral pick(s).",
+        "Output 2A = %s (%d match(es)); Output 2B = %d early breakthrough pick(s).",
         trigger_reason,
         len(display_trends),
         len(all_external_trends),
@@ -299,7 +299,7 @@ def main() -> None:
     _configure_logging()
 
     parser = argparse.ArgumentParser(
-        description="Tech Trend Researcher — Multi-DB External Trend Matcher & Telegram Notifier"
+        description="Tech Trend Researcher — Technological Developments Discovery & Multi-DB Matcher"
     )
     parser.add_argument(
         "--external-hours",

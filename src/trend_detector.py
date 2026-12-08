@@ -1,5 +1,5 @@
 """External trend detection using Empirical-Bayes evidence confidence, platform-normalized velocity,
-and Average-Linkage Agglomerative Clustering (UPGMA).
+exact artifact linking (canonical URL / arXiv ID), and Average-Linkage Agglomerative Clustering (UPGMA).
 
 Key guarantees:
 - Operates STRICTLY on external signals (never on upstream bot DB rows).
@@ -7,10 +7,13 @@ Key guarantees:
   median-normalized intensity and acceleration (so lower-volume specialist platforms
   like HF Daily Papers and Lobste.rs compete fairly against HN/GitHub), and real
   snapshot-to-snapshot engagement deltas from `StateStore`.
+- Links external signals that reference the exact same canonical URL or arXiv paper ID
+  (across `arxiv.org` and `huggingface.co/papers`) at similarity `1.0` before UPGMA
+  clustering so cross-platform corroboration is never missed due to paraphrased titles.
 - Applies platform-relative Empirical-Bayes credibility shrinkage combined via a
   Noisy-OR evidence confidence model: low-traction single-post flukes (e.g. a 5-point
   domain-query hit) shrink smoothly without hard platform bans, while genuine
-  single-platform breakouts (e.g. an exclusive HN-first surge) retain high confidence.
+  single-platform breakouts retain high confidence.
 - Computes z-scores ONLY when `StateStore` has >= 10 real historical snapshots
   for that platform (no fabricated history arrays).
 - Clusters related signals via order-independent Average-Linkage Agglomerative
@@ -24,12 +27,14 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 import numpy as np
 
+from src.external_collectors import canonicalize_url
 from src.models import ExternalSignal, ExternalTrendCluster
 from src.similarity import (
     EmbeddingEngine,
@@ -40,6 +45,10 @@ from src.similarity import (
 from src.state_store import StateStore
 
 _SMALL_PLATFORM_ENGAGEMENT_PRIOR = 25.0
+_ARXIV_ID_RE = re.compile(
+    r"(?:arxiv\.org/(?:abs|pdf|html)|huggingface\.co/papers)/(\d{4}\.\d{4,5})(?:v\d+)?",
+    re.IGNORECASE,
+)
 
 
 def _parse_iso(ts: str) -> datetime:
@@ -63,6 +72,39 @@ def _median(values: list[float]) -> float:
 
 def _extract_host(url: str) -> str:
     return urlsplit((url or "").strip()).netloc.lower().removeprefix("www.")
+
+
+def _extract_arxiv_id(url: str) -> str:
+    m = _ARXIV_ID_RE.search((url or "").strip())
+    return m.group(1) if m else ""
+
+
+def _apply_exact_artifact_links(
+    sim_matrix: np.ndarray,
+    signals: list[ExternalSignal],
+) -> np.ndarray:
+    """Link external signals pointing to the exact same canonical URL or arXiv ID at 1.0."""
+    by_artifact: dict[str, list[int]] = defaultdict(list)
+    for idx, sig in enumerate(signals):
+        canon = canonicalize_url(sig.url)
+        if canon:
+            by_artifact[f"url:{canon}"].append(idx)
+        aid = _extract_arxiv_id(sig.url)
+        if aid:
+            by_artifact[f"arxiv:{aid}"].append(idx)
+
+    linked = False
+    for idxs in by_artifact.values():
+        if len(idxs) < 2:
+            continue
+        if not linked:
+            sim_matrix = sim_matrix.copy()
+            linked = True
+        for i in idxs:
+            for j in idxs:
+                if i != j:
+                    sim_matrix[i, j] = 1.0
+    return sim_matrix
 
 
 def _agglomerative_average_linkage(
@@ -172,7 +214,7 @@ def detect_external_trends(
     top_n: int | None = 12,
 ) -> list[ExternalTrendCluster]:
     """Enrich external signals with platform-normalized velocity & Empirical-Bayes confidence,
-    cluster via UPGMA, and rank."""
+    link exact artifacts, cluster via UPGMA, and rank."""
     if not signals:
         return []
 
@@ -233,6 +275,9 @@ def detect_external_trends(
         sim_matrix = sparse_cosine_similarity_matrix(tfidf_sparse, tfidf_sparse)
         eff_threshold = similarity_threshold
         backend = "tfidf_bm25"
+
+    # Guarantee cross-platform signals referencing the exact same URL or arXiv ID merge together
+    sim_matrix = _apply_exact_artifact_links(sim_matrix, signals)
 
     # Order-independent Average-Linkage Agglomerative Clustering (UPGMA)
     cluster_indices = _agglomerative_average_linkage(sim_matrix, eff_threshold)
