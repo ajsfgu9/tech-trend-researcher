@@ -18,14 +18,14 @@ Discovery-first architectural guarantees (zero arbitrary publisher quotas, zero 
 - Full-Corpus Exact On-the-Fly MMR (Zero Pool Caps, Zero Publisher Penalties):
   Evaluates 100% of candidates clearing `min_match_utility` (no 150-item truncation and no
   25% per-source quota) using on-the-fly vectorized dot products (`cand_vecs @ cand_vecs[ci]`
-  in dense mode; inverted postings in sparse mode — ~14 KB extra RAM and ~1 ms/step even
-  across 3,400+ DB items). Deduplicates strictly on **semantic topic & cluster overlap**
-  (`0.60 * item_sim + 0.40 * same_cluster`) with zero publisher/source-count fatigue so
-  multiple genuine breakthroughs from the same research venue are never suppressed.
+  in dense mode; inverted postings in sparse mode — avoiding any MxM similarity matrix
+  allocation with O(M) working buffers). Deduplicates strictly on **semantic topic & cluster
+  overlap** (`0.60 * item_sim + 0.40 * same_cluster`) with zero publisher/source-count fatigue
+  so multiple genuine breakthroughs from the same research venue are never suppressed.
   Updates redundancy state ONLY on LLM-accepted matches.
 - If Output 1 is empty, Track 2A strictly returns `has_viral_db_matches: "NO"` with 0 matches.
 - Track 2B (`src/previral_x.py`) scores strictly fresh (<=72h fail-closed) high-conviction
-  DB items using a technological breakthrough discovery engine.
+  DB items using a Tech Breakthrough × Dec 2026 X Phoenix pre-viral engine.
 """
 
 from __future__ import annotations
@@ -49,15 +49,12 @@ from src.similarity import (
     sparse_cosine_similarity_matrix,
     weighted_lexical_overlap,
 )
+from src.trend_detector import _artifact_key, _extract_arxiv_id
 
 log = logging.getLogger(__name__)
 
 _HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\s*[:\-–—]?\s*", re.IGNORECASE)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
-_ARXIV_ID_RE = re.compile(
-    r"(?:arxiv\.org/(?:abs|pdf|html)|huggingface\.co/papers)/(\d{4}\.\d{4,5})(?:v\d+)?",
-    re.IGNORECASE,
-)
 
 __all__ = [
     "match_db_items_to_external_trends",
@@ -83,12 +80,6 @@ def _normalize_title_for_dedup(title: str) -> str:
     """Normalize a title for self-echo / paper-mirror detection across prefixes."""
     stripped = _HN_PREFIX_RE.sub("", (title or "").strip().lower())
     return _NON_ALNUM_RE.sub(" ", stripped).strip()
-
-
-def _extract_arxiv_id(url: str) -> str:
-    """Extract canonical arXiv ID (e.g. `2612.01234`) from arxiv.org or huggingface.co/papers URLs."""
-    m = _ARXIV_ID_RE.search((url or "").strip())
-    return m.group(1) if m else ""
 
 
 def _infer_db_origin_platform(item: BotDBItem) -> str | None:
@@ -136,10 +127,12 @@ def _infer_db_origin_platform(item: BotDBItem) -> str | None:
 def _compute_information_gain(
     db_origin: str | None,
     canon_db_url: str,
+    db_artifact: str,
     norm_db_title: str,
     db_arxiv_id: str,
     trend: ExternalTrendCluster,
     cluster_urls: set[str],
+    cluster_artifacts: set[str],
     cluster_titles: set[str],
     cluster_arxiv_ids: set[str],
     cluster_platforms: set[str],
@@ -173,7 +166,8 @@ def _compute_information_gain(
         return 1.0, "cross_source"
 
     is_exact_self = (
-        canon_db_url in cluster_urls
+        (bool(db_artifact) and db_artifact in cluster_artifacts)
+        or (bool(canon_db_url) and canon_db_url in cluster_urls)
         or (bool(norm_db_title) and norm_db_title in cluster_titles)
     )
     if is_exact_self:
@@ -296,7 +290,11 @@ def match_db_items_to_external_trends(
 
     # Precompute cluster metadata for exact artifact linking & continuous information-gain accounting
     cluster_urls: list[set[str]] = [
-        {canonicalize_url(s.url) for s in t.signals if s.url}
+        {u for s in t.signals if (u := canonicalize_url(s.url))}
+        for t in external_trends
+    ]
+    cluster_artifacts: list[set[str]] = [
+        {ak for s in t.signals if (ak := _artifact_key(s.url))}
         for t in external_trends
     ]
     cluster_titles: list[set[str]] = [
@@ -326,6 +324,7 @@ def match_db_items_to_external_trends(
         db_origin = _infer_db_origin_platform(item)
         norm_db_title = _normalize_title_for_dedup(item.title)
         db_arxiv_id = _extract_arxiv_id(item.url)
+        db_artifact = _artifact_key(item.url)
 
         best_cand: _MatchCandidate | None = None
         any_above_sim = False
@@ -333,7 +332,8 @@ def match_db_items_to_external_trends(
         for t_idx, trend in enumerate(external_trends):
             sem_sim = float(semantic_sim_mat[db_idx, t_idx])
             is_exact_artifact = (
-                canon_db_url in cluster_urls[t_idx]
+                (bool(db_artifact) and db_artifact in cluster_artifacts[t_idx])
+                or (bool(canon_db_url) and canon_db_url in cluster_urls[t_idx])
                 or (bool(db_arxiv_id) and db_arxiv_id in cluster_arxiv_ids[t_idx])
             )
 
@@ -376,10 +376,12 @@ def match_db_items_to_external_trends(
             info_gain, corr_type = _compute_information_gain(
                 db_origin=db_origin,
                 canon_db_url=canon_db_url,
+                db_artifact=db_artifact,
                 norm_db_title=norm_db_title,
                 db_arxiv_id=db_arxiv_id,
                 trend=trend,
                 cluster_urls=cluster_urls[t_idx],
+                cluster_artifacts=cluster_artifacts[t_idx],
                 cluster_titles=cluster_titles[t_idx],
                 cluster_arxiv_ids=cluster_arxiv_ids[t_idx],
                 cluster_platforms=cluster_platforms[t_idx],

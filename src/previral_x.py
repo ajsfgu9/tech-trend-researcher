@@ -27,8 +27,8 @@ upstream bot DB items that are also primed to travel on X/Twitter (for downstrea
      and specialist trade press ahead of mainstream X saturation.
    - Substance-Gated X Liquidity Bridge (0-10): rewards ties to high-liquidity X tickers
      and flagship ecosystems ($NVDA, $TSM, $ASML, OpenAI, etc.) ONLY when backed by real
-     technical mechanisms or hard metrics (capped at 2.0 for fluff/commentary so non-ticker
-     foundational lab breakthroughs still outrank ticker-stuffed corporate news).
+     technical mechanisms, hard metrics, or empirical artifacts (capped at 2.0 for fluff/
+     commentary so non-ticker foundational lab breakthroughs outrank ticker-stuffed PR).
    - X-Aligned Freshness Decay (0-12, H = 24h) matching X's 48h For-You cutoff +
      Macro Wave Adjacency (+4 / -4) + Strict PR-Fluff Guard (up to -22, protecting
      against Phoenix `not_interested` = -55.72 and `mute` = -58.8) + SQLite Cooldown Rotation.
@@ -144,26 +144,27 @@ FLAGSHIP_PRIVATE_ENTITIES: tuple[str, ...] = (
     "crispr",
 )
 
-# High-value quantitative metrics & physical/engineering units (excludes bare calendar years)
+# High-value quantitative metrics & physical/engineering units (excludes bare calendar years & "10k attendees")
 QUANT_BENCHMARK_RE = re.compile(
     r"(?:"
     r"\$\d+(?:\.\d+)?\s*(?:[bmk]\b|billion\b|million\b|trillion\b|/[a-z]+)"
     r"|\b\d+(?:\.\d+)?\s*(?:%"
     r"|x\b|nm\b|um\b|mm\b|gb\b|tb\b|pb\b|gb/s\b|tb/s\b|gbps\b|tbps\b"
-    r"|mw\b|gw\b|kw\b|w\b|kv\b|pj/bit\b|ms\b|us\b|ns\b|kelvin\b|k\b|ghz\b|mhz\b"
+    r"|mw\b|gw\b|kw\b|w\b|kv\b|pj/bit\b|ms\b|us\b|ns\b|kelvin\b|mk\b|ghz\b|mhz\b"
     r"|tflops\b|pflops\b|tops\b|tok/s\b|tokens/s\b|fps\b"
     r"|qubits?\b|reticles?\b|layers?\b|billion\b|million\b)"
+    r"|\b\d+(?:\.\d+)?(?-i:\s+K\b)"
     r"|\bphase\s*[123]\b"
     r")",
     re.IGNORECASE,
 )
 
-# Technical bottlenecks, capability leaps & substantive trade-offs driving X replies/quotes (no clickbait)
+# Technical bottlenecks, capability leaps & substantive trade-offs driving X replies/quotes (no PR fluff verbs)
 TECH_MECHANISM_RE = re.compile(
     r"\b(?:"
     r"bottleneck|warpage|yield|cliff|shortage|ceiling|limit|limits|defect|stochastic"
-    r"|vs\.?|versus|replaces?|obsoletes?|beats?|outperforms?|surpass(?:es)?|breakthrough|novel|first-ever|record"
-    r"|cheaper|faster|cuts?|halves?|doubles?|triples?|slashe?s|reduces?|accelerates?|eliminates?"
+    r"|vs\.?|versus|replaces?|obsoletes?|beats?|outperforms?|surpass(?:es)?"
+    r"|cheaper|faster|cuts?|halves?|doubles?|triples?|slashe?s"
     r"|latency|thermal|power wall|memory wall|bandwidth|interconnect|disaggregated|margin|capex|squeeze"
     r"|fault-?tolerant|error correction|logical qubit|surface code|coherence"
     r"|co-?packaged optics|silicon photonics|glass core|hybrid bonding|backside power"
@@ -484,10 +485,17 @@ def _score_candidate(
         drivers.append(asym_label)
 
     # --- 7. Substance-Gated X Liquidity / Ecosystem Bridge (0-10 pts) ---
-    # Rewards X-relevant entities/cashtags ONLY when backed by real technical mechanisms
-    # or hard metrics, so ticker-stuffed corporate fluff cannot outrank foundational lab work.
+    # Rewards X-relevant entities/cashtags ONLY when backed by real quantitative metrics,
+    # non-PR technical mechanisms, or concrete empirical artifacts (>=2 rigor markers),
+    # so ticker-stuffed corporate fluff cannot outrank foundational lab breakthroughs while
+    # legitimate non-numeric open-weight/kernel/compiler releases still qualify cleanly.
+    fluff_hits = PR_FLUFF_RE.findall(text)
     entities, cashtags = _extract_entities_and_cashtags(low)
-    has_tech_substance = bool(metrics or mech_hits)
+    has_tech_substance = bool(
+        metrics
+        or (mech_hits and not fluff_hits)
+        or (len(rigor_hits) >= 2 and not fluff_hits)
+    )
     bridge_pts = 0.0
     if cashtags:
         raw_bridge = min(10.0, 7.0 + 1.5 * (len(cashtags) - 1))
@@ -533,7 +541,6 @@ def _score_candidate(
                 cand.adjacent_trend_label = best_trend.label[:90]
                 drivers.append("Adjacent to active external wave")
 
-    fluff_hits = PR_FLUFF_RE.findall(text)
     fluff_penalty = min(22.0, 14.0 * len(fluff_hits)) if fluff_hits else 0.0
     if not has_tech_substance:
         fluff_penalty = min(22.0, fluff_penalty + 8.0)

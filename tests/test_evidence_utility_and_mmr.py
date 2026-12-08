@@ -700,6 +700,59 @@ def test_exact_arxiv_id_catches_paraphrased_external_trend_in_track2a() -> None:
     assert m["corroboration_type"] == "cross_source"
 
 
+def test_exact_artifact_matching_normalizes_http_www_and_ignores_blank_urls() -> None:
+    """Exact URL matching collapses http/https/www/trailing-slash mirrors and never matches blank URLs."""
+    mirror_cluster = _make_cluster(
+        cid="ext_www_mirror",
+        title="Wild new optical chiplet packaging result shocks foundry engineers",
+        url="http://www.semiengineering.com/glass-core-interposer-study/",
+        platforms=["hacker_news", "github"],
+        top_terms=["wild", "optical", "foundry", "engineers"],
+        trend_score=84.0,
+    )
+    blank_url_cluster = _make_cluster(
+        cid="ext_blank_url",
+        title="Unrelated gardening newsletter roundup",
+        url="   ",
+        platforms=["hacker_news"],
+        top_terms=["gardening", "newsletter", "roundup"],
+        trend_score=80.0,
+    )
+    db_article = _make_db_item(
+        1,
+        title="Thermomechanical Reliability of TGV Glass Core Substrates at 120mm Panel Scale",
+        url="https://semiengineering.com/glass-core-interposer-study",
+        source="Semiconductor Engineering",
+        source_type="specialist_rss",
+        tech="TGV glass core substrate",
+        bottleneck="Co-planarity warpage",
+        rel=9.2,
+    )
+    db_unrelated = _make_db_item(
+        2,
+        title="Quantum Cryogenic Dilutor Wiring Attenuation Budget",
+        url="https://arxiv.org/abs/2612.90001",
+        source="arXiv / quant-ph",
+        source_type="research",
+        tech="Cryo coaxial wiring",
+        bottleneck="Thermal load at 10 mK stage",
+        rel=9.0,
+    )
+
+    res = match_db_items_to_external_trends(
+        external_trends=[mirror_cluster, blank_url_cluster],
+        db_items=[db_article, db_unrelated],
+        embedding_engine=None,
+        llm_client=None,
+        min_match_utility=32.0,
+    )
+
+    matches = res["matched_database_items"]
+    assert [m["db_item_id"] for m in matches] == [1]
+    assert matches[0]["combined_match_score"] >= 95.0
+    assert matches[0]["matched_cluster_id"] == "ext_www_mirror"
+
+
 def test_dense_zero_overlap_drift_guard_blocks_unrelated_physics_paper() -> None:
     """In dense mode, a 0.56-cosine unrelated pair with zero shared tokens must be filtered
     before reaching LLM verification, while a true conceptual match (>=0.64) still passes."""

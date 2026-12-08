@@ -412,6 +412,62 @@ def test_substance_gated_bridge_ranks_lab_breakthrough_above_ticker_corporate_fl
     assert "https://techcrunch.com/nvidia-tsmc-amd-roadmap-recap" not in [p["url"] for p in picks]
 
 
+def test_previral_substance_gate_blocks_pr_fluff_verbs_and_allows_non_numeric_tech_releases() -> None:
+    """PR fluff using generic verbs ('accelerate', 'record', '10k attendees') must stay capped,
+    while non-numeric technical releases with concrete empirical artifacts unlock full X bridge credit."""
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_3h = (now - timedelta(hours=3)).isoformat()
+
+    pr_buzzword_fluff = _make_item(
+        1,
+        bot_name="ai_hardware",
+        url="https://techcrunch.com/nvidia-tsmc-partnership-accelerate",
+        title="NVIDIA and TSMC Announce Strategic Partnership to Accelerate Enterprise AI for Record 10k Attendees",
+        source="TechCrunch",
+        source_type="rss",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        domain="Industry News",
+        bottleneck="",
+        tech="Enterprise initiative",
+        rel=8.2,
+        why="Executives unveiled a novel first-ever collaboration that reduces friction and eliminates silos.",
+        thesis="Ecosystem expansion.",
+    )
+    non_numeric_release = _make_item(
+        2,
+        bot_name="ai_software_stack",
+        url="https://github.com/org/blackwell-fp4-compiler/releases/v1.0",
+        title="Open-Weight FP4 Quantization Kernel and Compiler Architecture for NVIDIA Blackwell",
+        source="GitHub Releases",
+        source_type="github_release",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        domain="Compilers & Kernels",
+        bottleneck="Low-precision matrix instruction scheduling on tensor cores",
+        tech="Open-source FP4 kernel compiler",
+        rel=9.1,
+        why="Publishes verified open-source codebase and roofline ablation for Blackwell tensor kernels.",
+        thesis="Open compiler toolchains unlock custom FP4 serving stacks.",
+    )
+
+    picks = select_previral_standalone_picks(
+        db_items=[pr_buzzword_fluff, non_numeric_release],
+        llm_client=None,
+        lookback_hours=72,
+        min_relevance=7.5,
+        max_picks=2,
+        now_utc=now,
+    )
+
+    assert len(picks) == 1
+    p = picks[0]
+    assert p["url"] == non_numeric_release.url
+    assert p["x_signal_breakdown"]["x_liquidity_bridge"] >= 7.0
+    assert p["x_signal_breakdown"]["pr_fluff_penalty"] == 0.0
+    assert p["quant_previral_score"] >= 55.0
+
+
 def test_previral_cooldown_rotates_to_unseen_fresh_items_across_runs(tmp_path) -> None:
     """StateStore cooldown must rotate Track 2B to unseen fresh items on subsequent daemon runs."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)

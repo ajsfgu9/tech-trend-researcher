@@ -8,6 +8,8 @@ Key guarantees:
   median-normalized intensity and acceleration (so lower-volume specialist platforms
   like HF Daily Papers and Lobste.rs compete fairly against HN/GitHub), and real
   snapshot-to-snapshot engagement deltas from `StateStore`.
+- Collapses same-platform duplicate artifacts/titles before computing platform sample
+  sizes, medians, and Empirical-Bayes priors so reposts cannot skew platform baselines.
 - Links external signals that reference the exact same canonical URL or arXiv paper ID
   (across `arxiv.org` and `huggingface.co/papers`) at similarity `1.0` before UPGMA
   clustering so cross-platform corroboration is never missed due to paraphrased titles.
@@ -120,6 +122,8 @@ def _artifact_key(url: str) -> str:
         return ""
     parsed = urlsplit(canon)
     host = parsed.netloc.lower().removeprefix("www.")
+    if not host:
+        return ""
     path = parsed.path.rstrip("/") or "/"
     query = f"?{parsed.query}" if parsed.query else ""
     return f"url:{host}{path}{query}"
@@ -145,6 +149,50 @@ def _publisher_origin_key(url: str) -> str:
         parts = [p for p in parsed.path.split("/") if p]
         return f"github.com/{parts[0].lower()}" if parts else ""
     return host
+
+
+def _deduplicate_platform_signals(
+    plat_sigs: list[ExternalSignal],
+) -> tuple[list[ExternalSignal], dict[str, str]]:
+    """Collapse same-platform duplicate artifacts or identical titles to their strongest copy.
+
+    Prevents same-platform duplicates (e.g. arXiv `/abs/` + `/pdf/` or syndicated headlines)
+    from inflating `platform_sizes` across the small-platform prior threshold or skewing medians.
+    """
+    ranked = sorted(
+        plat_sigs,
+        key=lambda s: (s.engagement_total, s.engagement_rate_per_hour, s.signal_id),
+        reverse=True,
+    )
+    unique: list[ExternalSignal] = []
+    rep_by_art: dict[str, str] = {}
+    rep_by_title: dict[str, str] = {}
+    rep_map: dict[str, str] = {}
+
+    for sig in ranked:
+        art = _artifact_key(sig.url)
+        tkey = _normalize_title_key(sig.title)
+        rep_id = (
+            rep_by_art.get(art)
+            if art and art in rep_by_art
+            else (rep_by_title.get(tkey) if tkey and tkey in rep_by_title else None)
+        )
+        if rep_id is not None:
+            rep_map[sig.signal_id] = rep_id
+            if art and art not in rep_by_art:
+                rep_by_art[art] = rep_id
+            if tkey and tkey not in rep_by_title:
+                rep_by_title[tkey] = rep_id
+            continue
+
+        unique.append(sig)
+        rep_map[sig.signal_id] = sig.signal_id
+        if art:
+            rep_by_art[art] = sig.signal_id
+        if tkey:
+            rep_by_title[tkey] = sig.signal_id
+
+    return unique, rep_map
 
 
 def _apply_exact_artifact_links(
@@ -387,8 +435,8 @@ def detect_external_trends(
     enrich_signal_velocities(signals, state_store)
 
     # Compute within-platform percentile ranks (0.0 -> 1.0), median engagement rates,
-    # and median total engagement so both velocity AND Empirical-Bayes credibility
-    # are scale-invariant across HN, GitHub, HF Daily Papers, and Lobste.rs.
+    # and median total engagement on deduplicated unique stories so both velocity AND
+    # Empirical-Bayes priors stay scale-invariant and immune to same-platform duplicate inflation.
     by_platform: dict[str, list[ExternalSignal]] = defaultdict(list)
     for sig in signals:
         by_platform[sig.platform].append(sig)
@@ -398,12 +446,17 @@ def detect_external_trends(
     platform_median_rate: dict[str, float] = {}
     platform_median_eng: dict[str, float] = {}
     for plat, plat_sigs in by_platform.items():
-        ordered = sorted(plat_sigs, key=lambda s: s.engagement_rate_per_hour)
+        unique_sigs, rep_map = _deduplicate_platform_signals(plat_sigs)
+        ordered = sorted(unique_sigs, key=lambda s: s.engagement_rate_per_hour)
         n = len(ordered)
         platform_sizes[plat] = n
         denom = max(1, n - 1)
+        unique_pct: dict[str, float] = {}
         for rank, s in enumerate(ordered):
-            platform_pct[s.signal_id] = (rank / denom) if n > 1 else 0.5
+            unique_pct[s.signal_id] = (rank / denom) if n > 1 else 0.5
+        for s in plat_sigs:
+            rep_id = rep_map.get(s.signal_id, s.signal_id)
+            platform_pct[s.signal_id] = unique_pct.get(rep_id, 0.5)
         platform_median_rate[plat] = max(
             1.0, _median([s.engagement_rate_per_hour for s in ordered])
         )
