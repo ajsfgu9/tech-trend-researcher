@@ -1,4 +1,4 @@
-"""Shared resilient HTTP session with retries and exponential backoff."""
+"""Shared resilient HTTP session with retries, exponential backoff, and TLS verification."""
 
 from __future__ import annotations
 
@@ -14,8 +14,10 @@ def build_http_session(
     backoff_factor: float = 1.0,
     user_agent: str = DEFAULT_USER_AGENT,
 ) -> requests.Session:
-    """Build a requests.Session configured with Retry on transient HTTP failures."""
+    """Build a requests.Session configured with Retry on transient HTTP failures and strict TLS."""
     session = requests.Session()
+    session.verify = True
+    session.max_redirects = 5
     retry = Retry(
         total=total_retries,
         read=total_retries,

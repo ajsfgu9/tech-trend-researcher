@@ -17,6 +17,13 @@ from src.external_collectors import collect_all_external_signals
 from src.llm_client import DualLLMClient
 from src.matcher import match_db_items_to_external_trends, select_previral_standalone_picks
 from src.models import CollectorStatus, ExternalSignal, SourceDBConfig
+from src.security_utils import (
+    atomic_write_text,
+    check_dotenv_permissions,
+    escape_markdown_cell,
+    install_log_redaction,
+    sanitize_url_for_markdown,
+)
 from src.similarity import EmbeddingEngine
 from src.state_store import StateStore
 from src.telegram_notifier import duplicate_output_to_telegram
@@ -32,6 +39,15 @@ def _configure_logging() -> None:
         level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    install_log_redaction()
+
+
+def _md_link(title: Any, url: Any, max_len: int) -> str:
+    label = escape_markdown_cell(title, max_len=max_len) or "-"
+    safe_url = sanitize_url_for_markdown(str(url or ""))
+    if safe_url:
+        return f"[{label}]({safe_url})"
+    return label
 
 
 def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
@@ -42,10 +58,10 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     lines = [
         "# Tech Trend Researcher — Technological Developments & Pre-Viral X Report",
         "",
-        f"- **Generated (UTC)**: `{payload['generated_at_utc']}`",
-        f"- **Trigger**: `{payload['trigger_reason']}`",
-        f"- **LLM Chain**: `{payload['llm_chain']}`",
-        f"- **Embedding Chain**: `{payload.get('embedding_chain', 'n/a')}`",
+        f"- **Generated (UTC)**: `{escape_markdown_cell(payload['generated_at_utc'])}`",
+        f"- **Trigger**: `{escape_markdown_cell(payload['trigger_reason'])}`",
+        f"- **LLM Chain**: `{escape_markdown_cell(payload['llm_chain'])}`",
+        f"- **Embedding Chain**: `{escape_markdown_cell(payload.get('embedding_chain', 'n/a'))}`",
         "",
         "## Source Health",
         "",
@@ -54,11 +70,13 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     ]
     for st in health.get("external_collectors", []):
         lines.append(
-            f"| External | `{st['collector']}` | `{st['status']}` | {st['items_collected']} | {st.get('detail') or '-'} |"
+            f"| External | `{escape_markdown_cell(st['collector'])}` | `{escape_markdown_cell(st['status'])}` | "
+            f"{st['items_collected']} | {escape_markdown_cell(st.get('detail') or '-', max_len=140)} |"
         )
     for name, info in (health.get("bot_databases") or {}).items():
         lines.append(
-            f"| Bot DB | `{name}` | `{info['status']}` | {info['loaded_items']} | `{info['configured_path']}` |"
+            f"| Bot DB | `{escape_markdown_cell(name)}` | `{escape_markdown_cell(info['status'])}` | "
+            f"{info['loaded_items']} | `{escape_markdown_cell(info['configured_path'])}` |"
         )
 
     lines.extend(["", "## Output 1: Live External Trends", ""])
@@ -75,10 +93,11 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
             z_str = f"{tr['avg_velocity_z']:+.2f}" if tr.get("avg_velocity_z") is not None else "n/a"
             conf_val = tr.get("evidence_confidence")
             conf_str = f"{conf_val:.2f}" if isinstance(conf_val, (int, float)) else "-"
-            plats = ", ".join(tr.get("platforms", []))
+            plats = escape_markdown_cell(", ".join(tr.get("platforms", [])))
+            topic = escape_markdown_cell(tr.get("label", ""), max_len=85)
             lines.append(
                 f"| **{rank:02d}** | **{tr['trend_score']:.1f}** | `{conf_str}` | {tr['max_engagement_rate_per_hour']:.1f} | "
-                f"`{z_str}` | `{plats}` | {tr['signal_count']} | {tr['label'][:85]} |"
+                f"`{z_str}` | `{plats}` | {tr['signal_count']} | {topic} |"
             )
 
     lines.extend(
@@ -86,9 +105,9 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
             "",
             "## Output 2A: Live Trend × Bot DB Matches (Full-Corpus MMR)",
             "",
-            f"- **Match Status**: **{out2['has_viral_db_matches']}**",
-            f"- **Similarity Backend**: `{out2['similarity_backend']}`",
-            f"- **Summary**: {out2['summary']}",
+            f"- **Match Status**: **{escape_markdown_cell(out2['has_viral_db_matches'])}**",
+            f"- **Similarity Backend**: `{escape_markdown_cell(out2['similarity_backend'])}`",
+            f"- **Summary**: {escape_markdown_cell(out2['summary'])}",
             "",
         ]
     )
@@ -104,12 +123,14 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
             ver = (
                 "YES" if m["llm_verified"] is True else ("NO" if m["llm_verified"] is False else "n/a")
             )
-            mtype = str(m.get("match_type") or "direct").upper()
-            corr = str(m.get("corroboration_type") or "cross_source")
+            mtype = escape_markdown_cell(str(m.get("match_type") or "direct").upper())
+            corr = escape_markdown_cell(str(m.get("corroboration_type") or "cross_source"))
             util = float(m.get("match_utility_score") or 0.0)
+            title_md = _md_link(m.get("title", ""), m.get("url", ""), max_len=48)
+            trend_md = escape_markdown_cell(m.get("matched_trend_label", ""), max_len=44)
             lines.append(
-                f"| `{m['bot_name']}` | `{m['db_item_id']}` | `{mtype}` | `{corr}` | [{m['title'][:48]}]({m['url']}) | "
-                f"**{util:.1f}** | {m['combined_match_score']:.1f}% | `{ver}` | {m['matched_trend_label'][:44]} |"
+                f"| `{escape_markdown_cell(m['bot_name'])}` | `{m['db_item_id']}` | `{mtype}` | `{corr}` | {title_md} | "
+                f"**{util:.1f}** | {m['combined_match_score']:.1f}% | `{ver}` | {trend_md} |"
             )
 
     previral = out2.get("previral_standalone_picks") or []
@@ -134,11 +155,12 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
             age_str = f"{age_val:.0f}h" if isinstance(age_val, (int, float)) else "-"
             q_val = p.get("quant_previral_score")
             q_str = f"{q_val:.1f}" if isinstance(q_val, (int, float)) else "-"
-            tags = " ".join(p.get("target_cashtags") or []) or "-"
-            drivers = "; ".join(p.get("virality_drivers") or [])[:65]
+            tags = escape_markdown_cell(" ".join(p.get("target_cashtags") or []) or "-")
+            drivers = escape_markdown_cell("; ".join(p.get("virality_drivers") or []), max_len=65)
+            title_md = _md_link(p.get("title", ""), p.get("url", ""), max_len=48)
             lines.append(
-                f"| `{p['bot_name']}` | `{p['db_item_id']}` | `{age_str}` | **{p['x_virality_score']:.1f}** | "
-                f"`{q_str}` | `{tags}` | [{p['title'][:48]}]({p['url']}) | {drivers} |"
+                f"| `{escape_markdown_cell(p['bot_name'])}` | `{p['db_item_id']}` | `{age_str}` | **{p['x_virality_score']:.1f}** | "
+                f"`{q_str}` | `{tags}` | {title_md} | {drivers} |"
             )
 
     return "\n".join(lines)
@@ -262,15 +284,16 @@ def run_pipeline(
     }
     dashboard_md = _render_dashboard_markdown(payload)
 
-    for target_path in (output_json_path, dashboard_md_path):
-        parent = os.path.dirname(os.path.abspath(target_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-
-    with open(output_json_path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2, ensure_ascii=False)
-    with open(dashboard_md_path, "w", encoding="utf-8") as fh:
-        fh.write(dashboard_md + "\n")
+    atomic_write_text(
+        output_json_path,
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        mode=0o600,
+    )
+    atomic_write_text(
+        dashboard_md_path,
+        dashboard_md + "\n",
+        mode=0o600,
+    )
 
     duplicate_output_to_telegram(
         payload=payload,
@@ -297,6 +320,10 @@ def run_pipeline(
 def main() -> None:
     load_dotenv()
     _configure_logging()
+
+    dotenv_warn = check_dotenv_permissions(".env")
+    if dotenv_warn:
+        log.warning("%s", dotenv_warn)
 
     parser = argparse.ArgumentParser(
         description="Tech Trend Researcher — Technological Discovery & Pre-Viral X Qualification Engine"
