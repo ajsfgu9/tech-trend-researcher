@@ -1,6 +1,6 @@
 """Cross-matcher (Track 2A) and Track 2B early-breakthrough facade for the 3 upstream bot databases.
 
-Discovery-first architectural guarantees (zero arbitrary publisher quotas, zero circular leakage):
+Discovery-first architectural guarantees (zero arbitrary caps/quotas, zero circular leakage):
 - Track 2A compares upstream bot DB items strictly against live external trend clusters
   using focused `match_text()` representations, dense centroid reuse, exact canonical
   URL / arXiv ID artifact linking, and Szymkiewicz–Simpson lexical overlap.
@@ -21,16 +21,18 @@ Discovery-first architectural guarantees (zero arbitrary publisher quotas, zero 
   - `same_platform_related` (`0.68..0.85`): distinct story on the same origin platform.
   - `paper_mirror` (`0.45..0.75`): exact same arXiv ID mirrored onto `hf_daily_papers` only.
   - `self_echo` (`0.22..0.58`): exact same URL/title on a single-platform cluster from its own origin.
-- Full-Corpus Exact On-the-Fly MMR + Per-Cluster Rejection Circuit Breaker:
-  Evaluates 100% of candidates clearing `min_match_utility` (no 150-item truncation and no
-  25% per-source quota) using on-the-fly vectorized dot products (`cand_vecs @ cand_vecs[ci]`
-  in dense mode; inverted postings in sparse mode — avoiding any MxM similarity matrix
-  allocation with O(M) working buffers). Deduplicates cross-bot artifact variants
-  (e.g., `/abs/` vs `/pdf/`, `http`/`www` mirrors) keeping the highest-utility record,
-  deduplicates MMR strictly on **semantic topic & cluster overlap** (`0.60 * item_sim +
-  0.40 * same_cluster`) with zero publisher/source-count fatigue, and applies a per-cluster
-  LLM rejection cooldown + circuit breaker (`max_cluster_rejections=3`) so a single noisy
-  hub cluster can never drain the entire LLM verification budget.
+- Full-Corpus Exact On-the-Fly MMR + Empirical-Bayes Cluster Precision Discounting:
+  Evaluates 100% of candidates clearing `min_match_utility` (no 150-item truncation, no
+  25% per-source quota, and no hard per-cluster rejection bans) using on-the-fly vectorized
+  dot products (`cand_vecs @ cand_vecs[ci]` in dense mode; inverted postings in sparse mode —
+  avoiding any MxM similarity matrix allocation with O(M) working buffers). Deduplicates
+  cross-bot artifact variants (e.g., `/abs/` vs `/pdf/`, `http`/`www` mirrors) keeping the
+  highest-utility record, deduplicates MMR strictly on **semantic topic & cluster overlap**
+  (`0.60 * item_sim + 0.40 * same_cluster`) with zero publisher/source-count fatigue, and
+  scales each cluster's MMR utility smoothly by Empirical-Bayes precision:
+      w_prec(c) = (alpha_0 + A_c) / (alpha_0 + A_c + R_c),   alpha_0 = 3.0
+  so noisy hub clusters immediately yield LLM budget to unverified trends without ever
+  permanently killing deeper valid matches when LLM budget remains.
 - If Output 1 is empty, Track 2A strictly returns `has_viral_db_matches: "NO"` with 0 matches.
 - Track 2B (`src/previral_x.py`) scores strictly fresh (<=72h fail-closed) high-conviction
   DB items using a Tech Breakthrough × Dec 2026 X Phoenix pre-viral engine.
@@ -40,7 +42,6 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -345,7 +346,7 @@ def match_db_items_to_external_trends(
     max_matches: int = 15,
     min_match_utility: float = 32.0,
     mmr_lambda: float = 0.72,
-    max_cluster_rejections: int | None = None,
+    cluster_precision_prior: float = 3.0,
 ) -> dict[str, Any]:
     """Track 2A: Cross-compare upstream bot DB items strictly against live external trend clusters."""
     if not external_trends or not db_items:
@@ -601,30 +602,34 @@ def match_db_items_to_external_trends(
             max_matches,
         )
 
-    # Full-corpus O(M*K) on-the-fly online MMR with per-cluster rejection circuit breaker:
+    # Full-corpus O(M*K) on-the-fly online MMR with Empirical-Bayes cluster precision discounting:
     # - Computes similarity against the 1 newly accepted vector on the fly (no MxM matrix).
     # - Deduplicates strictly on semantic topic & cluster overlap (`0.60 * item_sim + 0.40 * same_cluster`)
     #   with zero publisher bias.
-    # - Applies a per-cluster rejection cooldown (after 2 unaccepted rejections) and circuit
-    #   breaker (after `max_cluster_rejections`, default 3) so one noisy hub cluster can never
-    #   consume the entire LLM verification budget.
-    eff_max_cluster_rej = (
-        int(max_cluster_rejections)
-        if max_cluster_rejections is not None
-        else int(os.getenv("MAX_CLUSTER_REJECTIONS", "3"))
-    )
+    # - Applies smooth Bayesian precision shrinkage `w_prec(c) = (alpha_0 + A_c) / (alpha_0 + A_c + R_c)`
+    #   on each cluster's MMR utility: noisy hub clusters smoothly yield to unverified trends after
+    #   rejections while NEVER permanently deleting candidates (so leftover LLM budget still recovers
+    #   valid deeper matches, and accepts self-heal the cluster's precision).
+    prior_alpha = max(0.5, float(cluster_precision_prior))
     lam = max(0.0, min(1.0, float(mmr_lambda)))
     utilities = np.array([c.utility / 100.0 for c in candidates], dtype=np.float32)
     cluster_ids = [c.trend.cluster_id for c in candidates]
     remaining_mask = np.ones(m, dtype=bool)
     max_topic_red = np.zeros(m, dtype=np.float32)
-    cluster_reject_penalty = np.zeros(m, dtype=np.float32)
+    cluster_precision = np.ones(m, dtype=np.float32)
 
     cluster_indices_map: dict[str, list[int]] = defaultdict(list)
     for idx_c, cid in enumerate(cluster_ids):
         cluster_indices_map[cid].append(idx_c)
     cluster_rejections: dict[str, int] = defaultdict(int)
     cluster_accepts: dict[str, int] = defaultdict(int)
+
+    def _refresh_cluster_precision(target_cid: str) -> None:
+        acc = cluster_accepts[target_cid]
+        rej = cluster_rejections[target_cid]
+        w_prec = (prior_alpha + acc) / (prior_alpha + acc + rej)
+        for idx_c in cluster_indices_map[target_cid]:
+            cluster_precision[idx_c] = w_prec
 
     cand_dense_vecs: np.ndarray | None = None
     sparse_postings: dict[str, list[tuple[int, float]]] = defaultdict(list)
@@ -653,8 +658,7 @@ def match_db_items_to_external_trends(
         ):
             break
 
-        eff_red = np.minimum(1.0, max_topic_red + cluster_reject_penalty)
-        mmr_scores = lam * utilities - (1.0 - lam) * eff_red
+        mmr_scores = lam * (utilities * cluster_precision) - (1.0 - lam) * max_topic_red
         mmr_scores = np.where(remaining_mask, mmr_scores, -np.inf)
         ci = int(np.argmax(mmr_scores))
         if not remaining_mask[ci]:
@@ -690,37 +694,12 @@ def match_db_items_to_external_trends(
                     rationale,
                 )
                 cluster_rejections[cid] += 1
-                rej_cnt = cluster_rejections[cid]
-                acc_cnt = cluster_accepts[cid]
-                if eff_max_cluster_rej > 0 and (
-                    (acc_cnt == 0 and rej_cnt >= eff_max_cluster_rej)
-                    or rej_cnt >= eff_max_cluster_rej + 2
-                ):
-                    skipped = 0
-                    for idx_c in cluster_indices_map[cid]:
-                        if remaining_mask[idx_c]:
-                            remaining_mask[idx_c] = False
-                            remaining_count -= 1
-                            skipped += 1
-                    if skipped:
-                        log.info(
-                            "Cluster '%s' hit %d LLM rejection(s) (accepts=%d); skipping %d remaining "
-                            "candidate(s) so other live trends get verified.",
-                            trend.label[:50],
-                            rej_cnt,
-                            acc_cnt,
-                            skipped,
-                        )
-                elif acc_cnt == 0 and rej_cnt >= 2:
-                    for idx_c in cluster_indices_map[cid]:
-                        if remaining_mask[idx_c] and cluster_reject_penalty[idx_c] < 0.30:
-                            cluster_reject_penalty[idx_c] = 0.30
+                _refresh_cluster_precision(cid)
                 continue
 
         cluster_accepts[cid] += 1
         if cluster_rejections[cid] > 0:
-            for idx_c in cluster_indices_map[cid]:
-                cluster_reject_penalty[idx_c] = 0.0
+            _refresh_cluster_precision(cid)
 
         # Update topic & cluster redundancy strictly against the newly accepted item
         if remaining_count > 0:

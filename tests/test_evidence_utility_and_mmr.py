@@ -1,7 +1,7 @@
 """Unit tests for dependence-discounted Empirical-Bayes evidence confidence, continuous
-Information-Gain Match Utility, full-corpus on-the-fly topic/cluster MMR (zero publisher bias
-or pool truncation), per-cluster rejection circuit breaker, exact artifact linking, and
-non-restrictive breakout preservation."""
+Information-Gain Match Utility, full-corpus on-the-fly topic/cluster MMR (zero publisher bias,
+pool truncation, or hard cluster bans), Empirical-Bayes cluster precision discounting, exact
+artifact linking, and non-restrictive breakout preservation."""
 
 from __future__ import annotations
 
@@ -433,8 +433,10 @@ def test_utility_sinks_weak_show_hn_self_echo_but_preserves_mid_and_mega_exclusi
     assert matches[0]["match_utility_score"] > mega_match["match_utility_score"] > mid_match["match_utility_score"]
 
 
-def test_online_mmr_diversifies_same_cluster_and_ignores_llm_rejected_false_positives() -> None:
-    """MMR demotes redundant same-cluster/same-topic items and ignores a single LLM-rejected false positive."""
+def test_online_mmr_diversifies_same_cluster_and_smoothly_yields_on_llm_rejection() -> None:
+    """After an LLM rejection on cluster A, Empirical-Bayes cluster precision yields to
+    unrejected cluster B first, then loops back to verify and accept the remaining valid
+    items on cluster A without permanently banning them."""
     clusters = [
         _make_cluster(
             cid="ext_a",
@@ -520,13 +522,14 @@ def test_online_mmr_diversifies_same_cluster_and_ignores_llm_rejected_false_posi
     )
 
     ordered_ids = [m["db_item_id"] for m in res["matched_database_items"]]
-    assert ordered_ids == [2, 4, 3]
+    assert ordered_ids == [4, 2, 3]
 
 
-def test_cluster_rejection_circuit_breaker_stops_hub_cluster_from_draining_llm_budget() -> None:
-    """Reproduces the sculta hub-cluster failure: 15+ false-positive candidates on one cluster
-    must trip its circuit breaker after max_cluster_rejections (3) so real matches on other
-    clusters still get verified and surfaced instead of returning 0 matches."""
+def test_empirical_bayes_cluster_precision_prevents_hub_starvation_and_recovers_hidden_match() -> None:
+    """Cap-free Empirical-Bayes cluster precision (`w_prec = (3 + A) / (3 + A + R)`):
+    1) Prevents a noisy hub cluster (`sculta`) from starving other live clusters (`cowos`).
+    2) NEVER permanently deletes remaining candidates: if a valid match sits behind 3 false
+       positives on the same cluster and LLM budget remains, it is still recovered."""
     hub_cluster = _make_cluster(
         cid="ext_sculta_hub",
         title="wrong-nebula/sculta: pure-Rust 3D B-rep modeling engine for AI agents",
@@ -544,19 +547,31 @@ def test_cluster_rejection_circuit_breaker_stops_hub_cluster_from_draining_llm_b
         trend_score=62.0,
     )
 
-    # 12 high-utility false-positive candidates matching hub_cluster + 1 genuine match on real_cluster
+    # 3 higher-relevance false positives on hub_cluster + 1 genuine hidden match (#4) on hub_cluster
+    # + 1 genuine match (#99) on real_cluster
     db_items = [
         _make_db_item(
             i,
-            title=f"Pure-Rust sculta 3D agent wrapper unrelated variant #{i}",
+            title=f"Pure-Rust sculta 3D agent wrapper false positive #{i}",
             url=f"https://example.com/fake-sculta-{i}",
             source="Tech Blog",
             tech="sculta rust 3d b-rep modeling",
             bottleneck="agent modeling",
-            rel=9.5,
+            rel=9.8 - 0.1 * i,
         )
-        for i in range(1, 13)
+        for i in range(1, 4)
     ]
+    db_items.append(
+        _make_db_item(
+            4,
+            title="Headless Pure-Rust B-Rep CAD Kernel for sculta 3D Modeling Benchmark",
+            url="https://example.com/real-sculta-cad-kernel",
+            source="Systems Engineering",
+            tech="sculta rust 3d b-rep modeling",
+            bottleneck="3D B-rep CAD kernel precision",
+            rel=8.4,
+        )
+    )
     db_items.append(
         _make_db_item(
             99,
@@ -569,20 +584,27 @@ def test_cluster_rejection_circuit_breaker_stops_hub_cluster_from_draining_llm_b
         )
     )
 
-    calls_by_cluster: dict[str, int] = {"sculta": 0, "cowos": 0}
+    check_order: list[str] = []
 
-    class HubRejectingLLMSession:
+    class PrecisionTestLLMSession:
         def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
             prompt = json["messages"][1]["content"]
-            if "sculta" in prompt.lower():
-                calls_by_cluster["sculta"] += 1
+            if "false positive" in prompt.lower():
+                check_order.append("hub_reject")
                 payload = {
                     "is_true_match": False,
                     "match_type": "none",
                     "rationale": "Generic agent overlap with 3D modeling engine.",
                 }
+            elif "real-sculta" in prompt.lower() or "cad kernel" in prompt.lower():
+                check_order.append("hub_real_accept")
+                payload = {
+                    "is_true_match": True,
+                    "match_type": "direct",
+                    "rationale": "Genuine B-rep 3D CAD kernel benchmark for sculta.",
+                }
             else:
-                calls_by_cluster["cowos"] += 1
+                check_order.append("cowos_accept")
                 payload = {
                     "is_true_match": True,
                     "match_type": "direct",
@@ -593,7 +615,7 @@ def test_cluster_rejection_circuit_breaker_stops_hub_cluster_from_draining_llm_b
     llm = DualLLMClient(
         provider="openrouter",
         openrouter_api_key="test_key",
-        session=HubRejectingLLMSession(),
+        session=PrecisionTestLLMSession(),
         max_retries=1,
     )
 
@@ -602,16 +624,18 @@ def test_cluster_rejection_circuit_breaker_stops_hub_cluster_from_draining_llm_b
         db_items=db_items,
         embedding_engine=None,
         llm_client=llm,
-        max_llm_verifications=10,
+        max_llm_verifications=6,
         max_matches=6,
         min_match_utility=32.0,
-        max_cluster_rejections=3,
     )
 
-    assert calls_by_cluster["sculta"] <= 3
-    assert calls_by_cluster["cowos"] == 1
+    # 1) Hub cluster yielded to real_cluster (`cowos_accept`) after <= 2 rejections (no starvation)
+    cowos_pos = check_order.index("cowos_accept")
+    assert cowos_pos <= 2
+    # 2) Remaining budget looped back and STILL recovered hidden valid match #4 behind 3 rejections!
+    assert "hub_real_accept" in check_order
     assert res["has_viral_db_matches"] == "YES"
-    assert [m["db_item_id"] for m in res["matched_database_items"]] == [99]
+    assert [m["db_item_id"] for m in res["matched_database_items"]] == [99, 4]
 
 
 def test_dense_generic_term_overlap_and_fit_first_pairing_prevents_hub_hijacking() -> None:
@@ -641,7 +665,6 @@ def test_dense_generic_term_overlap_and_fit_first_pairing_prevents_hub_hijacking
     vllm_cluster.centroid_embedding = [0.0, 1.0, 0.0]
     vllm_cluster.centroid_backend = "fake-3d"
 
-    # Unrelated DB item sharing ONLY generic terms ("agent", "engine", "model") with hub_cluster at 0.62 cosine
     generic_overlap_item = _make_db_item(
         1,
         title="Autonomous AI agent inference model engine optimizer",
@@ -651,7 +674,6 @@ def test_dense_generic_term_overlap_and_fit_first_pairing_prevents_hub_hijacking
         bottleneck="agent scheduling",
         rel=9.5,
     )
-    # Real vLLM DB item: has 0.60 cosine + specific term? No, 0.84 on vLLM cluster and 0.69 on hub_cluster
     vllm_item = _make_db_item(
         2,
         title="vLLM speculative decoding drafts cut MoE latency 35%",
@@ -668,12 +690,10 @@ def test_dense_generic_term_overlap_and_fit_first_pairing_prevents_hub_hijacking
             for txt in texts:
                 low = txt.lower()
                 if "speculative" in low:
-                    # 0.69 cosine to hub (trend=92), 0.86 cosine to vllm (trend=55)
                     v = np.array([0.69, 0.86, 0.0], dtype=np.float32)
                     v /= np.linalg.norm(v)
                     vecs.append(v.tolist())
                 else:
-                    # 0.62 cosine to hub, 0.0 to vllm
                     vecs.append([0.62, 0.0, float(np.sqrt(1.0 - 0.62 ** 2))])
             return np.asarray(vecs, dtype=np.float32), "fake-3d"
 
@@ -687,9 +707,7 @@ def test_dense_generic_term_overlap_and_fit_first_pairing_prevents_hub_hijacking
     )
 
     matches = res["matched_database_items"]
-    # Generic 'agent'/'engine'/'model' overlap at 0.62 must be filtered out completely
     assert [m["db_item_id"] for m in matches] == [2]
-    # vLLM item must pair with its real vLLM cluster (not get hijacked by trend=92 hub)
     assert matches[0]["matched_cluster_id"] == "ext_vllm_55"
 
 
