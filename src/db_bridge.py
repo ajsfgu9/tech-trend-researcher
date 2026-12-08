@@ -6,8 +6,10 @@ Supports:
 3. ai-software-stack-quantum-bot (`stack_layer`, `ai_stack_thesis`)
 
 Safely reads WAL-mode SQLite databases mounted `:ro` in Docker (or owned by a
-different container UID) by falling back to a private temporary snapshot of
-`.db` + `.db-wal` when direct `?mode=ro` cannot open/create `-shm` in place.
+different container UID) by falling back to a private temporary snapshot (`0700` dir,
+`0600` files) of `.db` + `.db-wal` when direct `?mode=ro` cannot open/create `-shm` in place.
+Uses RFC-encoded `file://` URIs so special characters (`?`, `#`, `%`) in paths never
+bypass SQLite's `?mode=ro` flag.
 """
 
 from __future__ import annotations
@@ -20,9 +22,11 @@ import sqlite3
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Iterator
 
 from src.models import BotDBItem, SourceDBConfig
+from src.security_utils import restrict_file_permissions
 from src.state_store import StateStore
 from src.time_utils import is_placeholder_timestamp, parse_timestamp_utc
 
@@ -33,6 +37,8 @@ DEFAULT_SOURCE_DB_SPECS = (
     "frontier_deeptech=/data/frontier_deeptech_bot/frontier_deeptech_trends.db,"
     "ai_software_stack=/data/ai_software_stack_quantum_bot/ai_stack_trends.db"
 )
+
+_ALLOWED_WATERMARK_TS_COLS = frozenset({"created_at", "published_at", "id"})
 
 
 def parse_source_db_specs(
@@ -109,18 +115,22 @@ def open_readonly_sqlite(db_path: str, retries: int = 3) -> Iterator[sqlite3.Con
 
     Strategy:
     1. If the parent directory is writable by the current user, attempt direct
-       `file:<path>?mode=ro` + `PRAGMA query_only = ON`.
+       RFC-encoded `file://<path>?mode=ro` + `PRAGMA query_only = ON`.
     2. If the mount is read-only (`:ro` Docker volume) or owned by another UID
-       (preventing WAL `-shm` mapping), copy `<db>` and `<db>-wal` (if present)
-       into a private temporary directory and open that snapshot cleanly.
+       (preventing WAL `-shm` mapping), copy `db` and `db-wal` (if present)
+       into a private `0700` temporary directory with `0600` file permissions and
+       open that snapshot cleanly.
     """
     abs_path = os.path.abspath(db_path)
+    if not os.path.isfile(abs_path):
+        raise sqlite3.OperationalError(f"SQLite DB path is not a regular file: {abs_path}")
+
     parent_dir = os.path.dirname(abs_path)
 
     if os.access(parent_dir, os.W_OK):
         conn: sqlite3.Connection | None = None
         try:
-            uri = f"file:{abs_path}?mode=ro"
+            uri = f"{Path(abs_path).as_uri()}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, timeout=5.0)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only = ON;")
@@ -141,14 +151,17 @@ def open_readonly_sqlite(db_path: str, retries: int = 3) -> Iterator[sqlite3.Con
     last_err: Exception | None = None
     for attempt in range(retries):
         tmpdir = tempfile.mkdtemp(prefix="ttr_db_snap_")
+        restrict_file_permissions(tmpdir, 0o700)
         conn_snap: sqlite3.Connection | None = None
         try:
-            snap_db = os.path.join(tmpdir, os.path.basename(abs_path))
-            shutil.copy2(abs_path, snap_db)
+            snap_db = os.path.join(tmpdir, "snapshot.db")
+            shutil.copyfile(abs_path, snap_db)
+            restrict_file_permissions(snap_db, 0o600)
             wal_src = f"{abs_path}-wal"
             if os.path.isfile(wal_src):
                 try:
-                    shutil.copy2(wal_src, f"{snap_db}-wal")
+                    shutil.copyfile(wal_src, f"{snap_db}-wal")
+                    restrict_file_permissions(f"{snap_db}-wal", 0o600)
                 except FileNotFoundError:
                     # Writer may have checkpointed and removed -wal between checks
                     pass
@@ -363,6 +376,8 @@ class MultiDBStateWatcher:
                         if "created_at" in cols
                         else ("published_at" if "published_at" in cols else "id")
                     )
+                    if ts_col not in _ALLOWED_WATERMARK_TS_COLS:
+                        ts_col = "id"
                     row = conn.execute(
                         f"SELECT COALESCE(MAX(id), 0), COUNT(*), COALESCE(MAX({ts_col}), '') FROM items"
                     ).fetchone()

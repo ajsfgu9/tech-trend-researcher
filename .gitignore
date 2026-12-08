@@ -1,0 +1,34 @@
+# Secrets & local environment (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_ed25519*
+id_rsa*
+
+# Runtime state, SQLite databases & generated reports
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+heartbeat.txt
+trend_report.json
+dashboard.md
+
+# Python, test & editor artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.DS_Store
+Thumbs.db

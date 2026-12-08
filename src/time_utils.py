@@ -23,6 +23,8 @@ PLACEHOLDER_TIMESTAMPS = frozenset(
     {"", "none", "null", "n/a", "na", "unknown", "-", "tbd"}
 )
 
+MAX_TIMESTAMP_STR_LEN = 128
+
 _TZ_OFFSETS_MINUTES: dict[str, int] = {
     "UTC": 0,
     "GMT": 0,
@@ -113,7 +115,7 @@ def parse_timestamp_utc(raw: str | int | float | None) -> datetime | None:
             return None
 
     text = str(raw).strip()
-    if is_placeholder_timestamp(text):
+    if len(text) > MAX_TIMESTAMP_STR_LEN or is_placeholder_timestamp(text):
         return None
 
     # 1. Numeric Unix epoch string (seconds or milliseconds)
@@ -171,7 +173,7 @@ def parse_timestamp_utc(raw: str | int | float | None) -> datetime | None:
 def extract_url_date_upper_bound_utc(url: str) -> datetime | None:
     """Return an upper-bound UTC publication timestamp inferred from canonical date paths or arXiv IDs."""
     raw = (url or "").strip()
-    if not raw:
+    if not raw or len(raw) > 2048:
         return None
 
     m_arxiv = _ARXIV_ID_RE.search(raw)

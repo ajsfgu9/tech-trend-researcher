@@ -19,6 +19,7 @@ import numpy as np
 import requests
 
 from src.http_client import build_http_session
+from src.security_utils import redact_secrets, validate_gemini_model_id
 from src.state_store import StateStore
 
 log = logging.getLogger(__name__)
@@ -27,6 +28,7 @@ SUPPORTED_EMBEDDING_PROVIDERS = {"gemini", "openrouter", "none"}
 AUTH_FAILURE_STATUS_CODES = frozenset({401, 402, 403})
 DEFAULT_AUTH_COOLDOWN_SECONDS = 3600.0
 OPENROUTER_EMBEDDINGS_URL = "https://openrouter.ai/api/v1/embeddings"
+DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
 
 STOPWORDS = frozenset(
     {
@@ -266,9 +268,10 @@ class EmbeddingEngine:
         self.gemini_api_key = (
             gemini_api_key if gemini_api_key is not None else os.getenv("GEMINI_API_KEY", "")
         ).strip()
-        self.model_name = (
-            model_name or os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
-        ).strip().removeprefix("models/")
+        self.model_name = validate_gemini_model_id(
+            model_name or os.getenv("GEMINI_EMBEDDING_MODEL", DEFAULT_GEMINI_EMBEDDING_MODEL),
+            default=DEFAULT_GEMINI_EMBEDDING_MODEL,
+        )
 
         self.openrouter_api_key = (
             openrouter_api_key
@@ -330,11 +333,15 @@ class EmbeddingEngine:
         self._provider_disabled_until[provider] = time.monotonic() + self.auth_cooldown_seconds
         self._provider_disabled_reason[provider] = f"HTTP {status_code}"
         title = "Gemini" if provider == "gemini" else "OpenRouter"
+        safe_detail = redact_secrets(
+            detail,
+            extra_secrets=(self.gemini_api_key, self.openrouter_api_key),
+        )
         log.error(
             "%s embeddings HTTP %s (auth/billing failure): %s — disabling %s embeddings for %ds.",
             title,
             status_code,
-            detail,
+            safe_detail,
             provider,
             int(self.auth_cooldown_seconds),
         )
@@ -416,7 +423,7 @@ class EmbeddingEngine:
                     log.warning(
                         "Gemini batchEmbedContents HTTP %s: %s",
                         resp.status_code,
-                        resp.text[:240],
+                        redact_secrets(resp.text[:240], extra_secrets=(self.gemini_api_key,)),
                     )
                 return None
 
@@ -431,7 +438,10 @@ class EmbeddingEngine:
 
             return [_l2_normalize_vector(emb.get("values") or []) for emb in embeddings]
         except Exception as exc:
-            log.warning("Gemini batchEmbedContents failed: %s", exc)
+            log.warning(
+                "Gemini batchEmbedContents failed: %s",
+                redact_secrets(exc, extra_secrets=(self.gemini_api_key,)),
+            )
             return None
 
     def _fetch_openrouter_batch(self, texts: list[str]) -> list[list[float]] | None:
@@ -475,7 +485,7 @@ class EmbeddingEngine:
                     log.warning(
                         "OpenRouter embeddings HTTP %s: %s",
                         resp.status_code,
-                        resp.text[:240],
+                        redact_secrets(resp.text[:240], extra_secrets=(self.openrouter_api_key,)),
                     )
                 return None
 
@@ -494,7 +504,10 @@ class EmbeddingEngine:
             )
             return [_l2_normalize_vector(item.get("embedding") or []) for _, item in ordered]
         except Exception as exc:
-            log.warning("OpenRouter embeddings failed: %s", exc)
+            log.warning(
+                "OpenRouter embeddings failed: %s",
+                redact_secrets(exc, extra_secrets=(self.openrouter_api_key,)),
+            )
             return None
 
     def _embed_with_provider(

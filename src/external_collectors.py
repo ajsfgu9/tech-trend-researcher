@@ -3,9 +3,11 @@
 Design guarantees:
 - Never mixes upstream bot SQLite items into external trend discovery.
 - Every collector queries time-bounded, velocity-relevant live endpoints.
-- Non-200 HTTP errors are logged explicitly and surfaced in `CollectorStatus`.
+- Non-200 HTTP errors are logged explicitly and surfaced in `CollectorStatus` (with secrets redacted).
 - Authenticated social APIs (Bluesky PDS, Reddit OAuth, X API v2) run ONLY when
   valid credentials are configured and are always labeled with their real platform.
+- Validates URL schemes, strips embedded credentials/control characters, and validates
+  subreddit identifiers before issuing requests.
 - Filters only non-technical HN monthly job/hiring meta-threads (never bans Show HN
   or technical discussions).
 """
@@ -23,6 +25,7 @@ import requests
 
 from src.http_client import build_http_session
 from src.models import CollectorStatus, ExternalSignal
+from src.security_utils import redact_secrets, validate_subreddit_name
 
 log = logging.getLogger(__name__)
 
@@ -30,6 +33,9 @@ TRACKING_PARAMS = {
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
     "ref", "source", "fbclid", "gclid", "mc_cid", "mc_eid",
 }
+
+_UNSAFE_URL_SCHEMES = frozenset({"javascript", "data", "vbscript", "file", "blob"})
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 # Single-term domain queries for Algolia HN `search_by_date` (Algolia HN query
 # does not support boolean OR syntax, so each query is a concise single term).
@@ -57,10 +63,19 @@ _HN_HIRING_META_RE = re.compile(
 
 
 def canonicalize_url(url: str) -> str:
-    raw = (url or "").strip()
+    raw = _CTRL_CHARS_RE.sub("", (url or "")).strip()
     if not raw:
         return ""
-    parsed = urlsplit(raw)
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return ""
+    scheme = parsed.scheme.lower()
+    if scheme in _UNSAFE_URL_SCHEMES:
+        return ""
+    netloc = parsed.netloc.lower()
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[-1]
     clean_query = [
         (k, v)
         for k, v in parse_qsl(parsed.query, keep_blank_values=False)
@@ -68,8 +83,8 @@ def canonicalize_url(url: str) -> str:
     ]
     return urlunsplit(
         (
-            parsed.scheme.lower(),
-            parsed.netloc.lower(),
+            scheme,
+            netloc,
             parsed.path.rstrip("/") or "/",
             urlencode(clean_query),
             "",
@@ -170,7 +185,7 @@ def collect_hacker_news(
             timeout=15,
         )
         if resp.status_code != 200:
-            msg = f"HTTP {resp.status_code}: {resp.text[:160]}"
+            msg = redact_secrets(f"HTTP {resp.status_code}: {resp.text[:160]}")
             log.warning("HN Algolia collector failed: %s", msg)
             errors.append(msg)
             if resp.status_code in (401, 403, 429):
@@ -178,8 +193,9 @@ def collect_hacker_news(
         else:
             general_signals = _parse_hn_hits(resp.json().get("hits", []), seen_urls, now, now_iso)
     except Exception as exc:
-        log.warning("HN Algolia collector exception: %s", exc)
-        return [], CollectorStatus("hacker_news", True, "error", 0, repr(exc))
+        safe_exc = redact_secrets(repr(exc))
+        log.warning("HN Algolia collector exception: %s", safe_exc)
+        return [], CollectorStatus("hacker_news", True, "error", 0, safe_exc)
 
     # Domain-targeted single-term queries capture emerging vertical stories before frontpage saturation
     clean_queries = [q.strip() for q in (domain_queries or []) if q and q.strip()]
@@ -204,7 +220,7 @@ def collect_hacker_news(
                 _parse_hn_hits(resp.json().get("hits", []), seen_urls, now, now_iso, tag_hint=term.lower())
             )
         except Exception as exc:
-            log.warning("HN Algolia domain query '%s' exception: %s", term, exc)
+            log.warning("HN Algolia domain query '%s' exception: %s", term, redact_secrets(exc))
 
     vel_key = lambda s: (s.score + 2.0 * s.comments) / s.age_hours
     general_signals.sort(key=vel_key, reverse=True)
@@ -272,7 +288,10 @@ def collect_github_velocity(
                 timeout=15,
             )
             if resp.status_code != 200:
-                msg = f"HTTP {resp.status_code}: {resp.text[:140]}"
+                msg = redact_secrets(
+                    f"HTTP {resp.status_code}: {resp.text[:140]}",
+                    extra_secrets=(github_token,),
+                )
                 log.warning("GitHub collector failed for query '%s': %s", q[:40], msg)
                 errors.append(msg)
                 continue
@@ -312,8 +331,9 @@ def collect_github_velocity(
                     )
                 )
         except Exception as exc:
-            log.warning("GitHub collector exception: %s", exc)
-            errors.append(repr(exc))
+            safe_exc = redact_secrets(repr(exc), extra_secrets=(github_token,))
+            log.warning("GitHub collector exception: %s", safe_exc)
+            errors.append(safe_exc)
 
     signals.sort(key=lambda s: (s.score + 2.0 * s.shares) / s.age_hours, reverse=True)
     signals = signals[:max_items]
@@ -335,7 +355,7 @@ def collect_hf_daily_papers(
             timeout=15,
         )
         if resp.status_code != 200:
-            msg = f"HTTP {resp.status_code}: {resp.text[:160]}"
+            msg = redact_secrets(f"HTTP {resp.status_code}: {resp.text[:160]}")
             log.warning("Hugging Face Daily Papers collector failed: %s", msg)
             return [], CollectorStatus("hf_daily_papers", True, "error", 0, msg)
 
@@ -350,6 +370,8 @@ def collect_hf_daily_papers(
             if not title or not paper_id:
                 continue
             url = canonicalize_url(f"https://huggingface.co/papers/{paper_id}")
+            if not url:
+                continue
             pub_dt = _parse_dt_utc(entry.get("publishedAt") or paper.get("publishedAt"), now)
             age_h = max(1.0, (now - pub_dt).total_seconds() / 3600.0)
             upvotes = float(paper.get("upvotes") or entry.get("upvotes") or 0.0)
@@ -377,8 +399,9 @@ def collect_hf_daily_papers(
         signals = signals[:max_items]
         return signals, CollectorStatus("hf_daily_papers", True, "ok", len(signals))
     except Exception as exc:
-        log.warning("Hugging Face Daily Papers collector exception: %s", exc)
-        return [], CollectorStatus("hf_daily_papers", True, "error", 0, repr(exc))
+        safe_exc = redact_secrets(repr(exc))
+        log.warning("Hugging Face Daily Papers collector exception: %s", safe_exc)
+        return [], CollectorStatus("hf_daily_papers", True, "error", 0, safe_exc)
 
 
 def collect_lobsters(
@@ -394,7 +417,7 @@ def collect_lobsters(
     try:
         resp = session.get("https://lobste.rs/hottest.json", timeout=15)
         if resp.status_code != 200:
-            msg = f"HTTP {resp.status_code}: {resp.text[:160]}"
+            msg = redact_secrets(f"HTTP {resp.status_code}: {resp.text[:160]}")
             log.warning("Lobste.rs collector failed: %s", msg)
             return [], CollectorStatus("lobsters", True, "error", 0, msg)
 
@@ -435,8 +458,9 @@ def collect_lobsters(
         signals = signals[:max_items]
         return signals, CollectorStatus("lobsters", True, "ok", len(signals))
     except Exception as exc:
-        log.warning("Lobste.rs collector exception: %s", exc)
-        return [], CollectorStatus("lobsters", True, "error", 0, repr(exc))
+        safe_exc = redact_secrets(repr(exc))
+        log.warning("Lobste.rs collector exception: %s", safe_exc)
+        return [], CollectorStatus("lobsters", True, "error", 0, safe_exc)
 
 
 def collect_bluesky_authenticated(
@@ -452,6 +476,7 @@ def collect_bluesky_authenticated(
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     since_iso = (now - timedelta(hours=lookback_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    access_jwt = ""
 
     try:
         auth_resp = session.post(
@@ -460,7 +485,10 @@ def collect_bluesky_authenticated(
             timeout=15,
         )
         if auth_resp.status_code != 200:
-            msg = f"Auth HTTP {auth_resp.status_code}: {auth_resp.text[:140]}"
+            msg = redact_secrets(
+                f"Auth HTTP {auth_resp.status_code}: {auth_resp.text[:140]}",
+                extra_secrets=(app_password,),
+            )
             log.warning("Bluesky auth failed: %s", msg)
             return [], CollectorStatus("bluesky", True, "error", 0, msg)
 
@@ -511,8 +539,9 @@ def collect_bluesky_authenticated(
 
         return signals, CollectorStatus("bluesky", True, "ok", len(signals))
     except Exception as exc:
-        log.warning("Bluesky collector exception: %s", exc)
-        return [], CollectorStatus("bluesky", True, "error", 0, repr(exc))
+        safe_exc = redact_secrets(repr(exc), extra_secrets=(app_password, access_jwt))
+        log.warning("Bluesky collector exception: %s", safe_exc)
+        return [], CollectorStatus("bluesky", True, "error", 0, safe_exc)
 
 
 def collect_reddit_oauth(
@@ -529,6 +558,7 @@ def collect_reddit_oauth(
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     cutoff = now - timedelta(hours=lookback_hours)
+    access_token = ""
 
     try:
         token_resp = session.post(
@@ -538,7 +568,10 @@ def collect_reddit_oauth(
             timeout=15,
         )
         if token_resp.status_code != 200:
-            msg = f"OAuth HTTP {token_resp.status_code}: {token_resp.text[:140]}"
+            msg = redact_secrets(
+                f"OAuth HTTP {token_resp.status_code}: {token_resp.text[:140]}",
+                extra_secrets=(client_secret,),
+            )
             log.warning("Reddit OAuth failed: %s", msg)
             return [], CollectorStatus("reddit", True, "error", 0, msg)
 
@@ -546,7 +579,11 @@ def collect_reddit_oauth(
         headers = {"Authorization": f"Bearer {access_token}"}
         signals: list[ExternalSignal] = []
 
-        for sub in subreddits:
+        for raw_sub in subreddits:
+            sub = validate_subreddit_name(raw_sub)
+            if not sub:
+                log.warning("Skipping invalid subreddit name: %r", str(raw_sub)[:40])
+                continue
             resp = session.get(
                 f"https://oauth.reddit.com/r/{sub}/hot",
                 params={"limit": 15},
@@ -584,8 +621,9 @@ def collect_reddit_oauth(
                 )
         return signals, CollectorStatus("reddit", True, "ok", len(signals))
     except Exception as exc:
-        log.warning("Reddit OAuth collector exception: %s", exc)
-        return [], CollectorStatus("reddit", True, "error", 0, repr(exc))
+        safe_exc = redact_secrets(repr(exc), extra_secrets=(client_secret, access_token))
+        log.warning("Reddit OAuth collector exception: %s", safe_exc)
+        return [], CollectorStatus("reddit", True, "error", 0, safe_exc)
 
 
 def collect_x_api_v2(
@@ -622,7 +660,10 @@ def collect_x_api_v2(
                 timeout=15,
             )
             if resp.status_code != 200:
-                msg = f"HTTP {resp.status_code}: {resp.text[:140]}"
+                msg = redact_secrets(
+                    f"HTTP {resp.status_code}: {resp.text[:140]}",
+                    extra_secrets=(bearer_token,),
+                )
                 log.warning("X API v2 query '%s' failed: %s", q[:40], msg)
                 errors.append(msg)
                 continue
@@ -653,8 +694,9 @@ def collect_x_api_v2(
                     )
                 )
         except Exception as exc:
-            log.warning("X API v2 exception: %s", exc)
-            errors.append(repr(exc))
+            safe_exc = redact_secrets(repr(exc), extra_secrets=(bearer_token,))
+            log.warning("X API v2 exception: %s", safe_exc)
+            errors.append(safe_exc)
 
     status = "ok" if signals or not errors else "error"
     return signals, CollectorStatus("x_twitter", True, status, len(signals), "; ".join(errors[:2]))

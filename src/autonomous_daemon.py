@@ -7,10 +7,10 @@ import signal
 import threading
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Callable
 
 from src.db_bridge import MultiDBStateWatcher
+from src.security_utils import atomic_write_text
 
 log = logging.getLogger(__name__)
 
@@ -19,9 +19,11 @@ def touch_heartbeat(heartbeat_path: str) -> None:
     if not heartbeat_path:
         return
     try:
-        p = Path(heartbeat_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+        atomic_write_text(
+            heartbeat_path,
+            datetime.now(timezone.utc).isoformat() + "\n",
+            mode=0o600,
+        )
     except Exception as exc:
         log.warning("Could not write heartbeat file %s: %s", heartbeat_path, exc)
 

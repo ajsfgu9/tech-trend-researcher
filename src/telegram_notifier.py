@@ -1,4 +1,4 @@
-"""HTML-escaped Telegram notifier with chunking, retries, and artifact uploads."""
+"""HTML-escaped Telegram notifier with compact digest, chunking, retries, and secret redaction."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from src.http_client import build_http_session
+from src.security_utils import is_safe_http_url, redact_secrets
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +37,12 @@ def _brief_overview(*candidates: Any, max_len: int = 120) -> str:
         if text:
             return _truncate(text, max_len)
     return ""
+
+
+def _safe_html_link(url: str, label_escaped: str) -> str:
+    if is_safe_http_url(url):
+        return f'<a href="{html.escape(url, quote=True)}">{label_escaped}</a>'
+    return label_escaped
 
 
 def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "scheduled") -> str:
@@ -79,11 +86,7 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
                 lead_url = str(sources[0]["url"])
 
             label_text = _esc(_truncate(tr.get("label", "Trend"), 100))
-            title_html = (
-                f'<a href="{html.escape(lead_url, quote=True)}">{label_text}</a>'
-                if lead_url.startswith(("http://", "https://"))
-                else label_text
-            )
+            title_html = _safe_html_link(lead_url, label_text)
             conf_val = tr.get("evidence_confidence")
             conf_part = (
                 f" | Conf: <code>{conf_val:.2f}</code>"
@@ -120,11 +123,7 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
         for m in out2.get("matched_database_items", [])[:6]:
             url = str(m.get("url") or "")
             title = _esc(_truncate(str(m.get("title") or ""), 95))
-            title_link = (
-                f'<a href="{html.escape(url, quote=True)}">{title}</a>'
-                if url.startswith(("http://", "https://"))
-                else title
-            )
+            title_link = _safe_html_link(url, title)
             mtype = str(m.get("match_type") or "direct").upper()
             corr = str(m.get("corroboration_type") or "cross_source")
             util_val = m.get("match_utility_score")
@@ -164,11 +163,7 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
         for p in previral_picks[:4]:
             url = str(p.get("url") or "")
             title = _esc(_truncate(str(p.get("title") or ""), 95))
-            title_link = (
-                f'<a href="{html.escape(url, quote=True)}">{title}</a>'
-                if url.startswith(("http://", "https://"))
-                else title
-            )
+            title_link = _safe_html_link(url, title)
             age_val = p.get("published_age_hours")
             age_part = f" | <code>{age_val:.0f}h</code>" if isinstance(age_val, (int, float)) else ""
             quant_val = p.get("quant_previral_score")
@@ -243,10 +238,17 @@ def send_telegram_message(
                 timeout=20,
             )
             if not resp.ok:
-                log.warning("Telegram sendMessage HTTP %s: %s", resp.status_code, resp.text[:200])
+                log.warning(
+                    "Telegram sendMessage HTTP %s: %s",
+                    resp.status_code,
+                    redact_secrets(resp.text[:200], extra_secrets=(bot_token,)),
+                )
                 all_ok = False
         except Exception as exc:
-            log.warning("Telegram sendMessage failed: %s", exc)
+            log.warning(
+                "Telegram sendMessage failed: %s",
+                redact_secrets(exc, extra_secrets=(bot_token,)),
+            )
             all_ok = False
 
     return all_ok
@@ -276,11 +278,19 @@ def send_telegram_document(
             timeout=30,
         )
         if not resp.ok:
-            log.warning("Telegram sendDocument HTTP %s: %s", resp.status_code, resp.text[:200])
+            log.warning(
+                "Telegram sendDocument HTTP %s: %s",
+                resp.status_code,
+                redact_secrets(resp.text[:200], extra_secrets=(bot_token,)),
+            )
             return False
         return True
     except Exception as exc:
-        log.warning("Telegram sendDocument failed (%s): %s", filename, exc)
+        log.warning(
+            "Telegram sendDocument failed (%s): %s",
+            filename,
+            redact_secrets(exc, extra_secrets=(bot_token,)),
+        )
         return False
 
 

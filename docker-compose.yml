@@ -3,6 +3,13 @@ services:
     build: .
     container_name: tech-trend-researcher
     restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=128m,mode=1777,noexec,nosuid,nodev
     env_file:
       - .env
     volumes:

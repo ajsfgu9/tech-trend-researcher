@@ -10,6 +10,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from src.security_utils import restrict_file_permissions
+
 
 class StateStore:
     """Persistent SQLite WAL store backing velocity deltas, real baselines, and caches."""
@@ -22,6 +24,7 @@ class StateStore:
         if parent:
             os.makedirs(parent, exist_ok=True)
         self._init_schema()
+        restrict_file_permissions(self.db_path, 0o600)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15.0)
