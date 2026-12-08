@@ -429,7 +429,7 @@ def test_previral_cooldown_rotates_to_unseen_fresh_items_across_runs(tmp_path) -
 
 
 def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
-    """LLM Track 2B prompt receives age/convergence/cashtags telemetry, blends 60/40, and omits tweet copy."""
+    """LLM Track 2B prompt receives full context + telemetry, blends 60/40, and omits tweet copy."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_5h = (now - timedelta(hours=5)).isoformat()
     captured_prompts: list[str] = []
@@ -516,6 +516,7 @@ def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
     assert "Mask pellicle transmission drops 14%" in p["why_it_matters"]
     assert p["blended_previral_score"] == round(0.60 * 90.0 + 0.40 * p["quant_previral_score"], 1)
     assert captured_prompts and "Age: 5.0h" in captured_prompts[0] and "$ASML" in captured_prompts[0]
+    assert "Domain:" in captured_prompts[0] and "Thesis:" in captured_prompts[0]
     for removed in ("x_hook", "sniper_reply_angle", "visual_idea", "first_30m_playbook", "x_archetype", "recommended_format"):
         assert removed not in captured_prompts[0]
         assert removed not in p

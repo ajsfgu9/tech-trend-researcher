@@ -584,12 +584,14 @@ def match_db_items_to_external_trends(
             verdict = llm_client.verify_and_angle_db_match(trend, item)
             llm_verified = verdict.get("is_true_match")
             match_type = str(verdict.get("match_type") or "direct")
+            rationale = str(verdict.get("rationale") or "")
             if llm_verified is False:
                 log.info(
-                    "LLM rejected false-positive match [%s #%d] vs '%s'",
+                    "LLM rejected false-positive match [%s #%d] vs '%s': %s",
                     item.bot_name,
                     item.item_id,
                     trend.label[:50],
+                    rationale,
                 )
                 continue
 

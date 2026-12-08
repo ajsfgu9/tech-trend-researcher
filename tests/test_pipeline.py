@@ -70,6 +70,7 @@ def _create_hw_or_deeptech_db(db_path: str, rows: list[tuple[Any, ...]]) -> None
             why_it_matters TEXT,
             ai_revolution_thesis TEXT,
             raw_summary TEXT,
+            raw_llm_json TEXT,
             created_at TEXT
         )
         """
@@ -406,7 +407,7 @@ def test_platform_normalized_velocity_prevents_hn_crowding_hf_papers(tmp_path) -
 
 
 def test_overlap_coefficient_and_llm_adjacent_plus_previral_scoring(tmp_path) -> None:
-    """Overlap coefficient handles asymmetric lengths, and lean LLM prompts omit bulky X copy."""
+    """Overlap coefficient handles asymmetric lengths, and lean LLM prompts omit bulky X copy while keeping full inputs."""
     idf = {"tsmc": 3.0, "cowos": 3.2, "warpage": 2.8, "generic": 1.0, "other": 1.0, "extra": 1.0}
     score, shared = weighted_lexical_overlap(
         {"tsmc", "cowos"},
@@ -445,7 +446,10 @@ def test_overlap_coefficient_and_llm_adjacent_plus_previral_scoring(tmp_path) ->
             if "Analyze this live external trend cluster" in user_txt:
                 content = '{"summary": "CoWoS supply squeeze limits 2027 AI GPU packaging."}'
             elif "LIVE EXTERNAL TREND" in user_txt:
-                content = '{"is_true_match": true, "match_type": "adjacent"}'
+                content = (
+                    '{"is_true_match": true, "match_type": "adjacent", '
+                    '"rationale": "3.5x reticle warpage directly caps CoWoS-L yield."}'
+                )
             else:
                 content = (
                     '{"picks": [{"composite_id": "ai_software_stack:1", "x_virality_score": 88, '
@@ -484,6 +488,12 @@ def test_overlap_coefficient_and_llm_adjacent_plus_previral_scoring(tmp_path) ->
         "core_debate",
     ):
         assert removed_key not in joined_prompts
+
+    # Confirm full technical input context and internal verification rationale are preserved
+    assert "Top Terms:" in joined_prompts
+    assert "Thesis:" in joined_prompts
+    assert "Domain:" in joined_prompts
+    assert '"rationale"' in joined_prompts
 
     out2 = payload["output_2_database_viral_matches"]
     assert out2["has_viral_db_matches"] == "YES"
