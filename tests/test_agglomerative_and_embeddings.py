@@ -1,5 +1,5 @@
-"""Unit tests for Average-Linkage Agglomerative Clustering, platform-scale fairness,
-OpenRouter + Gemini dual-provider embeddings, and cluster centroid reuse."""
+"""Unit tests for Average-Linkage Agglomerative Clustering, exact artifact cross-platform linking,
+platform-scale fairness, OpenRouter + Gemini dual-provider embeddings, and cluster centroid reuse."""
 
 from __future__ import annotations
 
@@ -29,7 +29,6 @@ class _DummyResponse:
 
 def test_agglomerative_average_linkage_is_order_independent_and_fixes_seed_trap() -> None:
     """Post B (0.74 to fast Post A, 0.90 to slow Post C) must cluster with C, regardless of order."""
-    # Indices: 0 = A (fast), 1 = B (bridge), 2 = C (slower)
     sim = np.array(
         [
             [1.00, 0.74, 0.55],
@@ -40,15 +39,60 @@ def test_agglomerative_average_linkage_is_order_independent_and_fixes_seed_trap(
     )
     clusters = _agglomerative_average_linkage(sim, threshold=0.72)
     normalized = sorted(sorted(c) for c in clusters)
-    # B (1) and C (2) merge first at 0.90; average sim to A (0) is (0.74+0.55)/2 = 0.645 < 0.72
     assert normalized == [[0], [1, 2]]
 
-    # Permute input order (C, A, B) and verify the exact same partition emerges
     perm = [2, 0, 1]
     sim_perm = sim[np.ix_(perm, perm)]
     clusters_perm = _agglomerative_average_linkage(sim_perm, threshold=0.72)
     mapped_back = sorted(sorted(perm[i] for i in c) for c in clusters_perm)
     assert mapped_back == [[0], [1, 2]]
+
+
+def test_exact_arxiv_id_links_paraphrased_hn_and_hf_daily_papers_into_one_cluster(tmp_path) -> None:
+    """HN post linking arxiv.org/abs/<id> with a paraphrased title must merge with HF Daily Papers."""
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    pub_iso = (now - timedelta(hours=2)).isoformat()
+
+    signals = [
+        ExternalSignal(
+            signal_id="hn_paraphrase",
+            platform="hacker_news",
+            source_name="Hacker News",
+            url="https://arxiv.org/abs/2612.04567",
+            title="Clever new trick bypasses memory stalls completely",
+            summary="Interesting engineering discussion.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=140.0,
+            comments=55.0,
+            age_hours=2.0,
+        ),
+        ExternalSignal(
+            signal_id="hf_formal",
+            platform="hf_daily_papers",
+            source_name="Hugging Face Daily Papers",
+            url="https://huggingface.co/papers/2612.04567",
+            title="Compute-in-HBM Base-Die Architectures for Sub-4-Bit Autoregressive Decoding",
+            summary="Full silicon simulation of stacked DRAM base-die logic.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=42.0,
+            comments=8.0,
+            age_hours=2.0,
+        ),
+    ]
+
+    clusters = detect_external_trends(
+        signals=signals,
+        state_store=StateStore(str(tmp_path / "arxiv_link.db")),
+        embedding_engine=EmbeddingEngine(enable_embeddings=False),
+        top_n=10,
+    )
+
+    assert len(clusters) == 1
+    assert set(clusters[0].platforms) == {"hacker_news", "hf_daily_papers"}
+    assert len(clusters[0].signals) == 2
 
 
 def test_platform_fairness_cluster_lead_and_median_normalized_acceleration(tmp_path) -> None:
@@ -59,8 +103,6 @@ def test_platform_fairness_cluster_lead_and_median_normalized_acceleration(tmp_p
     pub_iso = (now - timedelta(hours=2)).isoformat()
 
     state_store = StateStore(str(tmp_path / "fair_state.db"))
-    # Pre-seed snapshots 1 hour ago so both top HF (+4/hr on median 4/hr = 1.0x)
-    # and top HN (+40/hr on median 40/hr = 1.0x) show identical relative acceleration.
     state_store.record_snapshot(
         signal_id="hf_top",
         platform="hf_daily_papers",
@@ -83,7 +125,6 @@ def test_platform_fairness_cluster_lead_and_median_normalized_acceleration(tmp_p
     )
 
     signals = [
-        # 3 HN baseline items so HN median is ~80/hr and hn_mid (40/hr) is low percentile (p=0.0)
         ExternalSignal(
             signal_id="hn_mid",
             platform="hacker_news",
@@ -93,7 +134,7 @@ def test_platform_fairness_cluster_lead_and_median_normalized_acceleration(tmp_p
             summary="Brief HN link on SGLang FP4 disaggregated KV-cache serving.",
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
-            score=80.0,  # 40/hr (delta +40/hr)
+            score=80.0,
             comments=0.0,
             age_hours=2.0,
         ),
@@ -106,7 +147,7 @@ def test_platform_fairness_cluster_lead_and_median_normalized_acceleration(tmp_p
             summary="Database page compaction notes.",
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
-            score=160.0,  # 80/hr
+            score=160.0,
             comments=0.0,
             age_hours=2.0,
         ),
@@ -119,11 +160,10 @@ def test_platform_fairness_cluster_lead_and_median_normalized_acceleration(tmp_p
             summary="Browser graphics pipeline story.",
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
-            score=240.0,  # 120/hr
+            score=240.0,
             comments=0.0,
             age_hours=2.0,
         ),
-        # 3 HF items so hf_top (6/hr) is #1 percentile (p=1.0) on HF
         ExternalSignal(
             signal_id="hf_low_1",
             platform="hf_daily_papers",
@@ -133,7 +173,7 @@ def test_platform_fairness_cluster_lead_and_median_normalized_acceleration(tmp_p
             summary="Biotech structure prediction.",
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
-            score=4.0,  # 2/hr
+            score=4.0,
             comments=0.0,
             age_hours=2.0,
         ),
@@ -146,7 +186,7 @@ def test_platform_fairness_cluster_lead_and_median_normalized_acceleration(tmp_p
             summary="Dexterous grasping paper.",
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
-            score=8.0,  # 4/hr
+            score=8.0,
             comments=0.0,
             age_hours=2.0,
         ),
@@ -159,7 +199,7 @@ def test_platform_fairness_cluster_lead_and_median_normalized_acceleration(tmp_p
             summary="Full benchmark of SGLang FP4 disaggregated KV-cache serving.",
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
-            score=12.0,  # 6/hr (delta +4/hr)
+            score=12.0,
             comments=0.0,
             age_hours=2.0,
         ),
@@ -172,7 +212,6 @@ def test_platform_fairness_cluster_lead_and_median_normalized_acceleration(tmp_p
         top_n=10,
     )
     shared = next(c for c in clusters if len(c.signals) == 2)
-    # hf_top (p=1.0 on HF) must lead over hn_mid (p=0.0 on HN) despite lower raw points/hr
     assert shared.signals[0].signal_id == "hf_top"
     assert "paper" in shared.label.lower()
 
@@ -186,7 +225,6 @@ def test_openrouter_embedding_provider_ordering_cache_and_dim_retry(tmp_path) ->
             requests_log.append({"url": url, "headers": headers, "json": dict(json)})
             if "dimensions" in json:
                 return _DummyResponse(400, {"error": {"message": "dimensions not supported"}})
-            # Return embeddings intentionally out of order to verify index sorting
             return _DummyResponse(
                 200,
                 {
@@ -212,13 +250,11 @@ def test_openrouter_embedding_provider_ordering_cache_and_dim_retry(tmp_path) ->
     mat1, backend1 = engine.embed_texts(["TSMC CoWoS-L", "SGLang FP4"])
     assert backend1 == "baai/bge-m3"
     assert mat1 is not None and mat1.shape == (2, 3)
-    # Row 0 should be [0.6, 0.8, 0.0] and Row 1 should be [0.0, 0.6, 0.8]
     assert np.allclose(mat1[0], [0.6, 0.8, 0.0], atol=1e-5)
     assert np.allclose(mat1[1], [0.0, 0.6, 0.8], atol=1e-5)
-    assert len(requests_log) == 2  # 1st with dimensions (400), 2nd retry without dimensions (200)
+    assert len(requests_log) == 2
     assert requests_log[0]["headers"]["Authorization"] == "Bearer or_test_key"
 
-    # Second call with identical texts must hit SQLite cache with zero HTTP calls
     mat2, backend2 = engine.embed_texts(["TSMC CoWoS-L", "SGLang FP4"])
     assert backend2 == "baai/bge-m3"
     assert mat2 is not None and np.allclose(mat1, mat2, atol=1e-5)
@@ -305,7 +341,6 @@ def test_gemini_to_openrouter_embedding_failover_and_centroid_reuse(tmp_path) ->
         )
     ]
 
-    # Cycle 1: Call #1 clusters external signals (fails over Gemini -> OpenRouter for 2 signals)
     clusters = detect_external_trends(
         signals=signals,
         state_store=store,
@@ -316,7 +351,6 @@ def test_gemini_to_openrouter_embedding_failover_and_centroid_reuse(tmp_path) ->
     assert clusters[0].centroid_backend == "openai/text-embedding-3-small"
     assert clusters[0].centroid_embedding is not None
 
-    # Call #2: Track 2A reuses cluster centroid -> OpenRouter only embeds the 1 DB item (NOT the cluster!)
     res = match_db_items_to_external_trends(
         external_trends=clusters,
         db_items=db_items,
@@ -327,11 +361,9 @@ def test_gemini_to_openrouter_embedding_failover_and_centroid_reuse(tmp_path) ->
     assert res["similarity_backend"] == "openai/text-embedding-3-small"
 
     or_calls_cycle_1 = [cnt for prov, cnt in calls if prov == "openrouter"]
-    assert or_calls_cycle_1 == [2, 1]  # 2 external signals + 1 DB item (0 redundant cluster calls)
+    assert or_calls_cycle_1 == [2, 1]
 
-    # Cycle 2: Both external signals and DB item are now cached in SQLite -> 0 OpenRouter calls!
     calls.clear()
-    # Set provider directly to openrouter to verify zero HTTP calls when cached
     engine_cached = EmbeddingEngine(
         state_store=store,
         enable_embeddings=True,

@@ -1,9 +1,8 @@
-"""Unit tests for Track 2B strict fail-closed 72h freshness and X/Twitter pre-viral engine."""
+"""Unit tests for Track 2B strict fail-closed 72h freshness and discovery-first breakthrough engine."""
 
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -70,30 +69,25 @@ def _make_item(
 
 def test_parse_timestamp_utc_handles_rfc2822_iso_scraped_and_unix() -> None:
     """Heterogeneous RSS/web/arXiv timestamps must all parse accurately to UTC."""
-    # RFC 2822 RSS pubDate (previously caused silent parse failure -> stale leak!)
     dt_rss = parse_timestamp_utc("Mon, 14 Oct 2024 12:00:00 GMT")
     assert dt_rss == datetime(2024, 10, 14, 12, 0, 0, tzinfo=timezone.utc)
 
     dt_rss_offset = parse_timestamp_utc("Wed, 02 Dec 2026 10:00:00 -0500")
     assert dt_rss_offset == datetime(2026, 12, 2, 15, 0, 0, tzinfo=timezone.utc)
 
-    # ISO-8601 with Z
     dt_iso = parse_timestamp_utc("2026-12-03T18:25:52Z")
     assert dt_iso == datetime(2026, 12, 3, 18, 25, 52, tzinfo=timezone.utc)
 
-    # Scraped human dates
     dt_human = parse_timestamp_utc("November 3rd, 2025")
     assert dt_human == datetime(2025, 11, 3, 0, 0, 0, tzinfo=timezone.utc)
 
     dt_dmy = parse_timestamp_utc("14 Oct 2024")
     assert dt_dmy == datetime(2024, 10, 14, 0, 0, 0, tzinfo=timezone.utc)
 
-    # Unix epoch (seconds & ms)
     dt_epoch = parse_timestamp_utc("1733270400")
     assert dt_epoch == datetime(2024, 12, 4, 0, 0, 0, tzinfo=timezone.utc)
     assert parse_timestamp_utc("1733270400000") == dt_epoch
 
-    # Placeholders return None
     assert parse_timestamp_utc("") is None
     assert parse_timestamp_utc("N/A") is None
     assert parse_timestamp_utc("unknown") is None
@@ -106,7 +100,6 @@ def test_strict_72h_gate_rejects_old_rfc2822_unparseable_and_stale_url_dates() -
     old_rfc2822 = "Mon, 14 Oct 2024 12:00:00 GMT"
     old_iso_80h = (now - timedelta(hours=80)).isoformat()
 
-    # 1. Old RFC 2822 RSS date even with fresh created_at -> REJECTED
     ok, _, _, reason = resolve_item_freshness_utc(
         published_at=old_rfc2822,
         created_at=fresh_iso,
@@ -117,7 +110,6 @@ def test_strict_72h_gate_rejects_old_rfc2822_unparseable_and_stale_url_dates() -
     assert ok is False
     assert reason == "published_older_than_window"
 
-    # 2. Non-empty unparseable published_at -> FAIL CLOSED (never slips through!)
     ok2, _, _, reason2 = resolve_item_freshness_utc(
         published_at="3 weeks ago",
         created_at=fresh_iso,
@@ -128,7 +120,6 @@ def test_strict_72h_gate_rejects_old_rfc2822_unparseable_and_stale_url_dates() -
     assert ok2 is False
     assert reason2 == "unparseable_published_at"
 
-    # 3. Missing both published_at and created_at -> FAIL CLOSED
     ok3, _, _, reason3 = resolve_item_freshness_utc(
         published_at="",
         created_at="",
@@ -139,7 +130,6 @@ def test_strict_72h_gate_rejects_old_rfc2822_unparseable_and_stale_url_dates() -
     assert ok3 is False
     assert reason3 == "missing_timestamp"
 
-    # 4. Scraped webpage stamped with utc_now() whose URL path is from 2024 -> REJECTED
     ok4, _, _, reason4 = resolve_item_freshness_utc(
         published_at=fresh_iso,
         created_at=fresh_iso,
@@ -151,7 +141,6 @@ def test_strict_72h_gate_rejects_old_rfc2822_unparseable_and_stale_url_dates() -
     assert ok4 is False
     assert reason4 == "url_date_stale"
 
-    # 5. Old arXiv ID stamped with utc_now() -> REJECTED
     assert extract_url_date_upper_bound_utc("https://arxiv.org/abs/2403.09999") == datetime(
         2024, 3, 31, 23, 59, 59, tzinfo=timezone.utc
     )
@@ -166,7 +155,6 @@ def test_strict_72h_gate_rejects_old_rfc2822_unparseable_and_stale_url_dates() -
     assert ok5 is False
     assert reason5 == "url_date_stale"
 
-    # 6. Item 80h old (>72h) -> REJECTED
     ok6, _, _, reason6 = resolve_item_freshness_utc(
         published_at=old_iso_80h,
         created_at=fresh_iso,
@@ -177,7 +165,6 @@ def test_strict_72h_gate_rejects_old_rfc2822_unparseable_and_stale_url_dates() -
     assert ok6 is False
     assert reason6 == "published_older_than_window"
 
-    # 7. Genuine fresh RSS RFC 2822 item (6h old) -> ACCEPTED
     fresh_rfc2822 = "Fri, 04 Dec 2026 06:00:00 GMT"
     ok7, eff_dt, age_h, reason7 = resolve_item_freshness_utc(
         published_at=fresh_rfc2822,
@@ -279,13 +266,12 @@ def test_db_bridge_filters_old_rfc2822_rows_and_preserves_created_at(tmp_path) -
 
 
 def test_previral_x_ranks_high_polarity_metrics_and_convergence_over_pr_fluff() -> None:
-    """X-native scorer must promote primary technical bottlenecks with convergence and penalize PR fluff."""
+    """Breakthrough scorer must promote primary technical bottlenecks with convergence and reject PR fluff."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_4h = (now - timedelta(hours=4)).isoformat()
     fresh_6h = (now - timedelta(hours=6)).isoformat()
     old_10d = (now - timedelta(days=10)).isoformat()
 
-    # Two independent bots converging on the same fresh bottleneck (high pre-viral signal)
     conv_hw = _make_item(
         1,
         bot_name="ai_hardware",
@@ -308,7 +294,6 @@ def test_previral_x_ranks_high_polarity_metrics_and_convergence_over_pr_fluff() 
         created_at=fresh_6h,
         rel=8.9,
     )
-    # Corporate PR fluff on mainstream press (same relevance band, but low X virality)
     pr_fluff = _make_item(
         3,
         bot_name="frontier_deeptech",
@@ -325,7 +310,6 @@ def test_previral_x_ranks_high_polarity_metrics_and_convergence_over_pr_fluff() 
         why="Companies will host a fireside chat and panel discussion next quarter.",
         thesis="Ecosystem collaboration.",
     )
-    # Stale RFC 2822 item that must NEVER enter Track 2B picks
     stale_rss = _make_item(
         4,
         bot_name="ai_hardware",
@@ -337,7 +321,6 @@ def test_previral_x_ranks_high_polarity_metrics_and_convergence_over_pr_fluff() 
         created_at=fresh_4h,
         rel=9.8,
     )
-    # Archive baseline item (>72h) used only for novelty reference
     archive_old = _make_item(
         5,
         bot_name="frontier_deeptech",
@@ -361,7 +344,7 @@ def test_previral_x_ranks_high_polarity_metrics_and_convergence_over_pr_fluff() 
     assert "https://semiengineering.com/stale-2024-hbm" not in picked_urls
     assert "https://example.com/old-smr-10d" not in picked_urls
     assert "https://techcrunch.com/nvidia-announces-partnership-webinar" not in picked_urls
-    assert len(picks) == 1  # conv_hw and conv_sw deduplicated into 1 distinct pick with 2x convergence
+    assert len(picks) == 1
     top = picks[0]
     assert top["convergence_count"] == 2
     assert "$TSM" in top["target_cashtags"]
@@ -370,6 +353,61 @@ def test_previral_x_ranks_high_polarity_metrics_and_convergence_over_pr_fluff() 
     assert top["quant_previral_score"] >= 65.0
     assert top["x_signal_breakdown"]["convergence"] >= 5.0
     assert "Interposer warpage caps" in top["why_it_matters"]
+
+
+def test_discovery_scorer_ranks_non_ticker_lab_breakthrough_above_ticker_corporate_news() -> None:
+    """A foundational lab breakthrough with zero stock tickers must decisively outrank
+    a newer ticker-stuffed corporate news item without hard technical evidence."""
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_24h = (now - timedelta(hours=24)).isoformat()
+    fresh_3h = (now - timedelta(hours=3)).isoformat()
+
+    lab_breakthrough = _make_item(
+        1,
+        bot_name="frontier_deeptech",
+        url="https://arxiv.org/abs/2612.04444",
+        title="Fault-Tolerant Neutral Atom Logical Qubit Surface Code Reaches 0.08% Error Rate",
+        source="arXiv / quant-ph",
+        source_type="research",
+        published_at=fresh_24h,
+        created_at=fresh_24h,
+        domain="Quantum Computing",
+        bottleneck="Physical-to-logical qubit error correction threshold ceiling",
+        tech="Transversal neutral-atom surface code decoder",
+        rel=9.5,
+        why="Experimental verification achieves 0.08% logical error per cycle across 48 qubits.",
+        thesis="Breaks below the fault-tolerant error correction threshold.",
+    )
+    ticker_corporate = _make_item(
+        2,
+        bot_name="ai_hardware",
+        url="https://techcrunch.com/nvidia-tsmc-amd-roadmap-recap",
+        title="NVIDIA, TSMC, and AMD Discuss Annual Data Center Ecosystem Outlook",
+        source="TechCrunch",
+        source_type="rss",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        domain="Industry News",
+        bottleneck="",
+        tech="Annual roadmap",
+        rel=8.0,
+        why="Executives shared commentary on enterprise AI adoption trends.",
+        thesis="Hyperscaler infrastructure continues expanding.",
+    )
+
+    picks = select_previral_standalone_picks(
+        db_items=[lab_breakthrough, ticker_corporate],
+        llm_client=None,
+        lookback_hours=72,
+        min_relevance=7.5,
+        max_picks=2,
+        now_utc=now,
+    )
+
+    assert len(picks) >= 1
+    assert picks[0]["url"] == "https://arxiv.org/abs/2612.04444"
+    assert picks[0]["quant_previral_score"] >= 65.0
+    assert "https://techcrunch.com/nvidia-tsmc-amd-roadmap-recap" not in [p["url"] for p in picks]
 
 
 def test_previral_cooldown_rotates_to_unseen_fresh_items_across_runs(tmp_path) -> None:
@@ -405,7 +443,6 @@ def test_previral_cooldown_rotates_to_unseen_fresh_items_across_runs(tmp_path) -
         why="Separating prefill and decode raises tokens/s per NVIDIA GPU by 42%.",
     )
 
-    # Run 1 (max_picks=1) selects highest scoring item_a and records it in previral_history
     picks_run1 = select_previral_standalone_picks(
         db_items=[item_a, item_b],
         max_picks=1,
@@ -416,7 +453,6 @@ def test_previral_cooldown_rotates_to_unseen_fresh_items_across_runs(tmp_path) -
     assert len(picks_run1) == 1
     first_url = picks_run1[0]["url"]
 
-    # Run 2 (30 minutes later): item_a is in cooldown -> rotates cleanly to unseen item_b
     picks_run2 = select_previral_standalone_picks(
         db_items=[item_a, item_b],
         max_picks=1,
@@ -429,7 +465,7 @@ def test_previral_cooldown_rotates_to_unseen_fresh_items_across_runs(tmp_path) -
 
 
 def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
-    """LLM Track 2B prompt receives full context + telemetry, blends 60/40, and omits tweet copy."""
+    """LLM Track 2B prompt receives full context + discovery rubric, blends 60/40, and omits tweet copy."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_5h = (now - timedelta(hours=5)).isoformat()
     captured_prompts: list[str] = []
@@ -474,7 +510,7 @@ def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
 
     class FakeSession:
         def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
-            captured_prompts.append(json["messages"][1]["content"])
+            captured_prompts.append(json["messages"][0]["content"] + "\n" + json["messages"][1]["content"])
             content = json_dumps_pick()
             return _DummyResponse(200, {"choices": [{"message": {"content": content}}]})
 
@@ -486,7 +522,7 @@ def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
                         "composite_id": "ai_hardware:10",
                         "x_virality_score": 90,
                         "target_cashtags": ["$ASML", "$TSM"],
-                        "virality_drivers": ["22% 1.4nm yield hit", "High-NA pellicle debate"],
+                        "virality_drivers": ["22% 1.4nm yield hit", "High-NA pellicle limit"],
                     }
                 ]
             }
@@ -517,6 +553,8 @@ def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
     assert p["blended_previral_score"] == round(0.60 * 90.0 + 0.40 * p["quant_previral_score"], 1)
     assert captured_prompts and "Age: 5.0h" in captured_prompts[0] and "$ASML" in captured_prompts[0]
     assert "Domain:" in captured_prompts[0] and "Thesis:" in captured_prompts[0]
+    assert "Technical & Physical Impact" in captured_prompts[0]
+    assert "Phoenix" not in captured_prompts[0]
     for removed in ("x_hook", "sniper_reply_angle", "visual_idea", "first_30m_playbook", "x_archetype", "recommended_format"):
         assert removed not in captured_prompts[0]
         assert removed not in p
