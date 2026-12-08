@@ -10,7 +10,7 @@ from typing import Any
 from src.db_bridge import load_bot_db_items
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, SourceDBConfig
-from src.previral_x import select_previral_standalone_picks
+from src.previral_x import _extract_entities_and_cashtags, select_previral_standalone_picks
 from src.state_store import StateStore
 from src.time_utils import (
     extract_url_date_upper_bound_utc,
@@ -495,6 +495,36 @@ def test_previral_substance_gate_blocks_pr_fluff_dollars_and_allows_non_numeric_
     assert p["x_signal_breakdown"]["x_liquidity_bridge"] >= 7.0
     assert p["x_signal_breakdown"]["pr_fluff_penalty"] == 0.0
     assert p["quant_previral_score"] >= 55.0
+
+
+def test_entity_cashtags_avoid_robotics_arm_amperage_and_meta_learning_false_positives() -> None:
+    """Robotics 'arm', electrical '18A', 'meta-learning', and satellite 'constellation' must NOT
+    emit false $ARM/$INTC/$META/$CEG cashtags, while true semiconductor/company mentions still match."""
+    _, tags_humanoid = _extract_entities_and_cashtags(
+        "learning natural humanoid locomotion and bimanual robotic arm manipulation with 18a peak actuator current"
+    )
+    assert "$ARM" not in tags_humanoid
+    assert "$INTC" not in tags_humanoid
+
+    _, tags_meta_sci = _extract_entities_and_cashtags(
+        "meta-learning meta-analysis of optical metasurface satellite constellation routing"
+    )
+    assert "$META" not in tags_meta_sci
+    assert "$CEG" not in tags_meta_sci
+
+    _, tags_real_silicon = _extract_entities_and_cashtags(
+        "arm neoverse server cpu cores challenge intel 18a and tsmc a16 nodes while meta trains llama on nvidia"
+    )
+    assert "$ARM" in tags_real_silicon
+    assert "$INTC" in tags_real_silicon
+    assert "$TSM" in tags_real_silicon
+    assert "$META" in tags_real_silicon
+    assert "$NVDA" in tags_real_silicon
+
+    _, tags_arm_ctx = _extract_entities_and_cashtags(
+        "custom arm cpu architecture cuts hyperscaler server power by 28%"
+    )
+    assert "$ARM" in tags_arm_ctx
 
 
 def test_previral_cooldown_rotates_to_unseen_fresh_items_across_runs(tmp_path) -> None:
