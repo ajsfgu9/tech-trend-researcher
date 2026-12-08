@@ -1,6 +1,7 @@
 """Unit tests for dependence-discounted Empirical-Bayes evidence confidence, continuous
-Information-Gain Match Utility, full-corpus on-the-fly topic/cluster MMR (zero publisher bias
-or pool truncation), exact artifact linking, and non-restrictive breakout preservation."""
+Information-Gain Match Utility, full-corpus on-the-fly topic/cluster MMR (zero publisher bias,
+pool truncation, or hard cluster bans), Empirical-Bayes cluster precision discounting, exact
+artifact linking, and non-restrictive breakout preservation."""
 
 from __future__ import annotations
 
@@ -200,7 +201,6 @@ def test_dependence_discounted_noisy_or_handles_duplicates_syndication_and_same_
     now_iso = now.isoformat()
     pub_iso = (now - timedelta(hours=2)).isoformat()
 
-    # 1. Same-platform duplicated / syndicated copies (3 copies of same paper/headline on HN)
     dup_signals = [
         ExternalSignal(
             signal_id="hn_dup_1",
@@ -212,7 +212,7 @@ def test_dependence_discounted_noisy_or_handles_duplicates_syndication_and_same_
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
             score=25.0,
-            comments=0.0,  # E = 25, prior = 25 -> c = 0.50
+            comments=0.0,
             age_hours=2.0,
         ),
         ExternalSignal(
@@ -249,11 +249,9 @@ def test_dependence_discounted_noisy_or_handles_duplicates_syndication_and_same_
         top_n=10,
     )
     assert len(dup_clusters) == 1
-    # All 3 copies on the same platform collapse to N_eff = 1.0 and C = 0.50 (NOT 1 - 0.5^3 = 0.875)
     assert dup_clusters[0].effective_evidence_count == 1.0
     assert abs(dup_clusters[0].evidence_confidence - 0.50) < 0.01
 
-    # 2. Same underlying paper appearing across 2 different platforms (HN + HF Daily Papers)
     same_paper_cross = [
         ExternalSignal(
             signal_id="hn_paper",
@@ -265,7 +263,7 @@ def test_dependence_discounted_noisy_or_handles_duplicates_syndication_and_same_
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
             score=25.0,
-            comments=0.0,  # c = 0.50 (small-platform prior 25)
+            comments=0.0,
             age_hours=2.0,
         ),
         ExternalSignal(
@@ -278,7 +276,7 @@ def test_dependence_discounted_noisy_or_handles_duplicates_syndication_and_same_
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
             score=25.0,
-            comments=0.0,  # c = 0.50
+            comments=0.0,
             age_hours=2.0,
         ),
     ]
@@ -289,11 +287,9 @@ def test_dependence_discounted_noisy_or_handles_duplicates_syndication_and_same_
         top_n=10,
     )
     assert len(mirror_clusters) == 1
-    # 1 + 0.45 = 1.45 effective evidence; C = 1 - 0.5^1.45 ≈ 0.634 (above 0.50, below independent 0.75)
     assert mirror_clusters[0].effective_evidence_count == 1.45
     assert 0.60 < mirror_clusters[0].evidence_confidence < 0.67
 
-    # 3. Two genuinely independent stories on 2 platforms with identical engagement (c = 0.50 each)
     indep_cross = [
         ExternalSignal(
             signal_id="hn_blog",
@@ -305,7 +301,7 @@ def test_dependence_discounted_noisy_or_handles_duplicates_syndication_and_same_
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
             score=25.0,
-            comments=0.0,  # c = 0.50
+            comments=0.0,
             age_hours=2.0,
         ),
         ExternalSignal(
@@ -318,7 +314,7 @@ def test_dependence_discounted_noisy_or_handles_duplicates_syndication_and_same_
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
             score=25.0,
-            comments=0.0,  # c = 0.50
+            comments=0.0,
             age_hours=2.0,
         ),
     ]
@@ -437,8 +433,10 @@ def test_utility_sinks_weak_show_hn_self_echo_but_preserves_mid_and_mega_exclusi
     assert matches[0]["match_utility_score"] > mega_match["match_utility_score"] > mid_match["match_utility_score"]
 
 
-def test_online_mmr_diversifies_same_cluster_and_ignores_llm_rejected_false_positives() -> None:
-    """MMR demotes redundant same-cluster/same-topic items and ignores LLM-rejected false positives."""
+def test_online_mmr_diversifies_same_cluster_and_smoothly_yields_on_llm_rejection() -> None:
+    """After an LLM rejection on cluster A, Empirical-Bayes cluster precision yields to
+    unrejected cluster B first, then loops back to verify and accept the remaining valid
+    items on cluster A without permanently banning them."""
     clusters = [
         _make_cluster(
             cid="ext_a",
@@ -524,7 +522,194 @@ def test_online_mmr_diversifies_same_cluster_and_ignores_llm_rejected_false_posi
     )
 
     ordered_ids = [m["db_item_id"] for m in res["matched_database_items"]]
-    assert ordered_ids == [2, 4, 3]
+    assert ordered_ids == [4, 2, 3]
+
+
+def test_empirical_bayes_cluster_precision_prevents_hub_starvation_and_recovers_hidden_match() -> None:
+    """Cap-free Empirical-Bayes cluster precision (`w_prec = (3 + A) / (3 + A + R)`):
+    1) Prevents a noisy hub cluster (`sculta`) from starving other live clusters (`cowos`).
+    2) NEVER permanently deletes remaining candidates: if a valid match sits behind 3 false
+       positives on the same cluster and LLM budget remains, it is still recovered."""
+    hub_cluster = _make_cluster(
+        cid="ext_sculta_hub",
+        title="wrong-nebula/sculta: pure-Rust 3D B-rep modeling engine for AI agents",
+        url="https://github.com/wrong-nebula/sculta",
+        platforms=["github", "hacker_news"],
+        top_terms=["sculta", "rust", "3d", "b-rep", "modeling", "agent"],
+        trend_score=95.0,
+    )
+    real_cluster = _make_cluster(
+        cid="ext_cowos_real",
+        title="TSMC CoWoS-L 3.5x reticle interposer warpage packaging yield",
+        url="https://news.ycombinator.com/item?id=99001",
+        platforms=["hacker_news"],
+        top_terms=["tsmc", "cowos-l", "interposer", "warpage", "yield"],
+        trend_score=62.0,
+    )
+
+    # 3 higher-relevance false positives on hub_cluster + 1 genuine hidden match (#4) on hub_cluster
+    # + 1 genuine match (#99) on real_cluster
+    db_items = [
+        _make_db_item(
+            i,
+            title=f"Pure-Rust sculta 3D agent wrapper false positive #{i}",
+            url=f"https://example.com/fake-sculta-{i}",
+            source="Tech Blog",
+            tech="sculta rust 3d b-rep modeling",
+            bottleneck="agent modeling",
+            rel=9.8 - 0.1 * i,
+        )
+        for i in range(1, 4)
+    ]
+    db_items.append(
+        _make_db_item(
+            4,
+            title="Headless Pure-Rust B-Rep CAD Kernel for sculta 3D Modeling Benchmark",
+            url="https://example.com/real-sculta-cad-kernel",
+            source="Systems Engineering",
+            tech="sculta rust 3d b-rep modeling",
+            bottleneck="3D B-rep CAD kernel precision",
+            rel=8.4,
+        )
+    )
+    db_items.append(
+        _make_db_item(
+            99,
+            title="Finite-Element Analysis of TSMC CoWoS-L 3.5x Reticle Interposer Warpage Yield",
+            url="https://semiengineering.com/cowos-l-real-match",
+            source="Semiconductor Engineering",
+            tech="TSMC CoWoS-L 3.5x reticle interposer",
+            bottleneck="CoWoS-L interposer warpage yield",
+            rel=8.8,
+        )
+    )
+
+    check_order: list[str] = []
+
+    class PrecisionTestLLMSession:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+            prompt = json["messages"][1]["content"]
+            if "false positive" in prompt.lower():
+                check_order.append("hub_reject")
+                payload = {
+                    "is_true_match": False,
+                    "match_type": "none",
+                    "rationale": "Generic agent overlap with 3D modeling engine.",
+                }
+            elif "real-sculta" in prompt.lower() or "cad kernel" in prompt.lower():
+                check_order.append("hub_real_accept")
+                payload = {
+                    "is_true_match": True,
+                    "match_type": "direct",
+                    "rationale": "Genuine B-rep 3D CAD kernel benchmark for sculta.",
+                }
+            else:
+                check_order.append("cowos_accept")
+                payload = {
+                    "is_true_match": True,
+                    "match_type": "direct",
+                    "rationale": "Direct CoWoS-L warpage match.",
+                }
+            return _DummyResponse(200, {"choices": [{"message": {"content": json.dumps(payload)}}]})
+
+    llm = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=PrecisionTestLLMSession(),
+        max_retries=1,
+    )
+
+    res = match_db_items_to_external_trends(
+        external_trends=[hub_cluster, real_cluster],
+        db_items=db_items,
+        embedding_engine=None,
+        llm_client=llm,
+        max_llm_verifications=6,
+        max_matches=6,
+        min_match_utility=32.0,
+    )
+
+    cowos_pos = check_order.index("cowos_accept")
+    assert cowos_pos <= 2
+    assert "hub_real_accept" in check_order
+    assert res["has_viral_db_matches"] == "YES"
+    assert [m["db_item_id"] for m in res["matched_database_items"]] == [99, 4]
+
+
+def test_dense_generic_term_overlap_and_fit_first_pairing_prevents_hub_hijacking() -> None:
+    """In dense mode:
+    1) Sharing only generic terms ('agent', 'model', 'engine') at 0.62 cosine is blocked before LLM.
+    2) When a DB item clears the dense threshold on BOTH clusters (0.70 cosine to trend=92 hub
+       AND 0.89 cosine to trend=55 vLLM cluster), fit-anchored pairing selects vLLM rather than
+       letting the high-trend_score hub hijack the DB item."""
+    hub_cluster = _make_cluster(
+        cid="ext_hub_92",
+        title="sculta: pure-Rust 3D modeling engine for AI agents",
+        url="https://github.com/wrong-nebula/sculta",
+        platforms=["github", "hacker_news"],
+        top_terms=["sculta", "rust", "3d", "modeling", "agent", "engine"],
+        trend_score=92.0,
+    )
+    hub_cluster.centroid_embedding = [1.0, 0.0, 0.0]
+    hub_cluster.centroid_backend = "fake-3d"
+
+    vllm_cluster = _make_cluster(
+        cid="ext_vllm_55",
+        title="vLLM speculative decoding cuts MoE serving latency",
+        url="https://github.com/vllm-project/vllm",
+        platforms=["github"],
+        top_terms=["vllm", "speculative", "decoding", "moe", "latency"],
+        trend_score=55.0,
+    )
+    # Unit vector with dot(vllm, hub) = 0.30 so a candidate can simultaneously have
+    # dot(v, hub) = 0.70 (>= 0.68 zero-overlap gate!) and dot(v, vllm) = 0.891.
+    vllm_cluster.centroid_embedding = [0.30, float(np.sqrt(1.0 - 0.30 ** 2)), 0.0]
+    vllm_cluster.centroid_backend = "fake-3d"
+
+    generic_overlap_item = _make_db_item(
+        1,
+        title="Autonomous AI agent inference model engine optimizer",
+        url="https://arxiv.org/abs/2612.10001",
+        source="arXiv / cs.AI",
+        tech="agent model engine",
+        bottleneck="agent scheduling",
+        rel=9.5,
+    )
+    vllm_item = _make_db_item(
+        2,
+        title="vLLM speculative decoding drafts cut MoE latency 35%",
+        url="https://arxiv.org/abs/2612.10002",
+        source="arXiv / cs.LG",
+        tech="vLLM speculative decoding",
+        bottleneck="MoE decode latency",
+        rel=8.4,
+    )
+
+    class HubSimEmbedder:
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            vecs = []
+            for txt in texts:
+                low = txt.lower()
+                if "speculative" in low:
+                    # Exact unit vector: dot(v, hub) = 0.70 >= 0.68; dot(v, vllm) = 0.891
+                    vecs.append([0.70, float(np.sqrt(1.0 - 0.70 ** 2)), 0.0])
+                else:
+                    # 0.62 cosine to hub, 0.186 to vllm
+                    vecs.append([0.62, 0.0, float(np.sqrt(1.0 - 0.62 ** 2))])
+            return np.asarray(vecs, dtype=np.float32), "fake-3d"
+
+    res = match_db_items_to_external_trends(
+        external_trends=[hub_cluster, vllm_cluster],
+        db_items=[generic_overlap_item, vllm_item],
+        embedding_engine=HubSimEmbedder(),  # type: ignore[arg-type]
+        llm_client=None,
+        dense_match_threshold=0.58,
+        min_match_utility=32.0,
+    )
+
+    matches = res["matched_database_items"]
+    assert [m["db_item_id"] for m in matches] == [2]
+    assert matches[0]["matched_cluster_id"] == "ext_vllm_55"
 
 
 def test_full_corpus_mmr_has_zero_publisher_bias_across_distinct_breakouts_and_calibrates_paper_mirror() -> None:
@@ -803,7 +988,7 @@ def test_track2a_deduplicates_cross_bot_arxiv_variants_keeping_highest_utility()
 
 def test_dense_zero_overlap_drift_guard_blocks_unrelated_physics_paper() -> None:
     """In dense mode, a 0.56-cosine unrelated pair with zero shared tokens must be filtered
-    before reaching LLM verification, while a true conceptual match (>=0.64) still passes."""
+    before reaching LLM verification, while a true conceptual match (>=0.68) still passes."""
     cluster = _make_cluster(
         cid="ext_local_llm",
         title="Local models are good enough now",

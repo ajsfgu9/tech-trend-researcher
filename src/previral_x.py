@@ -28,7 +28,9 @@ upstream bot DB items that are also primed to travel on X/Twitter (for downstrea
    - Substance-Gated X Liquidity Bridge (0-10): rewards ties to high-liquidity X tickers
      and flagship ecosystems ($NVDA, $TSM, $ASML, OpenAI, etc.) ONLY when backed by real
      engineering metrics, technical mechanisms, or empirical artifacts with zero PR fluff
-     (capped at 2.0 for corporate PR or pure financial dollar announcements).
+     (capped at 2.0 for corporate PR or pure financial dollar announcements), using
+     context-aware entity extraction so robotics "arm", electrical "18A", "meta-learning",
+     and satellite "constellation" do not produce false cashtag hits.
    - X-Aligned Freshness Decay (0-12, H = 24h) matching X's 48h For-You cutoff +
      Macro Wave Adjacency (+4 / -4) + Strict PR-Fluff Guard (up to -22, protecting
      against Phoenix `not_interested` = -55.72 and `mute` = -58.8) + SQLite Cooldown Rotation.
@@ -65,7 +67,9 @@ from src.trend_detector import _artifact_key
 
 log = logging.getLogger(__name__)
 
-# High-liquidity X entities mapped to ticker labels for out-of-network X reach
+# High-liquidity X entities mapped to ticker labels for out-of-network X reach.
+# Ambiguous bare words (`arm`, `18a`, `a16`, `constellation`) use explicit silicon/company forms
+# or contextual regexes so robotics arms, electrical currents, and satellite constellations never false-trigger.
 ENTITY_TO_CASHTAG: dict[str, str] = {
     "nvidia": "$NVDA",
     "blackwell": "$NVDA",
@@ -73,10 +77,10 @@ ENTITY_TO_CASHTAG: dict[str, str] = {
     "cuda": "$NVDA",
     "nvlink": "$NVDA",
     "tsmc": "$TSM",
+    "tsmc a16": "$TSM",
     "cowos": "$TSM",
     "cowos-l": "$TSM",
     "cowos-s": "$TSM",
-    "a16": "$TSM",
     "asml": "$ASML",
     "high-na": "$ASML",
     "euv": "$ASML",
@@ -88,7 +92,7 @@ ENTITY_TO_CASHTAG: dict[str, str] = {
     "hbm4": "$MU",
     "hbm3e": "$MU",
     "intel": "$INTC",
-    "18a": "$INTC",
+    "intel 18a": "$INTC",
     "google": "$GOOG",
     "deepmind": "$GOOG",
     "tpu": "$GOOG",
@@ -100,7 +104,13 @@ ENTITY_TO_CASHTAG: dict[str, str] = {
     "apple": "$AAPL",
     "tesla": "$TSLA",
     "optimus": "$TSLA",
-    "arm": "$ARM",
+    "arm holdings": "$ARM",
+    "arm cortex": "$ARM",
+    "arm neoverse": "$ARM",
+    "arm64": "$ARM",
+    "aarch64": "$ARM",
+    "armv9": "$ARM",
+    "armv8": "$ARM",
     "qualcomm": "$QCOM",
     "marvell": "$MRVL",
     "astera": "$ALAB",
@@ -111,10 +121,26 @@ ENTITY_TO_CASHTAG: dict[str, str] = {
     "ionq": "$IONQ",
     "rigetti": "$RGTI",
     "oklo": "$OKLO",
-    "constellation": "$CEG",
+    "constellation energy": "$CEG",
     "bloom energy": "$BE",
     "nebius": "$NBIS",
 }
+
+# Contextual Arm Holdings silicon/ISA matcher (avoids humanoid/robotic/clinical "arm")
+_ARM_SILICON_RE = re.compile(
+    r"(?:(?<![a-z0-9-])arm(?:'s|-based)?\s+(?:cpu|cpus|core|cores|soc|socs|chip|chips|isa|"
+    r"architecture|processor|processors|server|servers|silicon|foundry|license|licensing|ipo)\b"
+    r"|\b(?:cpu|soc|isa|neoverse|cortex|graviton|grace)\s+arm(?![a-z0-9-]))",
+    re.IGNORECASE,
+)
+
+# Blocks scientific/ML compound uses of "meta" (`meta-learning`, `meta analysis`, `meta-material`, etc.)
+_META_COMPANY_RE = re.compile(
+    r"(?<![a-z0-9-])meta(?:'s)?(?![a-z0-9-])(?!\s+(?:learning|analysis|analyses|heuristic|heuristics|"
+    r"model|models|surface|surfaces|material|materials|atom|atoms|data|stable|stability|"
+    r"bolic|bolism|static|stasis|cognitive|programming|language|study|studies|review|reviews)\b)",
+    re.IGNORECASE,
+)
 
 # Major private labs, foundries, and open-source frontier ecosystems with high X reach
 FLAGSHIP_PRIVATE_ENTITIES: tuple[str, ...] = (
@@ -303,7 +329,11 @@ def _extract_entities_and_cashtags(low_text: str) -> tuple[list[str], list[str]]
     seen_tag: set[str] = set()
 
     for ent, tag in ENTITY_TO_CASHTAG.items():
-        if re.search(rf"\b{re.escape(ent)}\b", low_text):
+        if ent == "meta":
+            matched = bool(_META_COMPANY_RE.search(low_text))
+        else:
+            matched = bool(re.search(rf"(?<![a-z0-9-]){re.escape(ent)}(?![a-z0-9-])", low_text))
+        if matched:
             if ent not in seen_ent:
                 seen_ent.add(ent)
                 entities.append(ent)
@@ -311,8 +341,17 @@ def _extract_entities_and_cashtags(low_text: str) -> tuple[list[str], list[str]]
                 seen_tag.add(tag)
                 cashtags.append(tag)
 
+    if "$ARM" not in seen_tag and _ARM_SILICON_RE.search(low_text):
+        seen_ent.add("arm")
+        entities.append("arm")
+        seen_tag.add("$ARM")
+        cashtags.append("$ARM")
+
     for ent in FLAGSHIP_PRIVATE_ENTITIES:
-        if re.search(rf"\b{re.escape(ent)}\b", low_text) and ent not in seen_ent:
+        if (
+            re.search(rf"(?<![a-z0-9-]){re.escape(ent)}(?![a-z0-9-])", low_text)
+            and ent not in seen_ent
+        ):
             seen_ent.add(ent)
             entities.append(ent)
 
