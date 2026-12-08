@@ -14,10 +14,9 @@ Security & reliability:
 - Trips a per-provider circuit breaker on non-retryable auth/billing errors
   (HTTP 401/402/403) so an expired API key fails fast once instead of spamming
   dozens of doomed requests every pipeline cycle.
-- Preserves full technical input context and scoring rubrics for accuracy while
-  keeping LLM output schemas lean: trend overview, match verification (with a
-  concise internal rationale for rejection logging), and pre-viral scoring only
-  (no X hook, sniper reply, visual spec, or launch playbook generation).
+- Preserves full technical input context and combined technological-significance +
+  X Phoenix qualification rubrics while keeping LLM output schemas lean (no tweet
+  drafting inside this repo; downstream publishing consumes the qualified items).
 """
 
 from __future__ import annotations
@@ -320,7 +319,7 @@ class DualLLMClient:
         return None
 
     def analyze_external_trend(self, cluster: ExternalTrendCluster) -> dict[str, Any]:
-        """Generate a concise 1-sentence factual overview of an active external trend cluster."""
+        """Generate a concise 1-sentence factual overview of the technological development in a cluster."""
         if not self.provider_chain():
             return {
                 "mode": "deterministic",
@@ -341,9 +340,9 @@ class DualLLMClient:
             for s in cluster.signals[:6]
         )
         system_prompt = (
-            "You are a concise technical intelligence editor covering AI hardware, AI software stacks, "
-            "and frontier deep-tech. Summarize live trend clusters accurately in one brief factual sentence. "
-            "Return strict JSON only."
+            "You are a concise technical research analyst covering AI hardware, AI software stacks, "
+            "and frontier deep-tech. State the concrete technological development or engineering shift "
+            "happening in this live cluster in one brief factual sentence. Return strict JSON only."
         )
         user_prompt = (
             f"Analyze this live external trend cluster:\n"
@@ -352,7 +351,7 @@ class DualLLMClient:
             f"Top Terms: {cluster.top_terms}\n"
             f"Signals:\n{items_text}\n\n"
             'Return JSON with exact key:\n'
-            '  "summary": "1 brief factual sentence (<=120 chars) explaining what is actually happening"'
+            '  "summary": "1 brief factual sentence (<=120 chars) naming the concrete technical development"'
         )
         parsed = self.generate_json(system_prompt, user_prompt)
         if not parsed:
@@ -370,7 +369,7 @@ class DualLLMClient:
         cluster: ExternalTrendCluster,
         db_item: BotDBItem,
     ) -> dict[str, Any]:
-        """Verify direct or adjacent causal link between a DB item and a live external trend."""
+        """Verify direct or adjacent technical causal link between a DB item and a live external trend."""
         if not self.provider_chain():
             return {
                 "is_true_match": None,
@@ -386,14 +385,15 @@ class DualLLMClient:
             }
 
         system_prompt = (
-            "You are a sharp technical strategist covering AI hardware, AI software stacks, "
-            "and frontier deep-tech. Decide whether an archived bot database item genuinely "
-            "connects to a live external trend. Accept BOTH:\n"
-            "1. 'direct' matches: same technology, paper, product, company, or engineering bottleneck.\n"
-            "2. 'adjacent' matches: genuine second-order supply-chain link, competing bottleneck, or "
-            "sharp counter-angle to the live debate (e.g., live debate on GPU power limits + DB item on "
-            "two-phase liquid cooling or solid-state transformers).\n"
-            "Reject ONLY superficial keyword coincidences with no real technical or market connection.\n"
+            "You are a rigorous technical research analyst covering AI hardware, AI software stacks, "
+            "and frontier deep-tech. Decide whether an archived bot database item genuinely connects "
+            "to an important technological development in a live external trend. Accept BOTH:\n"
+            "1. 'direct' matches: same technology, paper, architecture, product, or engineering bottleneck.\n"
+            "2. 'adjacent' matches: genuine second-order supply-chain dependency, physical bottleneck, "
+            "or competing technical approach to the live development (e.g., live debate on GPU power "
+            "limits + DB item on two-phase liquid cooling or solid-state transformers).\n"
+            "Reject superficial keyword coincidences, unrelated scientific fields, and non-technical "
+            "career/hiring/politics chatter with no concrete technical link.\n"
             "Return strict JSON only. Do NOT generate tweets, hooks, replies, or visual specs."
         )
         user_prompt = (
@@ -437,15 +437,19 @@ class DualLLMClient:
         max_picks: int = 3,
         candidate_context: dict[str, dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Score strictly fresh DB items for standalone X/Twitter pre-viral breakout potential.
+        """Score strictly fresh DB items for technological breakthrough importance AND X Phoenix virality (0-100).
 
-        Calibrated to X's 2026 Phoenix (`xai-org/x-algorithm`) ranking mechanics:
-        - Reply, Quote & Mutual-Reply Polarity (0-30, models Phoenix reply/QT/mutual-follow reply multipliers)
-        - Copy-Link & DM-Share Reference Density (0-25, models Phoenix `share_via_copy_link` ~28x & `share_via_dm`)
-        - Out-of-Network X Liquidity Bridge (0-20, links niche mechanisms to $NVDA/$TSM/flagship debates)
-        - Pre-Viral Timing & Info Asymmetry (0-15, rewards primary papers/supply-chain edge over PR fluff)
-        - Native Visual & Dwell Potential (0-10, chart/table/die-shot)
-        Returns lean scores, cashtags, and brief drivers only (no tweet drafting).
+        Combines technical merit with Dec 2026 X Phoenix (`xai-org/x-algorithm` `param.rs`) distribution:
+        - Technological Breakthrough & Physical Impact (0-30): real compute/silicon/algorithmic/deep-tech step-change.
+        - Copy-Link & DM-Share Proof Density (0-25): hard metrics, benchmarks, or visualizable data driving
+          Phoenix `share_via_copy_link` (+20), `share_via_dm` (+5), and read-through dwell (+0.385 / +0.05).
+        - Substantive Reply & Quote-Tweet Polarity (0-20): engineering trade-offs and stakes driving
+          Phoenix replies (+5 / +20 mutual) and quote-tweets (+5).
+        - Out-of-Network X Ecosystem Reach (0-15): bridges real technical mechanisms to major ecosystems/tickers
+          without rewarding empty ticker name-dropping over foundational breakthroughs.
+        - Pre-Viral Timing & Anti-PR Rigor (0-10): primary research/specialist edge ahead of saturation;
+          hard-rejects corporate PR fluff that triggers `not_interested` (-55.72) or `mute` (-58.8).
+        Returns lean scores, cashtags, and concise drivers only (no tweet drafting).
         """
         if not db_items or not self.has_available_provider() or max_picks <= 0:
             return []
@@ -466,7 +470,7 @@ class DualLLMClient:
             nov_str = f"{nov}%" if isinstance(nov, (int, float)) else "n/a"
             tags = " ".join(ctx.get("target_cashtags") or []) or "-"
             adj = str(ctx.get("adjacent_external_trend") or "").strip()
-            adj_line = f"\n  Adjacent Hot Debate: {adj}" if adj else ""
+            adj_line = f"\n  Adjacent Active Wave: {adj}" if adj else ""
             lines.append(
                 f"- ID: {it.composite_id} | DB: {it.bot_name} | Age: {age_str} | "
                 f"Source: {it.source} ({it.source_type or 'rss'}) | Rel: {it.relevance_score:.1f} | "
@@ -480,25 +484,30 @@ class DualLLMClient:
         items_block = "\n".join(lines)
 
         system_prompt = (
-            "You are a ruthless X/Twitter (FinTwit + AI/Semiconductor Engineering Twitter) growth "
-            "strategist hunting PRE-VIRAL breakthroughs from private research databases BEFORE "
-            "mainstream X accounts or Hacker News catch on.\n"
-            "Score each candidate 0-100 using X's 2026 Phoenix (`xai-org/x-algorithm`) ranking mechanics:\n"
-            "1. Reply, Quote & Mutual-Reply Polarity (0-30): Will engineers/traders reply and quote-tweet "
-            "with strong takes? (Phoenix heavily weights replies, quotes, and mutual-follow replies over likes.)\n"
-            "2. Copy-Link & DM-Share Reference Density (0-25): Hard numbers, yield/latency/cost deltas, "
-            "or physical limits people copy-link (~28x a like in Phoenix) and paste into Slack/Discord/DMs.\n"
-            "3. Out-of-Network X Liquidity Bridge (0-20): Connects a niche mechanism to high-liquidity "
-            "X tickers/entities ($NVDA, $TSM, $ASML, $AMD, $AVGO, $MU, OpenAI, Anthropic, etc.).\n"
-            "4. Pre-Viral Timing & Info Asymmetry (0-15): Primary research/supply-chain edge X hasn't "
-            "digested yet. HARD REJECT corporate PR, partnerships, incremental patch notes, or stale consensus.\n"
-            "5. Native Visual & Dwell Potential (0-10): Pairs cleanly with one cropped chart, die-shot, "
-            "or 3-row table that holds dwell time.\n"
+            "You are a principal technology research scientist and X/Twitter (AI, Semiconductor & Deep-Tech) "
+            "curator selecting fresh (<72h) technological developments that are BOTH technically important "
+            "AND primed to travel organically when turned into X posts.\n"
+            "Score each candidate 0-100 across 5 pillars calibrated to technical rigor and X's Dec 2026 "
+            "Phoenix (`xai-org/x-algorithm` `param.rs`) weights:\n"
+            "1. Technological Breakthrough & Physical Impact (0-30): Prerequisite — breaks a fundamental "
+            "hardware, compute, algorithmic, energy, materials, robotics, quantum, or biomedical bottleneck, "
+            "or unlocks a step-change capability.\n"
+            "2. Copy-Link & DM-Share Proof Density (0-25): Concrete numbers, yield/latency/cost deltas, "
+            "open weights, or visualizable chart/table proof that engineers & analysts copy-link (+20 in Phoenix), "
+            "DM-share (+5), and read to the end (click/dwell).\n"
+            "3. Substantive Reply & Quote-Tweet Polarity (0-20): Real engineering trade-offs, architectural "
+            "shifts, or supply-chain stakes that spark strong replies (+5 / +20 mutual) and quote-tweets (+5).\n"
+            "4. Out-of-Network X Ecosystem Reach (0-15): Connects a real technical mechanism to major "
+            "ecosystems/tickers ($NVDA, $TSM, $ASML, $AMD, $AVGO, $MU, OpenAI, Anthropic, etc.) — do NOT "
+            "reward empty ticker name-dropping over substantive foundational breakthroughs.\n"
+            "5. Pre-Viral Timing & Anti-PR Rigor (0-10): Primary research/specialist edge ahead of mainstream "
+            "X saturation. HARD REJECT corporate PR, partnerships, awards, webinars, or incremental patch notes "
+            "that trigger X's heavy `not_interested` (-55.72) / `mute` (-58.8) penalties.\n"
             "Return strict JSON only. Do NOT write tweets, hooks, replies, or playbooks."
         )
         user_prompt = (
             f"Evaluate these {len(shortlist)} fresh (<72h) database items and select up to {max_picks} "
-            "highest-potential pre-viral picks (score >= 62; return fewer if none qualify):\n\n"
+            "most important, tweet-worthy pre-viral tech breakthroughs (score >= 62; return fewer if none qualify):\n\n"
             f"{items_block}\n\n"
             "Return JSON with exact schema:\n"
             "{\n"
@@ -507,7 +516,7 @@ class DualLLMClient:
             '      "composite_id": "exact ID from above",\n'
             '      "x_virality_score": 86,\n'
             '      "target_cashtags": ["$TSM", "$NVDA"],\n'
-            '      "virality_drivers": ["short driver 1", "short driver 2"]\n'
+            '      "virality_drivers": ["short technical/X driver 1", "short driver 2"]\n'
             "    }\n"
             "  ]\n"
             "}"

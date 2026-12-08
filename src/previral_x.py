@@ -1,47 +1,43 @@
-"""Track 2B: X/Twitter-Specific Pre-Viral Detection Engine (Phoenix-Calibrated).
+"""Track 2B: Tech Breakthrough × X/Twitter Pre-Viral Engine (Dec 2026 Phoenix-Calibrated).
 
-Replaces naive keyword addition with an X-algorithm-native, multi-signal pre-viral
-engine operating strictly on fresh (<=72h fail-closed) upstream bot DB items:
+Surfaces genuinely important technological developments from strictly fresh (<=72h fail-closed)
+upstream bot DB items that are also primed to travel on X/Twitter (for downstream tweet creation):
 
 1. Strict Fail-Closed 72h Freshness Gate (`src/time_utils.py`):
    - Parses RFC 2822 RSS dates, ISO-8601, scraped web strings, and Unix epochs.
    - Rejects stale published_at even when created_at is today, fails closed on
      unparseable timestamps, and catches stale URL dates stamped with utc_now().
 
-2. X Phoenix (`xai-org/x-algorithm`) Expected Engagement Model (0-42 pts):
-   - Reply, Quote & Mutual-Reply Polarity (0-16): models X Phoenix's heavy reply,
-     quote-tweet, and mutual-follow reply multipliers (trade-offs, bottlenecks,
-     yield cliffs, vs/replaces, margin shifts).
-   - Copy-Link / DM-Share Reference Density (0-14): models X Phoenix's top-weighted
-     `share_via_copy_link` (~28x a like) and `share_via_dm` + dwell-time signals
-     (hard quantitative deltas, ratios, physical/latency/cost units, visual charts).
-   - Out-of-Network X Liquidity Bridge (0-12): maps deep-tech mechanisms onto
-     high-liquidity X cashtags & communities ($NVDA, $TSM, $ASML, OpenAI, etc.).
-   - Negative-Feedback / PR-Fluff Guard (up to -18): penalizes corporate PR fluff
-     that triggers X's `not_interested` / mute / scroll-past suppression.
+2. Tech Discovery × X Phoenix Quantitative Score (0-100 pts, calibrated to Dec 2026
+   `xai-org/x-algorithm` `home-mixer/params/param.rs` weights):
+   - Technical Mechanism & Reply/Quote Polarity (0-18): real physical, silicon,
+     algorithmic, quantum, energy, or biomedical bottlenecks and concrete trade-offs
+     driving Phoenix replies (+5 / +20 mutual) and quote-tweets (+5), without social clickbait.
+   - Empirical Proof & Copy-Link / DM-Share Density (0-16): hard quantitative deltas
+     (nm, pJ/bit, TB/s, tok/s, GW/MW, %, x, qubits, Phase 1/2/3) + experimental/visual
+     rigor driving Phoenix's top-weighted `share_via_copy_link` (+20), `share_via_dm` (+5),
+     and click/read-through dwell (+0.385 / +0.05).
+   - Upstream Domain-Bot Technical Conviction (0-16): anchors ranking in full-article
+     technical grading from the 3 specialized upstream bots.
+   - Independent Multi-Source / Cross-Bot Convergence (0-10): detects when >=2
+     independent sources or upstream bots converge on the same fresh development (<72h).
+   - Corpus Novelty vs. 14-Day Archive (0-9): elevates genuine breakthroughs over
+     repetitive coverage echoing last week's archive.
+   - Primary Research & Specialist Source Asymmetry (0-9): rewards primary papers/releases
+     and specialist trade press ahead of mainstream X saturation.
+   - Substance-Gated X Liquidity Bridge (0-10): rewards ties to high-liquidity X tickers
+     and flagship ecosystems ($NVDA, $TSM, $ASML, OpenAI, etc.) ONLY when backed by real
+     engineering metrics, technical mechanisms, or empirical artifacts with zero PR fluff
+     (capped at 2.0 for corporate PR or pure financial dollar announcements).
+   - X-Aligned Freshness Decay (0-12, H = 24h) matching X's 48h For-You cutoff +
+     Macro Wave Adjacency (+4 / -4) + Strict PR-Fluff Guard (up to -22, protecting
+     against Phoenix `not_interested` = -55.72 and `mute` = -58.8) + SQLite Cooldown Rotation.
 
-3. Quantitative Pre-Viral Alpha Signals (0-30 pts, zero extra external API calls):
-   - Source Information Asymmetry (0-9): rewards primary engineering/preprints/releases
-     and specialist trade press over already-public aggregators or mainstream tech media.
-   - Multi-Source / Cross-Bot Convergence (0-8): detects when >=2 independent sources
-     or upstream bots converge on the same fresh bottleneck within 72h BEFORE HN/GitHub.
-   - Corpus Surprise / Novelty vs. 14-Day Archive (0-7): rewards genuine breakthroughs
-     over repetitive coverage echoing last week's DB archive.
-   - Macro X-Wave Adjacency (0-6, or -4 if saturated): rewards fresh DB items sitting
-     in the Goldilocks adjacency band of a hot Output 1 debate while penalizing topics
-     already saturated externally.
-
-4. Steep X-Native Freshness Decay (0-18 pts) + Cooldown Rotation (`StateStore`):
-   - Continuous exponential half-life decay (H = 24h) aligned with X's 48h For-You
-     age filter across the strict 72h refresh window.
-   - Rotates out items already surfaced within `cooldown_hours` whenever unseen fresh
-     candidates exist, with graceful fallback if all fresh candidates were surfaced.
-
-5. Lean X-Native LLM Scoring & Blending:
-   - Passes quantitative telemetry (age, convergence, novelty, cashtags, adjacent
-     live trend) into `DualLLMClient.score_previral_db_items()` and ranks final picks
-     by `blended_previral_score = 0.60 * llm_score + 0.40 * quant_score`, returning
-     only scores, cashtags, and concise item overviews without drafting tweet copy.
+3. Pure-Merit Topic-Deduplicated Shortlist & Lean Discovery × X LLM Blending:
+   - Deduplicates near-identical fresh items across bots (including artifact URL variants),
+     selects top 15 strictly on merit (no artificial per-bot quotas), passes full technical
+     context + telemetry into `DualLLMClient.score_previral_db_items()`, and ranks final
+     picks by `blended_previral_score = 0.60 * llm_score + 0.40 * quant_score`.
 """
 
 from __future__ import annotations
@@ -55,6 +51,7 @@ from typing import Any
 
 import numpy as np
 
+from src.external_collectors import canonicalize_url
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, ExternalTrendCluster, PreViralPick
 from src.similarity import (
@@ -64,10 +61,11 @@ from src.similarity import (
 )
 from src.state_store import StateStore
 from src.time_utils import parse_timestamp_utc, resolve_item_freshness_utc
+from src.trend_detector import _artifact_key
 
 log = logging.getLogger(__name__)
 
-# High-liquidity X entities mapped to X cashtags / liquidity anchors
+# High-liquidity X entities mapped to ticker labels for out-of-network X reach
 ENTITY_TO_CASHTAG: dict[str, str] = {
     "nvidia": "$NVDA",
     "blackwell": "$NVDA",
@@ -118,7 +116,7 @@ ENTITY_TO_CASHTAG: dict[str, str] = {
     "nebius": "$NBIS",
 }
 
-# Non-ticker flagship X ecosystems that still command massive out-of-network X reach
+# Major private labs, foundries, and open-source frontier ecosystems with high X reach
 FLAGSHIP_PRIVATE_ENTITIES: tuple[str, ...] = (
     "openai",
     "anthropic",
@@ -148,45 +146,50 @@ FLAGSHIP_PRIVATE_ENTITIES: tuple[str, ...] = (
     "crispr",
 )
 
-# High-value quantitative deltas & engineering units (excludes bare calendar years)
+# High-value quantitative metrics & physical/engineering units (excludes bare calendar years & "10k attendees")
 QUANT_BENCHMARK_RE = re.compile(
     r"(?:"
     r"\$\d+(?:\.\d+)?\s*(?:[bmk]\b|billion\b|million\b|trillion\b|/[a-z]+)"
     r"|\b\d+(?:\.\d+)?\s*(?:%"
     r"|x\b|nm\b|um\b|mm\b|gb\b|tb\b|pb\b|gb/s\b|tb/s\b|gbps\b|tbps\b"
-    r"|mw\b|gw\b|kw\b|w\b|kv\b|pj/bit\b|ms\b|us\b|ns\b"
-    r"|tflops\b|pflops\b|tops\b|ghz\b|mhz\b|tok/s\b|tokens/s\b|fps\b"
+    r"|mw\b|gw\b|kw\b|w\b|kv\b|pj/bit\b|ms\b|us\b|ns\b|kelvin\b|mk\b|ghz\b|mhz\b"
+    r"|tflops\b|pflops\b|tops\b|tok/s\b|tokens/s\b|fps\b"
     r"|qubits?\b|reticles?\b|layers?\b|billion\b|million\b)"
+    r"|\b\d+(?:\.\d+)?(?-i:\s+K\b)"
     r"|\bphase\s*[123]\b"
     r")",
     re.IGNORECASE,
 )
 
-# Debate & reply/quote polarity triggers (models X Phoenix reply/quote/mutual-reply weights)
-REPLY_POLARITY_RE = re.compile(
+# Technical bottlenecks, capability leaps & substantive trade-offs driving X replies/quotes (no PR fluff verbs)
+TECH_MECHANISM_RE = re.compile(
     r"\b(?:"
-    r"bottleneck|warpage|yield|cliff|shortage|ceiling|limit|limits|scrap|defect"
-    r"|vs\.?|versus|replaces?|obsoletes?|beats?|outperforms?|surpass(?:es)?|kills?"
-    r"|cheaper|faster|cuts?|halves?|doubles?|triples?|slashe?s|shrinks?"
-    r"|latency|thermal|power wall|memory wall|bandwidth|margin|capex|squeeze"
-    r"|ban|tariff|export control|sanction|disaggregated|collapse|failure|delay"
-    r"|myth|wrong|misconception|overhyped|underrated|contrarian|trade-?off|breakthrough"
+    r"bottleneck|warpage|yield|cliff|shortage|ceiling|limit|limits|defect|stochastic"
+    r"|vs\.?|versus|replaces?|obsoletes?|beats?|outperforms?|surpass(?:es)?"
+    r"|cheaper|faster|cuts?|halves?|doubles?|triples?|slashe?s"
+    r"|latency|thermal|power wall|memory wall|bandwidth|interconnect|disaggregated|margin|capex|squeeze"
+    r"|fault-?tolerant|error correction|logical qubit|surface code|coherence"
+    r"|co-?packaged optics|silicon photonics|glass core|hybrid bonding|backside power"
+    r"|solid-?state|superconduct(?:ing|or)|fusion|plasma|cryogenic|tape-?out"
+    r"|gene editing|prime editing|clinical efficacy|protein folding|molecular"
+    r"|ban|tariff|export control|supply constraint|delay|failure|trade-?off"
     r")\b",
     re.IGNORECASE,
 )
 
-# Copy-link / DM-share & visual-dwell structure markers (models Phoenix copy-link + dwell weights)
-SHARE_VISUAL_RE = re.compile(
+# Empirical proof, measurement, and visualizable artifact markers (copy-link, DM-share & dwell drivers)
+EMPIRICAL_RIGOR_RE = re.compile(
     r"\b(?:"
-    r"benchmark|benchmarks|architecture|ablation|comparison|table|curve|pareto"
-    r"|scaling|die|interposer|substrate|breakdown|spec|specs|unit economics"
-    r"|latency|throughput|roofline|kernel|quantization|fp4|fp8|int4|kv-?cache"
-    r"|error correction|surface code|clinical trial|efficacy|stability"
+    r"benchmark|benchmarks|architecture|ablation|comparison|table|curve|pareto|roofline"
+    r"|scaling|die|interposer|substrate|wafer|fab|lithography|packaging|silicon|breakdown|unit economics"
+    r"|throughput|kernel|quantization|fp4|fp8|int4|kv-?cache|open-?source|open-?weight"
+    r"|weights|codebase|compiler|simulation|finite-?element|experimental|prototype"
+    r"|clinical trial|in vivo|in vitro|efficacy|stability|proof|theorem|verified|verification"
     r")\b",
     re.IGNORECASE,
 )
 
-# Corporate PR fluff patterns that trigger X's `not_interested` / scroll-past penalty
+# Corporate PR fluff patterns that trigger X's `not_interested` (-55.72) / `mute` (-58.8) suppression
 PR_FLUFF_RE = re.compile(
     r"\b(?:"
     r"announces partnership|strategic partnership|joins board|board of directors"
@@ -250,7 +253,7 @@ MAINSTREAM_SATURATED_SOURCES: tuple[str, ...] = (
     "gizmodo",
 )
 
-# Already-public social/aggregator feeds (lower pre-HN asymmetry, softly calibrated rather than banned)
+# Already-public social/aggregator feeds (lower pre-viral edge, softly calibrated rather than banned)
 AGGREGATOR_PUBLIC_SOURCES: tuple[str, ...] = (
     "hacker news",
     "hackernews",
@@ -274,7 +277,7 @@ class _FreshCandidate:
     cashtags: list[str] = field(default_factory=list)
     entities: list[str] = field(default_factory=list)
     metrics: list[str] = field(default_factory=list)
-    polarity_hits: list[str] = field(default_factory=list)
+    mechanism_hits: list[str] = field(default_factory=list)
     convergence_count: int = 1
     convergence_bots: int = 1
     corpus_novelty: float = 0.75
@@ -283,6 +286,14 @@ class _FreshCandidate:
     breakdown: dict[str, float] = field(default_factory=dict)
     surface_count: int = 0
     in_cooldown: bool = False
+
+
+def _url_dedup_key(url: str) -> str:
+    """Canonical artifact key for cross-track exclusion, cross-bot dedup, and cooldown lookups."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    return _artifact_key(raw) or canonicalize_url(raw) or raw
 
 
 def _extract_entities_and_cashtags(low_text: str) -> tuple[list[str], list[str]]:
@@ -419,43 +430,30 @@ def _score_candidate(
     low = text.lower()
     drivers: list[str] = []
 
-    # --- 1. X Phoenix Expected Engagement Utility (0-42 pts) ---
-    polarity_hits = list(dict.fromkeys(m.lower() for m in REPLY_POLARITY_RE.findall(text)))
+    # --- 1. Technical Mechanism & Reply/Quote Polarity (0-18 pts) ---
+    mech_hits = list(dict.fromkeys(m.lower() for m in TECH_MECHANISM_RE.findall(text)))
     bottleneck_depth = 3.0 if len(item.bottleneck_addressed.strip()) >= 24 else 0.0
-    reply_pts = min(16.0, (5.5 + 3.0 * (len(polarity_hits) - 1) if polarity_hits else 0.0) + bottleneck_depth)
-    if polarity_hits:
-        drivers.append(f"Reply/QT polarity: {', '.join(polarity_hits[:2])}")
+    tech_depth = 1.5 if len(item.specific_tech.strip()) >= 12 else 0.0
+    mech_pts = min(
+        18.0,
+        (6.0 + 2.5 * (len(mech_hits) - 1) if mech_hits else 0.0) + bottleneck_depth + tech_depth,
+    )
+    if mech_hits:
+        drivers.append(f"Mechanism/debate: {', '.join(mech_hits[:2])}")
 
+    # --- 2. Empirical Proof & Copy-Link / DM-Share Density (0-16 pts) ---
     metrics = list(dict.fromkeys(m.strip() for m in QUANT_BENCHMARK_RE.findall(text)))
-    visual_hits = list(dict.fromkeys(m.lower() for m in SHARE_VISUAL_RE.findall(text)))
-    metric_pts = min(10.0, 6.0 + 2.0 * (len(metrics) - 1)) if metrics else 0.0
-    visual_pts = min(4.0, 2.0 * len(visual_hits)) if visual_hits else 0.0
-    share_density_pts = min(14.0, metric_pts + visual_pts)
+    rigor_hits = list(dict.fromkeys(m.lower() for m in EMPIRICAL_RIGOR_RE.findall(text)))
+    metric_pts = min(10.0, 6.5 + 2.0 * (len(metrics) - 1)) if metrics else 0.0
+    rigor_pts = min(6.0, 2.0 * len(rigor_hits)) if rigor_hits else 0.0
+    evidence_pts = min(16.0, metric_pts + rigor_pts)
     if metrics:
         drivers.append(f"Copy-link metric: {', '.join(metrics[:2])}")
 
-    entities, cashtags = _extract_entities_and_cashtags(low)
-    bridge_pts = 0.0
-    if cashtags:
-        bridge_pts = min(12.0, 8.0 + 2.0 * (len(cashtags) - 1))
-        drivers.append(f"X liquidity: {' '.join(cashtags[:3])}")
-    elif entities:
-        bridge_pts = min(10.0, 6.5 + 1.5 * (len(entities) - 1))
-        drivers.append(f"Flagship ecosystem: {', '.join(e.upper() for e in entities[:2])}")
+    # --- 3. Upstream Domain-Bot Technical Conviction (0-16 pts) ---
+    db_conv_pts = round(max(0.0, min(16.0, (item.relevance_score - 6.5) * (16.0 / 3.5))), 2)
 
-    fluff_hits = PR_FLUFF_RE.findall(text)
-    fluff_penalty = min(18.0, 12.0 * len(fluff_hits)) if fluff_hits else 0.0
-    if not metrics and not polarity_hits:
-        fluff_penalty = min(18.0, fluff_penalty + 6.0)
-
-    x_algo_utility = max(0.0, reply_pts + share_density_pts + bridge_pts - fluff_penalty)
-
-    # --- 2. Quantitative Pre-Viral Alpha (0-30 pts) ---
-    asym_pts, asym_label = _score_source_asymmetry(item)
-    if asym_label:
-        drivers.append(asym_label)
-
-    # Multi-source / cross-bot convergence within the 72h fresh pool
+    # --- 4. Independent Multi-Source / Cross-Bot Convergence (0-10 pts) ---
     conv_thresh = 0.68 if is_dense else 0.30
     distinct_sources = {item.source.lower() or item.bot_name}
     distinct_bots = {item.bot_name}
@@ -469,30 +467,68 @@ def _score_candidate(
     cand.convergence_bots = len(distinct_bots)
 
     if cand.convergence_bots >= 2 or cand.convergence_count >= 3:
-        conv_pts = 8.0
+        conv_pts = 10.0
         drivers.append(f"{cand.convergence_count}-source convergence (<72h)")
     elif cand.convergence_count == 2:
-        conv_pts = 5.0
+        conv_pts = 6.0
         drivers.append("2-source convergence (<72h)")
     else:
         conv_pts = 0.0
 
-    # Corpus novelty vs. older (>72h) DB archive
+    # --- 5. Corpus Novelty vs. 14-Day Archive (0-9 pts) ---
     if fresh_vs_arch is not None and fresh_vs_arch.shape[1] > 0:
         max_arch_sim = float(np.max(fresh_vs_arch[idx]))
         if is_dense:
-            # Dense cosine baseline sits higher (~0.40-0.95); normalize surprise across [0.45, 0.90]
             novelty = max(0.0, min(1.0, (0.90 - max_arch_sim) / 0.45))
         else:
             novelty = max(0.0, min(1.0, 1.0 - max_arch_sim * 1.4))
     else:
         novelty = 0.75
     cand.corpus_novelty = round(novelty, 3)
-    novelty_pts = round(7.0 * novelty, 2)
+    novelty_pts = round(9.0 * novelty, 2)
     if novelty >= 0.78 and fresh_vs_arch is not None and fresh_vs_arch.shape[1] > 0:
         drivers.append(f"High novelty ({int(round(novelty * 100))}% vs archive)")
 
-    # Macro X-wave adjacency vs. Output 1 external trends (Goldilocks band vs. saturation)
+    # --- 6. Primary Research & Specialist Source Asymmetry (0-9 pts) ---
+    asym_pts, asym_label = _score_source_asymmetry(item)
+    if asym_label:
+        drivers.append(asym_label)
+
+    # --- 7. Substance-Gated X Liquidity / Ecosystem Bridge (0-10 pts) ---
+    # Rewards X-relevant entities/cashtags ONLY when free of corporate PR fluff AND backed
+    # by non-dollar engineering metrics, technical mechanisms, >=2 empirical rigor artifacts,
+    # or dollar unit-economics paired with empirical rigor (blocking "$50M partnership" PR
+    # and pure corporate-finance headlines while allowing non-numeric technical releases).
+    fluff_hits = PR_FLUFF_RE.findall(text)
+    entities, cashtags = _extract_entities_and_cashtags(low)
+    has_engineering_metric = any(not m.lstrip().startswith("$") for m in metrics)
+    has_tech_substance = (not fluff_hits) and bool(
+        has_engineering_metric
+        or mech_hits
+        or len(rigor_hits) >= 2
+        or (bool(metrics) and bool(rigor_hits))
+    )
+    bridge_pts = 0.0
+    if cashtags:
+        raw_bridge = min(10.0, 7.0 + 1.5 * (len(cashtags) - 1))
+        bridge_pts = raw_bridge if has_tech_substance else 2.0
+        if has_tech_substance:
+            drivers.append(f"X liquidity: {' '.join(cashtags[:3])}")
+    elif entities:
+        raw_bridge = min(8.0, 5.5 + 1.25 * (len(entities) - 1))
+        bridge_pts = raw_bridge if has_tech_substance else 1.5
+        if has_tech_substance:
+            drivers.append(f"Flagship ecosystem: {', '.join(e.upper() for e in entities[:2])}")
+
+    # --- 8. X-Aligned Freshness Decay (0-12 pts, H = 24h for X's 48h For-You cutoff) ---
+    decay = math.exp(-math.log(2.0) * (cand.age_hours / FRESHNESS_HALF_LIFE_HOURS))
+    freshness_pts = round(12.0 * decay, 2)
+    if cand.age_hours <= 12.0:
+        drivers.append(f"Ultra-fresh ({max(1, int(round(cand.age_hours)))}h old)")
+    elif cand.age_hours <= 24.0:
+        drivers.append(f"Fresh ({int(round(cand.age_hours))}h old)")
+
+    # --- 9. Macro Wave Adjacency (+4 / -4) & Strict PR-Fluff Guard (up to -22) ---
     wave_pts = 0.0
     if fresh_vs_ext is not None and external_trends and fresh_vs_ext.shape[1] > 0:
         best_ext_idx = int(np.argmax(fresh_vs_ext[idx]))
@@ -505,7 +541,7 @@ def _score_candidate(
                 wave_pts = -4.0
             elif 0.34 <= best_ext_sim <= 0.58:
                 trend_mult = max(0.4, min(1.0, best_trend.trend_score / 85.0))
-                wave_pts = round(6.0 * trend_mult, 2)
+                wave_pts = round(4.0 * trend_mult, 2)
                 cand.adjacent_trend_label = best_trend.label[:90]
                 drivers.append("Adjacent to active external wave")
         else:
@@ -513,24 +549,30 @@ def _score_candidate(
                 wave_pts = -4.0
             elif 0.07 <= best_ext_sim <= 0.25:
                 trend_mult = max(0.4, min(1.0, best_trend.trend_score / 85.0))
-                wave_pts = round(6.0 * trend_mult, 2)
+                wave_pts = round(4.0 * trend_mult, 2)
                 cand.adjacent_trend_label = best_trend.label[:90]
                 drivers.append("Adjacent to active external wave")
 
-    previral_alpha = max(0.0, min(30.0, asym_pts + conv_pts + novelty_pts + wave_pts))
+    fluff_penalty = min(22.0, 14.0 * len(fluff_hits)) if fluff_hits else 0.0
+    if not has_tech_substance:
+        fluff_penalty = min(22.0, fluff_penalty + 8.0)
 
-    # --- 3. Steep X-Native Freshness Decay (0-18 pts, H = 24h) ---
-    decay = math.exp(-math.log(2.0) * (cand.age_hours / FRESHNESS_HALF_LIFE_HOURS))
-    freshness_pts = round(18.0 * decay, 2)
-    if cand.age_hours <= 12.0:
-        drivers.append(f"Ultra-fresh ({max(1, int(round(cand.age_hours)))}h old)")
-    elif cand.age_hours <= 24.0:
-        drivers.append(f"Fresh ({int(round(cand.age_hours))}h old)")
-
-    # --- 4. Calibrated Upstream DB Conviction (0-10 pts) ---
-    db_conv_pts = round(max(0.0, min(10.0, (item.relevance_score - 6.5) * (10.0 / 3.5))), 2)
-
-    raw_total = max(0.0, min(100.0, x_algo_utility + previral_alpha + freshness_pts + db_conv_pts))
+    raw_total = max(
+        0.0,
+        min(
+            100.0,
+            mech_pts
+            + evidence_pts
+            + db_conv_pts
+            + conv_pts
+            + novelty_pts
+            + asym_pts
+            + bridge_pts
+            + freshness_pts
+            + wave_pts
+            - fluff_penalty,
+        ),
+    )
 
     # Apply gentle fatigue penalty when an item has been surfaced repeatedly in prior daemon cycles
     if cand.surface_count > 0:
@@ -544,18 +586,18 @@ def _score_candidate(
     cand.cashtags = cashtags[:5]
     cand.entities = entities[:5]
     cand.metrics = metrics[:5]
-    cand.polarity_hits = polarity_hits[:5]
+    cand.mechanism_hits = mech_hits[:5]
     cand.breakdown = {
-        "reply_polarity": round(reply_pts, 1),
-        "copy_link_share_density": round(share_density_pts, 1),
-        "x_liquidity_bridge": round(bridge_pts, 1),
-        "pr_fluff_penalty": round(-fluff_penalty, 1),
-        "source_asymmetry": round(asym_pts, 1),
+        "technical_mechanism_polarity": round(mech_pts, 1),
+        "copy_link_empirical_density": round(evidence_pts, 1),
+        "db_conviction": round(db_conv_pts, 1),
         "convergence": round(conv_pts, 1),
         "corpus_novelty": round(novelty_pts, 1),
-        "wave_adjacency": round(wave_pts, 1),
+        "source_asymmetry": round(asym_pts, 1),
+        "x_liquidity_bridge": round(bridge_pts, 1),
         "freshness_decay": round(freshness_pts, 1),
-        "db_conviction": round(db_conv_pts, 1),
+        "wave_adjacency": round(wave_pts, 1),
+        "pr_fluff_penalty": round(-fluff_penalty, 1),
     }
 
 
@@ -584,32 +626,14 @@ def _deduplicate_fresh_clusters(
     return kept
 
 
-def _build_diverse_shortlist(candidates: list[_FreshCandidate], limit: int = 15) -> list[_FreshCandidate]:
-    """Build a diverse shortlist so no single noisy bot DB starves the other bots."""
-    if len(candidates) <= limit:
-        return list(candidates)
-
-    by_bot: dict[str, list[_FreshCandidate]] = {}
-    for c in candidates:
-        by_bot.setdefault(c.item.bot_name, []).append(c)
-
-    selected: list[_FreshCandidate] = []
-    seen_ids: set[str] = set()
-
-    # Reserve top 2 per bot first for cross-vertical coverage
-    for bot_name in sorted(by_bot.keys()):
-        for c in by_bot[bot_name][:2]:
-            if c.item.composite_id not in seen_ids and len(selected) < limit:
-                selected.append(c)
-                seen_ids.add(c.item.composite_id)
-
-    for c in candidates:
-        if c.item.composite_id not in seen_ids and len(selected) < limit:
-            selected.append(c)
-            seen_ids.add(c.item.composite_id)
-
-    selected.sort(key=lambda c: (c.quant_score, c.item.relevance_score, -c.age_hours), reverse=True)
-    return selected
+def _build_merit_shortlist(candidates: list[_FreshCandidate], limit: int = 15) -> list[_FreshCandidate]:
+    """Select the top distinct fresh technological developments strictly on merit (no artificial quotas)."""
+    ordered = sorted(
+        candidates,
+        key=lambda c: (c.quant_score, c.item.relevance_score, -c.age_hours),
+        reverse=True,
+    )
+    return ordered[:limit]
 
 
 def select_previral_standalone_picks(
@@ -625,12 +649,13 @@ def select_previral_standalone_picks(
     cooldown_hours: int = 24,
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Track 2B: Surface strictly fresh (<=72h) DB items with highest X/Twitter pre-viral breakout potential."""
+    """Track 2B: Surface strictly fresh (<=72h) DB items combining high technical impact with X pre-viral potential."""
     if not db_items or max_picks <= 0:
         return []
 
     now = now_utc or datetime.now(timezone.utc)
     excluded = exclude_urls or set()
+    excluded_keys = {_url_dedup_key(u) for u in excluded if u}
     cooldown_cutoff = now - timedelta(hours=max(0, int(cooldown_hours)))
 
     history = (
@@ -638,10 +663,14 @@ def select_previral_standalone_picks(
         if state_store is not None
         else {}
     )
+    history_by_key: dict[str, dict[str, Any]] = {}
+    for h_url, h_rec in history.items():
+        hk = _url_dedup_key(h_url)
+        if hk and hk not in history_by_key:
+            history_by_key[hk] = h_rec
 
-    fresh_candidates: list[_FreshCandidate] = []
+    fresh_by_key: dict[str, _FreshCandidate] = {}
     archive_items: list[BotDBItem] = []
-    seen_fresh_urls: set[str] = set()
     rejected_stale = 0
     rejected_unparseable = 0
 
@@ -668,13 +697,13 @@ def select_previral_standalone_picks(
                     archive_items.append(item)
             continue
 
-        if item.url in excluded or item.url in seen_fresh_urls:
+        dedup_key = _url_dedup_key(item.url)
+        if not dedup_key or item.url in excluded or dedup_key in excluded_keys:
             continue
         if item.relevance_score < min_relevance:
             continue
 
-        seen_fresh_urls.add(item.url)
-        hist = history.get(item.url)
+        hist = history.get(item.url) or history_by_key.get(dedup_key)
         surface_count = int(hist["surface_count"]) if hist else 0
         in_cooldown = False
         if hist and cooldown_hours > 0:
@@ -682,15 +711,18 @@ def select_previral_standalone_picks(
             if last_dt is not None and last_dt >= cooldown_cutoff:
                 in_cooldown = True
 
-        fresh_candidates.append(
-            _FreshCandidate(
-                item=item,
-                effective_dt=eff_dt,
-                age_hours=age_h,
-                surface_count=surface_count,
-                in_cooldown=in_cooldown,
-            )
+        cand = _FreshCandidate(
+            item=item,
+            effective_dt=eff_dt,
+            age_hours=age_h,
+            surface_count=surface_count,
+            in_cooldown=in_cooldown,
         )
+        prev = fresh_by_key.get(dedup_key)
+        if prev is None or (item.relevance_score, -age_h) > (prev.item.relevance_score, -prev.age_hours):
+            fresh_by_key[dedup_key] = cand
+
+    fresh_candidates = list(fresh_by_key.values())
 
     if rejected_unparseable or rejected_stale:
         log.info(
@@ -743,7 +775,7 @@ def select_previral_standalone_picks(
     else:
         active_pool = unseen_pool + cooldown_pool
 
-    shortlist = _build_diverse_shortlist(active_pool, limit=15)
+    shortlist = _build_merit_shortlist(active_pool, limit=15)
     by_cid = {c.item.composite_id: c for c in shortlist}
     shortlist_items = [c.item for c in shortlist]
     candidate_context: dict[str, dict[str, Any]] = {

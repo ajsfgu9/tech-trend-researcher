@@ -1,5 +1,6 @@
-"""External trend detection using Empirical-Bayes evidence confidence, platform-normalized velocity,
-and Average-Linkage Agglomerative Clustering (UPGMA).
+"""External trend detection using dependence-discounted Empirical-Bayes Noisy-OR confidence,
+platform-normalized velocity, exact artifact linking (canonical URL / arXiv ID), and
+Average-Linkage Agglomerative Clustering (UPGMA).
 
 Key guarantees:
 - Operates STRICTLY on external signals (never on upstream bot DB rows).
@@ -7,10 +8,22 @@ Key guarantees:
   median-normalized intensity and acceleration (so lower-volume specialist platforms
   like HF Daily Papers and Lobste.rs compete fairly against HN/GitHub), and real
   snapshot-to-snapshot engagement deltas from `StateStore`.
-- Applies platform-relative Empirical-Bayes credibility shrinkage combined via a
-  Noisy-OR evidence confidence model: low-traction single-post flukes (e.g. a 5-point
-  domain-query hit) shrink smoothly without hard platform bans, while genuine
-  single-platform breakouts (e.g. an exclusive HN-first surge) retain high confidence.
+- Collapses same-platform duplicate artifacts/titles before computing platform sample
+  sizes, medians, and Empirical-Bayes priors so reposts cannot skew platform baselines.
+- Links external signals that reference the exact same canonical URL or arXiv paper ID
+  (across `arxiv.org` and `huggingface.co/papers`) at similarity `1.0` before UPGMA
+  clustering so cross-platform corroboration is never missed due to paraphrased titles.
+- Applies dependence-discounted Empirical-Bayes Noisy-OR evidence confidence:
+      C = 1 - prod((1 - c_i) ** w_i),   N_eff = sum(w_i),   P_eff = sum_p max_{i in p} w_i
+  where `w_i` accounts for correlated/non-independent evidence BEFORE aggregation:
+  - Same-platform duplicate URLs, arXiv variants (`/abs/` vs `/pdf/`), identical titles,
+    or near-verbatim syndicated reposts collapse at `w_i = 0.0` (only strongest copy counts).
+  - Same underlying paper/URL appearing on a DIFFERENT platform receives discounted
+    cross-community corroboration (`w_i = 0.45 / k`) rather than full independence.
+  - Syndicated / near-verbatim copies across different hosts/platforms receive a firmer
+    discount (`w_i = 0.35 / k`).
+  - Distinct stories from the same single-publisher domain receive `w_i = 0.50 / k`.
+  - Genuinely independent reports retain full `w_i = 1.0`.
 - Computes z-scores ONLY when `StateStore` has >= 10 real historical snapshots
   for that platform (no fabricated history arrays).
 - Clusters related signals via order-independent Average-Linkage Agglomerative
@@ -24,12 +37,14 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 import numpy as np
 
+from src.external_collectors import canonicalize_url
 from src.models import ExternalSignal, ExternalTrendCluster
 from src.similarity import (
     EmbeddingEngine,
@@ -40,6 +55,33 @@ from src.similarity import (
 from src.state_store import StateStore
 
 _SMALL_PLATFORM_ENGAGEMENT_PRIOR = 25.0
+_ARXIV_ID_RE = re.compile(
+    r"(?:arxiv\.org/(?:abs|pdf|html)|huggingface\.co/papers)/(\d{4}\.\d{4,5})(?:v\d+)?",
+    re.IGNORECASE,
+)
+_HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\s*[:\-–—]?\s*", re.IGNORECASE)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+# Multi-tenant platforms where distinct items/papers are NOT from the same editorial publisher
+_MULTI_TENANT_HOSTS = frozenset(
+    {
+        "arxiv.org",
+        "biorxiv.org",
+        "medrxiv.org",
+        "huggingface.co",
+        "news.ycombinator.com",
+        "lobste.rs",
+        "reddit.com",
+        "old.reddit.com",
+        "bsky.app",
+        "x.com",
+        "twitter.com",
+        "medium.com",
+        "substack.com",
+        "youtube.com",
+        "youtu.be",
+    }
+)
 
 
 def _parse_iso(ts: str) -> datetime:
@@ -63,6 +105,225 @@ def _median(values: list[float]) -> float:
 
 def _extract_host(url: str) -> str:
     return urlsplit((url or "").strip()).netloc.lower().removeprefix("www.")
+
+
+def _extract_arxiv_id(url: str) -> str:
+    m = _ARXIV_ID_RE.search((url or "").strip())
+    return m.group(1) if m else ""
+
+
+def _artifact_key(url: str) -> str:
+    """Canonical underlying artifact key collapsing arXiv URL variants and http/https/www mirrors."""
+    aid = _extract_arxiv_id(url)
+    if aid:
+        return f"arxiv:{aid}"
+    canon = canonicalize_url(url)
+    if not canon:
+        return ""
+    parsed = urlsplit(canon)
+    host = parsed.netloc.lower().removeprefix("www.")
+    if not host:
+        return ""
+    path = parsed.path.rstrip("/") or "/"
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"url:{host}{path}{query}"
+
+
+def _normalize_title_key(title: str) -> str:
+    """Normalized headline key for duplicate / syndicated article detection."""
+    stripped = _HN_PREFIX_RE.sub("", (title or "").strip().lower())
+    norm = _NON_ALNUM_RE.sub(" ", stripped).strip()
+    return norm if len(norm) >= 15 else ""
+
+
+def _publisher_origin_key(url: str) -> str:
+    """Editorial publisher origin key (treats multi-tenant hosts as non-shared; scopes GitHub to owner)."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlsplit(raw)
+    host = parsed.netloc.lower().removeprefix("www.")
+    if not host or host in _MULTI_TENANT_HOSTS:
+        return ""
+    if host == "github.com":
+        parts = [p for p in parsed.path.split("/") if p]
+        return f"github.com/{parts[0].lower()}" if parts else ""
+    return host
+
+
+def _deduplicate_platform_signals(
+    plat_sigs: list[ExternalSignal],
+) -> tuple[list[ExternalSignal], dict[str, str]]:
+    """Collapse same-platform duplicate artifacts or identical titles to their strongest copy.
+
+    Prevents same-platform duplicates (e.g. arXiv `/abs/` + `/pdf/` or syndicated headlines)
+    from inflating `platform_sizes` across the small-platform prior threshold or skewing medians.
+    """
+    ranked = sorted(
+        plat_sigs,
+        key=lambda s: (s.engagement_total, s.engagement_rate_per_hour, s.signal_id),
+        reverse=True,
+    )
+    unique: list[ExternalSignal] = []
+    rep_by_art: dict[str, str] = {}
+    rep_by_title: dict[str, str] = {}
+    rep_map: dict[str, str] = {}
+
+    for sig in ranked:
+        art = _artifact_key(sig.url)
+        tkey = _normalize_title_key(sig.title)
+        rep_id = (
+            rep_by_art.get(art)
+            if art and art in rep_by_art
+            else (rep_by_title.get(tkey) if tkey and tkey in rep_by_title else None)
+        )
+        if rep_id is not None:
+            rep_map[sig.signal_id] = rep_id
+            if art and art not in rep_by_art:
+                rep_by_art[art] = rep_id
+            if tkey and tkey not in rep_by_title:
+                rep_by_title[tkey] = rep_id
+            continue
+
+        unique.append(sig)
+        rep_map[sig.signal_id] = sig.signal_id
+        if art:
+            rep_by_art[art] = sig.signal_id
+        if tkey:
+            rep_by_title[tkey] = sig.signal_id
+
+    return unique, rep_map
+
+
+def _apply_exact_artifact_links(
+    sim_matrix: np.ndarray,
+    signals: list[ExternalSignal],
+) -> np.ndarray:
+    """Link external signals pointing to the exact same canonical URL or arXiv ID at 1.0."""
+    by_artifact: dict[str, list[int]] = defaultdict(list)
+    for idx, sig in enumerate(signals):
+        akey = _artifact_key(sig.url)
+        if akey:
+            by_artifact[akey].append(idx)
+
+    linked = False
+    for idxs in by_artifact.values():
+        if len(idxs) < 2:
+            continue
+        if not linked:
+            sim_matrix = sim_matrix.copy()
+            linked = True
+        for i in idxs:
+            for j in idxs:
+                if i != j:
+                    sim_matrix[i, j] = 1.0
+    return sim_matrix
+
+
+def _compute_cluster_evidence_confidence(
+    member_indices: list[int],
+    signals: list[ExternalSignal],
+    signal_credibility: dict[str, float],
+    raw_sim_matrix: np.ndarray,
+    is_dense: bool,
+) -> tuple[float, float, float]:
+    """Compute dependence-discounted Noisy-OR confidence C, effective sample size N_eff,
+    and effective cross-platform count P_eff.
+
+    Formulation:
+        C = 1 - prod((1 - c_i) ** w_i),    N_eff = sum(w_i),    P_eff = sum_p max_{i in p} w_i
+    Signals are ordered descending by credibility `c_i` so the strongest observation of any
+    duplicated, syndicated, or cross-posted artifact anchors at `w = 1.0`:
+    - Same-platform exact artifact, identical normalized title, or near-verbatim text duplicate
+      (`raw_sim >= 0.92` dense / `>= 0.82` sparse): `w_i = 0.0` (collapsed; zero inflation).
+    - Same underlying artifact/paper on a DIFFERENT platform (e.g., `arxiv.org/abs/<id>` on HN
+      + `huggingface.co/papers/<id>` on HF Daily Papers): `w_i = 0.45 / k` (discounted cross-
+      community validation of 1 shared paper/URL).
+    - Syndicated article / near-verbatim copy on a DIFFERENT platform: `w_i = 0.35 / k`.
+    - Distinct article from the same single-publisher domain: `w_i = 0.50 / k`.
+    - Truly independent evidence: `w_i = 1.0`.
+    """
+    if not member_indices:
+        return 0.0, 0.0, 0.0
+
+    ordered_indices = sorted(
+        member_indices,
+        key=lambda i: (
+            signal_credibility.get(signals[i].signal_id, 0.5),
+            signals[i].engagement_total,
+            signals[i].signal_id,
+        ),
+        reverse=True,
+    )
+
+    syndication_sim_thresh = 0.92 if is_dense else 0.82
+    counted_indices: list[int] = []
+    seen_platform_artifacts: set[tuple[str, str]] = set()
+    seen_platform_titles: set[tuple[str, str]] = set()
+    artifact_counts: Counter[str] = Counter()
+    title_counts: Counter[str] = Counter()
+    origin_counts: Counter[str] = Counter()
+    platform_max_weight: dict[str, float] = {}
+
+    miss_prob = 1.0
+    eff_evidence_count = 0.0
+
+    for idx in ordered_indices:
+        sig = signals[idx]
+        c_i = max(0.0, min(0.99, float(signal_credibility.get(sig.signal_id, 0.5))))
+        plat = (sig.platform or "").strip().lower()
+        art = _artifact_key(sig.url)
+        tkey = _normalize_title_key(sig.title)
+        orig = _publisher_origin_key(sig.url)
+
+        same_plat_near_dup = any(
+            (signals[j].platform or "").strip().lower() == plat
+            and float(raw_sim_matrix[idx, j]) >= syndication_sim_thresh
+            for j in counted_indices
+        )
+        near_dup_count = sum(
+            1 for j in counted_indices if float(raw_sim_matrix[idx, j]) >= syndication_sim_thresh
+        )
+
+        # 1. Pure same-platform duplicate or syndicated copy -> collapse completely (w = 0)
+        if (
+            (art and (plat, art) in seen_platform_artifacts)
+            or (tkey and (plat, tkey) in seen_platform_titles)
+            or same_plat_near_dup
+        ):
+            w_i = 0.0
+        # 2. Same underlying paper/URL appearing on another platform -> discounted cross-platform echo
+        elif art and artifact_counts[art] > 0:
+            w_i = 0.45 / float(artifact_counts[art])
+        # 3. Syndicated article / near-verbatim copy on another host/platform -> firmer discount
+        elif (tkey and title_counts[tkey] > 0) or near_dup_count > 0:
+            k_syn = max(title_counts[tkey] if tkey else 0, near_dup_count, 1)
+            w_i = 0.35 / float(k_syn)
+        # 4. Distinct article from the same single-publisher domain -> correlated origin discount
+        elif orig and origin_counts[orig] > 0:
+            w_i = 0.50 / float(origin_counts[orig])
+        # 5. Independent evidence
+        else:
+            w_i = 1.0
+
+        if w_i > 0.0:
+            miss_prob *= (1.0 - c_i) ** w_i
+            eff_evidence_count += w_i
+            if w_i > platform_max_weight.get(plat, 0.0):
+                platform_max_weight[plat] = w_i
+            counted_indices.append(idx)
+            if art:
+                seen_platform_artifacts.add((plat, art))
+                artifact_counts[art] += 1
+            if tkey:
+                seen_platform_titles.add((plat, tkey))
+                title_counts[tkey] += 1
+            if orig:
+                origin_counts[orig] += 1
+
+    evidence_conf = max(0.0, min(1.0, 1.0 - miss_prob))
+    eff_platform_count = max(1.0, sum(platform_max_weight.values())) if eff_evidence_count > 0.0 else 0.0
+    return evidence_conf, eff_evidence_count, eff_platform_count
 
 
 def _agglomerative_average_linkage(
@@ -171,16 +432,16 @@ def detect_external_trends(
     similarity_threshold: float = 0.28,
     top_n: int | None = 12,
 ) -> list[ExternalTrendCluster]:
-    """Enrich external signals with platform-normalized velocity & Empirical-Bayes confidence,
-    cluster via UPGMA, and rank."""
+    """Enrich external signals with platform-normalized velocity & dependence-discounted
+    Empirical-Bayes confidence, link exact artifacts, cluster via UPGMA, and rank."""
     if not signals:
         return []
 
     enrich_signal_velocities(signals, state_store)
 
     # Compute within-platform percentile ranks (0.0 -> 1.0), median engagement rates,
-    # and median total engagement so both velocity AND Empirical-Bayes credibility
-    # are scale-invariant across HN, GitHub, HF Daily Papers, and Lobste.rs.
+    # and median total engagement on deduplicated unique stories so both velocity AND
+    # Empirical-Bayes priors stay scale-invariant and immune to same-platform duplicate inflation.
     by_platform: dict[str, list[ExternalSignal]] = defaultdict(list)
     for sig in signals:
         by_platform[sig.platform].append(sig)
@@ -190,12 +451,17 @@ def detect_external_trends(
     platform_median_rate: dict[str, float] = {}
     platform_median_eng: dict[str, float] = {}
     for plat, plat_sigs in by_platform.items():
-        ordered = sorted(plat_sigs, key=lambda s: s.engagement_rate_per_hour)
+        unique_sigs, rep_map = _deduplicate_platform_signals(plat_sigs)
+        ordered = sorted(unique_sigs, key=lambda s: s.engagement_rate_per_hour)
         n = len(ordered)
         platform_sizes[plat] = n
         denom = max(1, n - 1)
+        unique_pct: dict[str, float] = {}
         for rank, s in enumerate(ordered):
-            platform_pct[s.signal_id] = (rank / denom) if n > 1 else 0.5
+            unique_pct[s.signal_id] = (rank / denom) if n > 1 else 0.5
+        for s in plat_sigs:
+            rep_id = rep_map.get(s.signal_id, s.signal_id)
+            platform_pct[s.signal_id] = unique_pct.get(rep_id, 0.5)
         platform_median_rate[plat] = max(
             1.0, _median([s.engagement_rate_per_hour for s in ordered])
         )
@@ -226,13 +492,18 @@ def detect_external_trends(
         dense_mat, backend = embedding_engine.embed_texts(texts)
 
     # Dense cosine similarity lives on a higher baseline scale (~0.72) than sparse TF-IDF (~0.28)
-    if dense_mat is not None and dense_mat.shape[0] == len(signals):
-        sim_matrix = np.clip(dense_mat @ dense_mat.T, 0.0, 1.0)
+    is_dense = dense_mat is not None and dense_mat.shape[0] == len(signals)
+    if is_dense and dense_mat is not None:
+        raw_sim_matrix = np.clip(dense_mat @ dense_mat.T, 0.0, 1.0)
         eff_threshold = max(0.72, similarity_threshold)
     else:
-        sim_matrix = sparse_cosine_similarity_matrix(tfidf_sparse, tfidf_sparse)
+        raw_sim_matrix = sparse_cosine_similarity_matrix(tfidf_sparse, tfidf_sparse)
         eff_threshold = similarity_threshold
         backend = "tfidf_bm25"
+
+    # Guarantee cross-platform signals referencing the exact same URL or arXiv ID merge together
+    # while preserving `raw_sim_matrix` for near-verbatim syndication detection.
+    sim_matrix = _apply_exact_artifact_links(raw_sim_matrix, signals)
 
     # Order-independent Average-Linkage Agglomerative Clustering (UPGMA)
     cluster_indices = _agglomerative_average_linkage(sim_matrix, eff_threshold)
@@ -261,14 +532,15 @@ def detect_external_trends(
         z_scores = [s.velocity_z_score for s in member_sigs if s.velocity_z_score is not None]
         avg_z = (sum(z_scores) / len(z_scores)) if z_scores else None
 
-        # Noisy-OR probabilistic evidence confidence across cluster signals:
-        # C = 1 - prod(1 - c_i). Single low-traction flukes shrink naturally;
-        # either a strong exclusive breakout OR multiple corroborating signals drive C -> 1.
-        miss_prob = 1.0
-        for s in member_sigs:
-            c_i = max(0.0, min(0.99, signal_credibility.get(s.signal_id, 0.5)))
-            miss_prob *= 1.0 - c_i
-        evidence_conf = max(0.0, min(1.0, 1.0 - miss_prob))
+        # Dependence-discounted Noisy-OR evidence confidence, effective sample size (N_eff),
+        # and effective independent platform breadth (P_eff).
+        evidence_conf, eff_evidence_count, eff_platform_count = _compute_cluster_evidence_confidence(
+            member_indices=members,
+            signals=signals,
+            signal_credibility=signal_credibility,
+            raw_sim_matrix=raw_sim_matrix,
+            is_dense=is_dense,
+        )
 
         # Top distinctive corpus-weighted terms across cluster
         term_counts: Counter[str] = Counter()
@@ -281,12 +553,12 @@ def detect_external_trends(
             reverse=True,
         )[:8]
 
-        # Transparent, scale-invariant, evidence-calibrated 0-100 ranking score:
+        # Transparent, scale-invariant, dependence-calibrated 0-100 ranking score:
         # 1. Platform-normalized engagement velocity (percentile rank + median-normalized intensity)
-        # 2. Cross-platform corroboration bonus
-        # 3. Independent domain/volume breadth bonus
+        # 2. Dependence-discounted cross-platform corroboration bonus (uses P_eff, not raw platform count)
+        # 3. Effective independent evidence volume bonus (uses N_eff, not raw duplicate count)
         # 4. Median-normalized snapshot acceleration + historical baseline z-score bonus
-        # 5. Empirical-Bayes evidence confidence shrinkage: raw_score * (0.25 + 0.75 * C)
+        # 5. Dependence-discounted Empirical-Bayes shrinkage: raw_score * (0.25 + 0.75 * C)
         best_vel_pts = 0.0
         for s in member_sigs:
             if platform_sizes.get(s.platform, 0) >= 3:
@@ -300,11 +572,8 @@ def detect_external_trends(
                 best_vel_pts = pts
         velocity_pts = min(45.0, best_vel_pts)
 
-        platform_pts = min(25.0, 12.5 * (len(platforms) - 1))
-
-        unique_hosts = {_extract_host(s.url) for s in member_sigs if s.url}
-        eff_volume = 0.5 * len(member_sigs) + 0.5 * max(1, len(unique_hosts))
-        volume_pts = min(15.0, 5.0 * math.log1p(eff_volume))
+        platform_pts = min(25.0, 12.5 * max(0.0, eff_platform_count - 1.0))
+        volume_pts = min(15.0, 5.0 * math.log1p(max(1.0, eff_evidence_count)))
 
         accel_pts = 0.0
         rel_deltas = [
@@ -345,6 +614,7 @@ def detect_external_trends(
                 avg_velocity_z=round(avg_z, 3) if avg_z is not None else None,
                 has_historical_baseline=bool(z_scores),
                 evidence_confidence=round(evidence_conf, 3),
+                effective_evidence_count=round(eff_evidence_count, 2),
                 trend_score=trend_score,
                 top_terms=top_terms,
                 similarity_backend=backend,

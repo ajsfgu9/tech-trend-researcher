@@ -1,5 +1,6 @@
-"""Unit tests for Empirical-Bayes evidence confidence, continuous Information-Gain Match Utility,
-online MMR diversity reranking, arXiv source normalization, and non-restrictive breakout preservation."""
+"""Unit tests for dependence-discounted Empirical-Bayes evidence confidence, continuous
+Information-Gain Match Utility, full-corpus on-the-fly topic/cluster MMR (zero publisher bias
+or pool truncation), exact artifact linking, and non-restrictive breakout preservation."""
 
 from __future__ import annotations
 
@@ -105,7 +106,6 @@ def test_empirical_bayes_shrinks_weak_hn_fluke_but_preserves_hn_exclusive_breako
     pub_iso = (now - timedelta(hours=2)).isoformat()
 
     signals = [
-        # Typical HN baseline items (~80-120 engagement)
         ExternalSignal(
             signal_id="hn_base_1",
             platform="hacker_news",
@@ -116,7 +116,7 @@ def test_empirical_bayes_shrinks_weak_hn_fluke_but_preserves_hn_exclusive_breako
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
             score=60.0,
-            comments=20.0,  # E = 100
+            comments=20.0,
             age_hours=2.0,
         ),
         ExternalSignal(
@@ -129,7 +129,7 @@ def test_empirical_bayes_shrinks_weak_hn_fluke_but_preserves_hn_exclusive_breako
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
             score=70.0,
-            comments=25.0,  # E = 120
+            comments=25.0,
             age_hours=2.0,
         ),
         ExternalSignal(
@@ -142,10 +142,9 @@ def test_empirical_bayes_shrinks_weak_hn_fluke_but_preserves_hn_exclusive_breako
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
             score=80.0,
-            comments=20.0,  # E = 120
+            comments=20.0,
             age_hours=2.0,
         ),
-        # Weak 5-point Show HN domain-query fluke (E = 7 vs median ~110)
         ExternalSignal(
             signal_id="hn_weak_show",
             platform="hacker_news",
@@ -156,10 +155,9 @@ def test_empirical_bayes_shrinks_weak_hn_fluke_but_preserves_hn_exclusive_breako
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
             score=5.0,
-            comments=1.0,  # E = 7
+            comments=1.0,
             age_hours=2.0,
         ),
-        # Genuine HN-exclusive mega-breakout (NO other platform yet, E = 650)
         ExternalSignal(
             signal_id="hn_mega_exclusive",
             platform="hacker_news",
@@ -170,7 +168,7 @@ def test_empirical_bayes_shrinks_weak_hn_fluke_but_preserves_hn_exclusive_breako
             published_at_utc=pub_iso,
             fetched_at_utc=now_iso,
             score=350.0,
-            comments=150.0,  # E = 650
+            comments=150.0,
             age_hours=2.0,
         ),
     ]
@@ -186,20 +184,161 @@ def test_empirical_bayes_shrinks_weak_hn_fluke_but_preserves_hn_exclusive_breako
     mega = next(c for t, c in by_title.items() if "FP4 Triton" in t)
     weak = next(c for t, c in by_title.items() if "Tiny LLM prompt wrapper" in t)
 
-    # Mega HN-exclusive breakout is NOT banned — it ranks #1 with high confidence
     assert clusters[0].cluster_id == mega.cluster_id
     assert mega.evidence_confidence >= 0.85
     assert mega.trend_score >= 40.0
 
-    # Weak 5-point Show HN fluke shrinks automatically without hard-dropping
     assert weak.evidence_confidence <= 0.20
     assert weak.trend_score <= 8.0
+
+
+def test_dependence_discounted_noisy_or_handles_duplicates_syndication_and_same_paper_across_platforms(tmp_path) -> None:
+    """Same-platform duplicates/syndicated articles must NOT inflate Noisy-OR confidence,
+    and the same underlying paper across multiple platforms must produce strictly lower
+    confidence, N_eff, and trend_score than genuinely independent stories with identical engagement."""
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    pub_iso = (now - timedelta(hours=2)).isoformat()
+
+    # 1. Same-platform duplicated / syndicated copies (3 copies of same paper/headline on HN)
+    dup_signals = [
+        ExternalSignal(
+            signal_id="hn_dup_1",
+            platform="hacker_news",
+            source_name="Hacker News",
+            url="https://arxiv.org/abs/2612.33333",
+            title="Compute-in-HBM Base Die Architecture Cuts Decode Energy 40%",
+            summary="Compute-in-HBM base die simulation and energy breakdown.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,  # E = 25, prior = 25 -> c = 0.50
+            age_hours=2.0,
+        ),
+        ExternalSignal(
+            signal_id="hn_dup_2",
+            platform="hacker_news",
+            source_name="Hacker News",
+            url="https://arxiv.org/pdf/2612.33333",
+            title="Compute-in-HBM Base Die Architecture Cuts Decode Energy 40%",
+            summary="PDF mirror of Compute-in-HBM base die simulation.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,
+            age_hours=2.0,
+        ),
+        ExternalSignal(
+            signal_id="hn_syndicated_3",
+            platform="hacker_news",
+            source_name="Hacker News",
+            url="https://yahoo.example.com/syndicated-chbm-copy",
+            title="Compute-in-HBM Base Die Architecture Cuts Decode Energy 40%",
+            summary="Syndicated copy of Compute-in-HBM base die simulation.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,
+            age_hours=2.0,
+        ),
+    ]
+    dup_clusters = detect_external_trends(
+        signals=dup_signals,
+        state_store=StateStore(str(tmp_path / "dup_state.db")),
+        embedding_engine=None,
+        top_n=10,
+    )
+    assert len(dup_clusters) == 1
+    # All 3 copies on the same platform collapse to N_eff = 1.0 and C = 0.50 (NOT 1 - 0.5^3 = 0.875)
+    assert dup_clusters[0].effective_evidence_count == 1.0
+    assert abs(dup_clusters[0].evidence_confidence - 0.50) < 0.01
+
+    # 2. Same underlying paper appearing across 2 different platforms (HN + HF Daily Papers)
+    same_paper_cross = [
+        ExternalSignal(
+            signal_id="hn_paper",
+            platform="hacker_news",
+            source_name="Hacker News",
+            url="https://arxiv.org/abs/2612.44444",
+            title="Compute-in-HBM Base Die Cuts Decode Energy 40%",
+            summary="HN thread on Compute-in-HBM paper.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,  # c = 0.50 (small-platform prior 25)
+            age_hours=2.0,
+        ),
+        ExternalSignal(
+            signal_id="hf_paper",
+            platform="hf_daily_papers",
+            source_name="Hugging Face Daily Papers",
+            url="https://huggingface.co/papers/2612.44444",
+            title="Compute-in-HBM Base Die Cuts Decode Energy 40%",
+            summary="HF Daily Papers mirror of Compute-in-HBM paper.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,  # c = 0.50
+            age_hours=2.0,
+        ),
+    ]
+    mirror_clusters = detect_external_trends(
+        signals=same_paper_cross,
+        state_store=StateStore(str(tmp_path / "mirror_state.db")),
+        embedding_engine=None,
+        top_n=10,
+    )
+    assert len(mirror_clusters) == 1
+    # 1 + 0.45 = 1.45 effective evidence; C = 1 - 0.5^1.45 ≈ 0.634 (above 0.50, below independent 0.75)
+    assert mirror_clusters[0].effective_evidence_count == 1.45
+    assert 0.60 < mirror_clusters[0].evidence_confidence < 0.67
+
+    # 3. Two genuinely independent stories on 2 platforms with identical engagement (c = 0.50 each)
+    indep_cross = [
+        ExternalSignal(
+            signal_id="hn_blog",
+            platform="hacker_news",
+            source_name="Hacker News",
+            url="https://semiengineering.com/chbm-thermal-analysis",
+            title="Thermal Modeling of Compute-in-HBM Base-Die Stacks for 2027 Accelerators",
+            summary="Independent packaging thermal study on Compute-in-HBM stacks.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,  # c = 0.50
+            age_hours=2.0,
+        ),
+        ExternalSignal(
+            signal_id="gh_sim",
+            platform="github",
+            source_name="GitHub Velocity",
+            url="https://github.com/open-silicon/chbm-sim",
+            title="chbm-sim: Open RTL Simulator for Compute-in-HBM Base-Die Stacks",
+            summary="Open-source simulator benchmarking Compute-in-HBM accelerator decode throughput.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,  # c = 0.50
+            age_hours=2.0,
+        ),
+    ]
+    indep_clusters = detect_external_trends(
+        signals=indep_cross,
+        state_store=StateStore(str(tmp_path / "indep_state.db")),
+        embedding_engine=None,
+        top_n=10,
+    )
+    assert len(indep_clusters) == 1
+    assert indep_clusters[0].effective_evidence_count == 2.0
+    assert abs(indep_clusters[0].evidence_confidence - 0.75) < 0.01
+    assert indep_clusters[0].evidence_confidence > mirror_clusters[0].evidence_confidence > dup_clusters[0].evidence_confidence
+    assert indep_clusters[0].trend_score > mirror_clusters[0].trend_score > dup_clusters[0].trend_score
+    assert indep_clusters[0].trend_score - mirror_clusters[0].trend_score >= 8.0
 
 
 def test_utility_sinks_weak_show_hn_self_echo_but_preserves_mid_and_mega_exclusive_breakouts() -> None:
     """Weak Show HN self-echoes drop below min_match_utility, specialist matches rank #1,
     and both mid-strong and mega HN-exclusive breakouts survive without quadratic double-damping."""
-    # 1. Weak 1-post HN-only cluster (low trend_score & low confidence)
     weak_hn_cluster = _make_cluster(
         cid="ext_weak_show",
         title="Show HN: Tiny prompt router wrapper xyz1",
@@ -209,7 +348,6 @@ def test_utility_sinks_weak_show_hn_self_echo_but_preserves_mid_and_mega_exclusi
         trend_score=18.0,
         evidence_confidence=0.15,
     )
-    # 2. Solid mid-strong HN-only breakout (trend_score=50, conf=0.75)
     mid_hn_cluster = _make_cluster(
         cid="ext_mid_hn",
         title="Show HN: Zero-copy NVMe tensor loader for multi-GPU MoE training",
@@ -219,7 +357,6 @@ def test_utility_sinks_weak_show_hn_self_echo_but_preserves_mid_and_mega_exclusi
         trend_score=50.0,
         evidence_confidence=0.75,
     )
-    # 3. Strong HN-only exclusive breakout (no other platform yet, huge momentum)
     mega_hn_cluster = _make_cluster(
         cid="ext_mega_hn",
         title="Show HN: Open-source FP4 Triton kernel doubles Blackwell throughput",
@@ -229,7 +366,6 @@ def test_utility_sinks_weak_show_hn_self_echo_but_preserves_mid_and_mega_exclusi
         trend_score=82.0,
         evidence_confidence=0.92,
     )
-    # 4. Strong external trend matched by an independent specialist DB report
     cowos_cluster = _make_cluster(
         cid="ext_cowos",
         title="TSMC CoWoS-L interposer warpage yield limits for 2027 AI GPUs",
@@ -289,16 +425,11 @@ def test_utility_sinks_weak_show_hn_self_echo_but_preserves_mid_and_mega_exclusi
     matches = res["matched_database_items"]
     ids = [m["db_item_id"] for m in matches]
 
-    # Weak Show HN self-echo dropped naturally by utility floor
     assert 1 not in ids
     assert res["filtered_low_utility_count"] >= 1
-
-    # Independent specialist match ranks #1 with full cross-source information gain
     assert ids[0] == 4
     assert matches[0]["corroboration_type"] == "cross_source"
     assert matches[0]["information_gain"] == 1.0
-
-    # Both mega AND solid mid-strong HN-exclusive breakouts survive, ordered below cross-source
     assert 3 in ids
     assert 2 in ids
     mega_match = next(m for m in matches if m["db_item_id"] == 3)
@@ -396,85 +527,10 @@ def test_online_mmr_diversifies_same_cluster_and_ignores_llm_rejected_false_posi
     assert ordered_ids == [2, 4, 3]
 
 
-def test_mmr_does_not_penalize_prolific_high_signal_source_across_unrelated_topics() -> None:
-    """When one strong source (arXiv) genuinely hits 2 distinct unrelated clusters,
-    its 2nd strong paper still outranks a noticeably weaker match from another source."""
-    clusters = [
-        _make_cluster(
-            cid="ext_photonics",
-            title="Silicon photonics co-packaged optics optical interconnect wave1",
-            url="https://github.com/org/cpo-photonics",
-            platforms=["github", "hacker_news"],
-            top_terms=["silicon", "photonics", "co-packaged", "optics", "wave1"],
-            trend_score=85.0,
-        ),
-        _make_cluster(
-            cid="ext_quantum",
-            title="Neutral atom logical qubit surface code decoder wave2",
-            url="https://huggingface.co/papers/2612.99999",
-            platforms=["hf_daily_papers", "hacker_news"],
-            top_terms=["neutral", "atom", "logical", "qubit", "surface", "wave2"],
-            trend_score=84.0,
-        ),
-        _make_cluster(
-            cid="ext_cooling",
-            title="Two-phase dielectric immersion cooling rack manifold wave3",
-            url="https://lobste.rs/s/cool99",
-            platforms=["lobsters", "hacker_news"],
-            top_terms=["two-phase", "dielectric", "immersion", "cooling", "wave3"],
-            trend_score=60.0,
-        ),
-    ]
-
-    arxiv_1 = _make_db_item(
-        1,
-        title="Silicon photonics co-packaged optics optical interconnect wave1",
-        url="https://arxiv.org/abs/2612.01001",
-        source="arXiv",
-        source_type="research",
-        tech="Silicon photonics co-packaged optics wave1",
-        bottleneck="Optical interconnect wave1",
-        rel=9.5,
-    )
-    arxiv_2 = _make_db_item(
-        2,
-        title="Neutral atom logical qubit surface code decoder wave2",
-        url="https://arxiv.org/abs/2612.01002",
-        source="arXiv",
-        source_type="research",
-        tech="Neutral atom logical qubit surface code wave2",
-        bottleneck="Surface code decoder wave2",
-        rel=9.4,
-    )
-    weaker_blog = _make_db_item(
-        3,
-        title="Two-phase dielectric immersion cooling rack manifold wave3",
-        url="https://otherblog.example.com/cooling-wave3",
-        source="Other Tech Blog",
-        source_type="rss",
-        tech="Two-phase dielectric immersion cooling wave3",
-        bottleneck="Rack manifold cooling wave3",
-        rel=7.5,
-    )
-
-    res = match_db_items_to_external_trends(
-        external_trends=clusters,
-        db_items=[arxiv_1, arxiv_2, weaker_blog],
-        embedding_engine=None,
-        llm_client=None,
-        min_match_utility=32.0,
-        mmr_lambda=0.72,
-    )
-
-    ordered_ids = [m["db_item_id"] for m in res["matched_database_items"]]
-    # Both unrelated strong arXiv breakthroughs must stay ahead of the weaker blog match
-    assert ordered_ids == [1, 2, 3]
-
-
-def test_arxiv_subcategories_collapse_and_progressive_fatigue_prevents_arxiv_flood() -> None:
-    """arXiv sub-feeds (`arXiv / cs.AR`, `arXiv / cs.LG`, etc.) must collapse into one source family,
-    exact arXiv<->HF Daily Papers mirrors must calibrate as `paper_mirror`, and progressive fatigue
-    must stop 6/6 arXiv flooding in the top 6 results."""
+def test_full_corpus_mmr_has_zero_publisher_bias_across_distinct_breakouts_and_calibrates_paper_mirror() -> None:
+    """When one research venue (arXiv) genuinely produces 4 distinct higher-impact breakthroughs,
+    all 4 stay ahead of lower-impact items from other publishers — while exact arXiv<->HF mirrors
+    still calibrate factually as `paper_mirror`."""
     clusters = [
         _make_cluster(
             cid="ext_hf_mirror",
@@ -491,7 +547,7 @@ def test_arxiv_subcategories_collapse_and_progressive_fatigue_prevents_arxiv_flo
             url="https://github.com/org/c1",
             platforms=["github", "hacker_news"],
             top_terms=["optical", "silicon", "photonics", "chiplets", "tok1"],
-            trend_score=86.0,
+            trend_score=88.0,
         ),
         _make_cluster(
             cid="ext_c2",
@@ -499,7 +555,7 @@ def test_arxiv_subcategories_collapse_and_progressive_fatigue_prevents_arxiv_flo
             url="https://github.com/org/c2",
             platforms=["github", "hacker_news"],
             top_terms=["neutral", "atom", "logical", "qubit", "tok2"],
-            trend_score=85.0,
+            trend_score=87.0,
         ),
         _make_cluster(
             cid="ext_c3",
@@ -507,7 +563,7 @@ def test_arxiv_subcategories_collapse_and_progressive_fatigue_prevents_arxiv_flo
             url="https://github.com/org/c3",
             platforms=["github", "hacker_news"],
             top_terms=["sub-4-bit", "kv-cache", "quantization", "inference", "tok3"],
-            trend_score=84.0,
+            trend_score=86.0,
         ),
         _make_cluster(
             cid="ext_c4",
@@ -515,7 +571,7 @@ def test_arxiv_subcategories_collapse_and_progressive_fatigue_prevents_arxiv_flo
             url="https://github.com/org/c4",
             platforms=["github", "hacker_news"],
             top_terms=["glass", "core", "substrate", "warpage", "tok4"],
-            trend_score=83.0,
+            trend_score=85.0,
         ),
         _make_cluster(
             cid="ext_c5",
@@ -523,19 +579,10 @@ def test_arxiv_subcategories_collapse_and_progressive_fatigue_prevents_arxiv_flo
             url="https://github.com/org/c5",
             platforms=["github", "hacker_news"],
             top_terms=["tsmc", "cowos-l", "reticle", "packaging", "tok5"],
-            trend_score=78.0,
-        ),
-        _make_cluster(
-            cid="ext_c6",
-            title="HBM4 stacked DRAM bonding yield limits tok6",
-            url="https://github.com/org/c6",
-            platforms=["github", "hacker_news"],
-            top_terms=["hbm4", "stacked", "dram", "bonding", "tok6"],
-            trend_score=77.0,
+            trend_score=70.0,
         ),
     ]
 
-    # 5 arXiv items across DIFFERENT subcategory strings (`arXiv / cs.AR`, `arXiv / quant-ph`, etc.)
     db_items = [
         _make_db_item(
             1,
@@ -555,7 +602,7 @@ def test_arxiv_subcategories_collapse_and_progressive_fatigue_prevents_arxiv_flo
             source_type="research",
             tech="Optical silicon photonics chiplets tok1",
             bottleneck="Optical interconnect tok1",
-            rel=9.4,
+            rel=9.5,
         ),
         _make_db_item(
             3,
@@ -565,7 +612,7 @@ def test_arxiv_subcategories_collapse_and_progressive_fatigue_prevents_arxiv_flo
             source_type="research",
             tech="Neutral atom logical qubit tok2",
             bottleneck="Surface code decoding tok2",
-            rel=9.3,
+            rel=9.4,
         ),
         _make_db_item(
             4,
@@ -575,7 +622,7 @@ def test_arxiv_subcategories_collapse_and_progressive_fatigue_prevents_arxiv_flo
             source_type="research",
             tech="Sub-4-bit KV-cache quantization tok3",
             bottleneck="KV-cache quantization tok3",
-            rel=9.2,
+            rel=9.3,
         ),
         _make_db_item(
             5,
@@ -585,9 +632,8 @@ def test_arxiv_subcategories_collapse_and_progressive_fatigue_prevents_arxiv_flo
             source_type="research",
             tech="Glass core IC substrate warpage tok4",
             bottleneck="Substrate warpage tok4",
-            rel=9.1,
+            rel=9.2,
         ),
-        # 2 non-arXiv specialist trade items with slightly lower trend_score (78, 77 vs 83-86)
         _make_db_item(
             6,
             title="TSMC CoWoS-L reticle packaging capacity tok5",
@@ -596,17 +642,7 @@ def test_arxiv_subcategories_collapse_and_progressive_fatigue_prevents_arxiv_flo
             source_type="specialist_rss",
             tech="TSMC CoWoS-L reticle packaging tok5",
             bottleneck="CoWoS-L packaging capacity tok5",
-            rel=9.0,
-        ),
-        _make_db_item(
-            7,
-            title="HBM4 stacked DRAM bonding yield limits tok6",
-            url="https://trendforce.com/hbm4-tok6",
-            source="TrendForce",
-            source_type="specialist_rss",
-            tech="HBM4 stacked DRAM bonding tok6",
-            bottleneck="HBM4 bonding yield tok6",
-            rel=8.9,
+            rel=8.0,
         ),
     ]
 
@@ -621,16 +657,148 @@ def test_arxiv_subcategories_collapse_and_progressive_fatigue_prevents_arxiv_flo
     )
 
     matches = res["matched_database_items"]
-    top6_ids = [m["db_item_id"] for m in matches[:6]]
-    # Both non-arXiv specialist trade items (#6, #7) must appear inside the top 6 instead of 5-6 arXiv!
-    assert 6 in top6_ids[:4]
-    assert 7 in top6_ids[:5]
+    ordered_ids = [m["db_item_id"] for m in matches]
+    assert ordered_ids[:4] == [2, 3, 4, 5]
+    assert 6 in ordered_ids
 
-    # Check that arXiv <-> HF Daily Papers exact same arXiv ID was tagged `paper_mirror` with I_gain < 1.0
-    mirror = next((m for m in matches if m["db_item_id"] == 1), None)
-    if mirror is not None:
-        assert mirror["corroboration_type"] == "paper_mirror"
-        assert mirror["information_gain"] < 1.0
+    mirror = next(m for m in matches if m["db_item_id"] == 1)
+    assert mirror["corroboration_type"] == "paper_mirror"
+    assert mirror["information_gain"] < 1.0
+
+
+def test_exact_arxiv_id_catches_paraphrased_external_trend_in_track2a() -> None:
+    """Paraphrased external headline pointing to the same arXiv ID must match DB paper directly."""
+    cluster = _make_cluster(
+        cid="ext_paraphrase_arxiv",
+        title="Wild new memory stacking trick eliminates decode stalls",
+        url="https://arxiv.org/abs/2612.88888",
+        platforms=["hacker_news", "github"],
+        top_terms=["wild", "stacking", "trick", "eliminates", "stalls"],
+        trend_score=84.0,
+    )
+    db_paper = _make_db_item(
+        1,
+        title="Compute-in-HBM Base-Die Architecture for Sub-4-Bit Transformers",
+        url="https://arxiv.org/abs/2612.88888",
+        source="arXiv / cs.AR",
+        source_type="research",
+        tech="cHBM base-die logic",
+        bottleneck="Autoregressive weight streaming",
+        rel=9.4,
+    )
+
+    res = match_db_items_to_external_trends(
+        external_trends=[cluster],
+        db_items=[db_paper],
+        embedding_engine=None,
+        llm_client=None,
+        min_match_utility=32.0,
+    )
+
+    assert res["has_viral_db_matches"] == "YES"
+    m = res["matched_database_items"][0]
+    assert m["db_item_id"] == 1
+    assert m["combined_match_score"] >= 95.0
+    assert m["corroboration_type"] == "cross_source"
+
+
+def test_exact_artifact_matching_normalizes_http_www_and_ignores_blank_urls() -> None:
+    """Exact URL matching collapses http/https/www/trailing-slash mirrors and never matches blank URLs."""
+    mirror_cluster = _make_cluster(
+        cid="ext_www_mirror",
+        title="Wild new optical chiplet packaging result shocks foundry engineers",
+        url="http://www.semiengineering.com/glass-core-interposer-study/",
+        platforms=["hacker_news", "github"],
+        top_terms=["wild", "optical", "foundry", "engineers"],
+        trend_score=84.0,
+    )
+    blank_url_cluster = _make_cluster(
+        cid="ext_blank_url",
+        title="Unrelated gardening newsletter roundup",
+        url="   ",
+        platforms=["hacker_news"],
+        top_terms=["gardening", "newsletter", "roundup"],
+        trend_score=80.0,
+    )
+    db_article = _make_db_item(
+        1,
+        title="Thermomechanical Reliability of TGV Glass Core Substrates at 120mm Panel Scale",
+        url="https://semiengineering.com/glass-core-interposer-study",
+        source="Semiconductor Engineering",
+        source_type="specialist_rss",
+        tech="TGV glass core substrate",
+        bottleneck="Co-planarity warpage",
+        rel=9.2,
+    )
+    db_unrelated = _make_db_item(
+        2,
+        title="Quantum Cryogenic Dilutor Wiring Attenuation Budget",
+        url="https://arxiv.org/abs/2612.90001",
+        source="arXiv / quant-ph",
+        source_type="research",
+        tech="Cryo coaxial wiring",
+        bottleneck="Thermal load at 10 mK stage",
+        rel=9.0,
+    )
+
+    res = match_db_items_to_external_trends(
+        external_trends=[mirror_cluster, blank_url_cluster],
+        db_items=[db_article, db_unrelated],
+        embedding_engine=None,
+        llm_client=None,
+        min_match_utility=32.0,
+    )
+
+    matches = res["matched_database_items"]
+    assert [m["db_item_id"] for m in matches] == [1]
+    assert matches[0]["combined_match_score"] >= 95.0
+    assert matches[0]["matched_cluster_id"] == "ext_www_mirror"
+
+
+def test_track2a_deduplicates_cross_bot_arxiv_variants_keeping_highest_utility() -> None:
+    """When two upstream bots ingest `/abs/` and `/pdf/` of the same arXiv paper, Track 2A collapses
+    them into a single match and retains the higher-utility record."""
+    cluster = _make_cluster(
+        cid="ext_chbm_paper",
+        title="Compute-in-HBM base-die logic for sub-4-bit decoding",
+        url="https://arxiv.org/abs/2612.70707",
+        platforms=["hacker_news", "github"],
+        top_terms=["compute-in-hbm", "base-die", "sub-4-bit", "decoding"],
+        trend_score=86.0,
+    )
+    low_copy = _make_db_item(
+        1,
+        title="Compute-in-HBM Base-Die Logic for Sub-4-Bit Decoding",
+        url="https://arxiv.org/abs/2612.70707",
+        source="arXiv / cs.AR",
+        source_type="research",
+        tech="Compute-in-HBM base-die",
+        bottleneck="Memory wall",
+        rel=7.5,
+    )
+    high_copy = _make_db_item(
+        2,
+        title="Compute-in-HBM Base-Die Logic for Sub-4-Bit Decoding",
+        url="https://arxiv.org/pdf/2612.70707",
+        source="arXiv / cs.LG",
+        source_type="research",
+        tech="Compute-in-HBM base-die",
+        bottleneck="Autoregressive decode HBM bandwidth ceiling",
+        rel=9.6,
+    )
+
+    res = match_db_items_to_external_trends(
+        external_trends=[cluster],
+        db_items=[low_copy, high_copy],
+        embedding_engine=None,
+        llm_client=None,
+        min_match_utility=32.0,
+    )
+
+    matches = res["matched_database_items"]
+    assert len(matches) == 1
+    assert matches[0]["db_item_id"] == 2
+    assert matches[0]["db_relevance_score"] == 9.6
 
 
 def test_dense_zero_overlap_drift_guard_blocks_unrelated_physics_paper() -> None:
@@ -647,7 +815,6 @@ def test_dense_zero_overlap_drift_guard_blocks_unrelated_physics_paper() -> None
     cluster.centroid_embedding = [1.0, 0.0]
     cluster.centroid_backend = "fake-dense"
 
-    # Unrelated droplet paper with 0.56 cosine drift and zero lexical overlap
     droplet_paper = _make_db_item(
         1,
         title="Capillary viscous gravity scaling for droplet coalescence jumping",
@@ -658,7 +825,6 @@ def test_dense_zero_overlap_drift_guard_blocks_unrelated_physics_paper() -> None
         bottleneck="Capillary viscous scaling",
         rel=8.5,
     )
-    # True conceptual paraphrase with zero exact word overlap but high semantic cosine (0.80)
     paraphrase_item = _make_db_item(
         2,
         title="On-device quantized inference reaches desktop parity",
@@ -690,63 +856,99 @@ def test_dense_zero_overlap_drift_guard_blocks_unrelated_physics_paper() -> None
     )
 
     matched_ids = [m["db_item_id"] for m in res["matched_database_items"]]
-    assert 1 not in matched_ids  # Droplet paper drift blocked before LLM
-    assert 2 in matched_ids  # Strong conceptual paraphrase preserved
+    assert 1 not in matched_ids
+    assert 2 in matched_ids
 
 
-def test_mmr_handles_large_candidate_pool_fast_and_respects_max_matches() -> None:
-    """Regression test for O(M^3) CPU spinlock: 1,500+ matching DB items must finish rapidly and cap output."""
-    clusters = [
-        _make_cluster(
-            cid="ext_fast_1",
-            title="TSMC CoWoS-L interposer warpage yield bottleneck",
-            url="https://github.com/org/cowos-yield",
-            platforms=["github", "hacker_news"],
-            top_terms=["tsmc", "cowos-l", "interposer", "warpage", "yield"],
-            trend_score=85.0,
-        ),
-        _make_cluster(
-            cid="ext_fast_2",
-            title="SGLang FP4 disaggregated KV-cache serving engine",
-            url="https://github.com/org/sglang-fp4",
-            platforms=["github", "hacker_news"],
-            top_terms=["sglang", "fp4", "disaggregated", "kv-cache", "serving"],
-            trend_score=82.0,
-        ),
-    ]
+def test_full_corpus_mmr_scales_to_3500_items_without_150_pool_truncation() -> None:
+    """Full-corpus on-the-fly MMR must scan past index 200 across 3,500 items rapidly in both sparse & dense modes."""
+    cluster_1 = _make_cluster(
+        cid="ext_fast_1",
+        title="TSMC CoWoS-L interposer warpage yield bottleneck",
+        url="https://github.com/org/cowos-yield",
+        platforms=["github", "hacker_news"],
+        top_terms=["tsmc", "cowos-l", "interposer", "warpage", "yield"],
+        trend_score=90.0,
+    )
+    cluster_2 = _make_cluster(
+        cid="ext_fast_2",
+        title="SGLang FP4 disaggregated KV-cache serving engine",
+        url="https://github.com/org/sglang-fp4",
+        platforms=["github", "hacker_news"],
+        top_terms=["sglang", "fp4", "disaggregated", "kv-cache", "serving"],
+        trend_score=74.0,
+    )
 
     db_items = [
         _make_db_item(
             i,
-            title=(
-                f"TSMC CoWoS-L interposer warpage yield analysis #{i}"
-                if i % 2 == 0
-                else f"SGLang FP4 disaggregated KV-cache benchmark #{i}"
-            ),
-            url=f"https://semiengineering.com/article-{i}",
-            source="Semiconductor Engineering" if i % 2 == 0 else "arXiv",
-            tech="TSMC CoWoS-L interposer" if i % 2 == 0 else "SGLang FP4 KV-cache",
-            bottleneck="CoWoS-L warpage yield" if i % 2 == 0 else "KV-cache bandwidth",
-            rel=9.0,
+            title=f"TSMC CoWoS-L interposer warpage yield analysis #{i}",
+            url=f"https://arxiv.org/abs/2612.{i:05d}",
+            source="arXiv / cs.AR",
+            tech="TSMC CoWoS-L interposer",
+            bottleneck="CoWoS-L warpage yield",
+            rel=9.5,
         )
-        for i in range(1, 1501)
+        for i in range(1, 3500)
     ]
+    db_items.append(
+        _make_db_item(
+            3500,
+            title="SGLang FP4 disaggregated KV-cache serving engine breakthrough",
+            url="https://github.com/sgl-project/sglang-fp4-release",
+            source="GitHub Releases",
+            tech="SGLang FP4 disaggregated KV-cache",
+            bottleneck="KV-cache HBM bandwidth",
+            rel=8.5,
+        )
+    )
 
     t0 = time.monotonic()
-    res = match_db_items_to_external_trends(
-        external_trends=clusters,
+    res_sparse = match_db_items_to_external_trends(
+        external_trends=[cluster_1, cluster_2],
         db_items=db_items,
         embedding_engine=None,
         llm_client=None,
-        max_matches=12,
+        max_matches=6,
         min_match_utility=32.0,
         mmr_lambda=0.72,
     )
-    elapsed = time.monotonic() - t0
+    elapsed_sparse = time.monotonic() - t0
+    assert res_sparse["matched_count"] == 6
+    assert elapsed_sparse < 5.0
+    assert res_sparse["matched_database_items"][1]["db_item_id"] == 3500
 
-    assert res["has_viral_db_matches"] == "YES"
-    assert res["matched_count"] == 12
-    assert elapsed < 5.0
+    vec_c1 = [1.0] + [0.0] * 63
+    vec_c2 = [0.0, 1.0] + [0.0] * 62
+    cluster_1.centroid_embedding = vec_c1
+    cluster_1.centroid_backend = "fake-64d"
+    cluster_2.centroid_embedding = vec_c2
+    cluster_2.centroid_backend = "fake-64d"
+
+    class FastDenseEmbedder:
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            mat = np.zeros((len(texts), 64), dtype=np.float32)
+            for idx, txt in enumerate(texts):
+                if "sglang" in txt.lower():
+                    mat[idx, 1] = 1.0
+                else:
+                    mat[idx, 0] = 1.0
+            return mat, "fake-64d"
+
+    t1 = time.monotonic()
+    res_dense = match_db_items_to_external_trends(
+        external_trends=[cluster_1, cluster_2],
+        db_items=db_items,
+        embedding_engine=FastDenseEmbedder(),  # type: ignore[arg-type]
+        llm_client=None,
+        max_matches=6,
+        min_match_utility=32.0,
+        mmr_lambda=0.72,
+    )
+    elapsed_dense = time.monotonic() - t1
+    assert res_dense["matched_count"] == 6
+    assert elapsed_dense < 5.0
+    assert res_dense["matched_database_items"][1]["db_item_id"] == 3500
 
 
 def test_mmr_stops_when_active_llm_verification_budget_is_exhausted() -> None:

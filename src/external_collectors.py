@@ -6,6 +6,8 @@ Design guarantees:
 - Non-200 HTTP errors are logged explicitly and surfaced in `CollectorStatus`.
 - Authenticated social APIs (Bluesky PDS, Reddit OAuth, X API v2) run ONLY when
   valid credentials are configured and are always labeled with their real platform.
+- Filters only non-technical HN monthly job/hiring meta-threads (never bans Show HN
+  or technical discussions).
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -30,15 +33,26 @@ TRACKING_PARAMS = {
 
 # Single-term domain queries for Algolia HN `search_by_date` (Algolia HN query
 # does not support boolean OR syntax, so each query is a concise single term).
+# Covers AI hardware/packaging/memory/photonics, AI software/kernels, and frontier deep-tech.
 DEFAULT_HN_DOMAIN_QUERIES: tuple[str, ...] = (
     "nvidia",
     "tsmc",
     "semiconductor",
+    "photonics",
+    "hbm",
     "llm",
     "inference",
+    "cuda",
     "quantum",
     "robotics",
     "fusion",
+    "biotech",
+)
+
+# Strictly excludes recurring non-technical HN job/hiring meta-threads without banning Show HN.
+_HN_HIRING_META_RE = re.compile(
+    r"^(?:ask\s+hn\s*[:\-–—]?\s*(?:who\s+is\s+hiring|who\s+wants\s+to\s+be\s+hired|freelancer\??)|.+\bis\s+hiring\s*\()",
+    re.IGNORECASE,
 )
 
 
@@ -96,9 +110,11 @@ def _parse_hn_hits(
     out: list[ExternalSignal] = []
     for hit in hits:
         title = str(hit.get("title") or "").strip()
+        if not title or _HN_HIRING_META_RE.match(title):
+            continue
         raw_url = str(hit.get("url") or f"https://news.ycombinator.com/item?id={hit.get('objectID')}").strip()
         url = canonicalize_url(raw_url)
-        if not title or not url or url in seen_urls:
+        if not url or url in seen_urls:
             continue
         seen_urls.add(url)
         pub_dt = _parse_dt_utc(hit.get("created_at_i") or hit.get("created_at"), now)
@@ -222,7 +238,7 @@ def collect_github_velocity(
     max_items: int = 30,
     github_token: str = "",
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Fetch recently created high-star GitHub repos (avoids old repos bumped by typo commits)."""
+    """Fetch recently created high-star GitHub repos across AI systems, silicon, and frontier tech."""
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     created_after = (now - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
@@ -231,9 +247,11 @@ def collect_github_velocity(
     if github_token:
         headers["Authorization"] = f"Bearer {github_token}"
 
+    # Each query stays strictly within GitHub Search API's 5-operator boolean limit
     queries = (
         f"created:>{created_after} stars:>={min_stars} (llm OR inference OR cuda OR triton OR kernel OR agent)",
         f"created:>{created_after} stars:>={min_stars} (semiconductor OR riscv OR robotics OR quantum OR biotech OR photonics)",
+        f"created:>{created_after} stars:>={min_stars} (quantization OR compiler OR vllm OR npu OR humanoid OR crispr)",
     )
 
     signals: list[ExternalSignal] = []

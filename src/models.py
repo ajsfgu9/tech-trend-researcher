@@ -123,6 +123,7 @@ class ExternalTrendCluster:
     avg_velocity_z: float | None = None
     has_historical_baseline: bool = False
     evidence_confidence: float = 1.0
+    effective_evidence_count: float = 1.0
     trend_score: float = 0.0
     top_terms: list[str] = field(default_factory=list)
     similarity_backend: str = "tfidf_bm25"
@@ -148,6 +149,7 @@ class ExternalTrendCluster:
             "label": self.label,
             "trend_score": round(self.trend_score, 2),
             "evidence_confidence": round(self.evidence_confidence, 3),
+            "effective_evidence_count": round(self.effective_evidence_count, 2),
             "signal_count": len(self.signals),
             "platforms": self.platforms,
             "cross_platform_count": len(self.platforms),

@@ -133,8 +133,6 @@ def _create_software_stack_db(db_path: str, rows: list[tuple[Any, ...]]) -> None
 def _build_three_bot_dbs(tmp_path) -> list[SourceDBConfig]:
     now_iso = (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat()
 
-    # Deliberately name hardware DB `agi_hardware_trends2.db` while configuring `agi_hardware_trends.db`
-    # to test single-DB auto-detection.
     hw_actual = str(tmp_path / "hw" / "agi_hardware_trends2.db")
     hw_configured = str(tmp_path / "hw" / "agi_hardware_trends.db")
     _create_hw_or_deeptech_db(
@@ -218,7 +216,7 @@ def test_three_bot_schema_normalization_and_autodetect(tmp_path) -> None:
 
     assert len(items) == 3
     assert {i.bot_name for i in items} == {"ai_hardware", "frontier_deeptech", "ai_software_stack"}
-    assert len({i.composite_id for i in items}) == 3  # No ID collision across DBs
+    assert len({i.composite_id for i in items}) == 3
 
     sw_item = next(i for i in items if i.bot_name == "ai_software_stack")
     assert sw_item.domain == "Inference Serving & KV-Cache Systems"
@@ -245,7 +243,6 @@ def test_no_circular_self_matching_when_external_empty(tmp_path) -> None:
     assert out2["has_viral_db_matches"] == "NO"
     assert out2["matched_count"] == 0
     assert "**NO**" in md
-    # Track 2B still surfaces fresh standalone pre-viral DB picks without polluting Track 2A
     assert out2["previral_count"] >= 1
     assert out2["previral_standalone_picks"][0]["scoring_mode"] == "deterministic"
 
@@ -320,14 +317,12 @@ def test_end_to_end_multi_db_match_telegram_html_and_watcher(tmp_path) -> None:
     assert out2["has_viral_db_matches"] == "YES"
     matched_bots = {m["bot_name"] for m in out2["matched_database_items"]}
     assert "ai_software_stack" in matched_bots
-    assert "frontier_deeptech" not in matched_bots  # SMR should not falsely match SGLang/Postgres
+    assert "frontier_deeptech" not in matched_bots
 
-    # Track 2B should exclude already-matched SGLang URL and pick remaining fresh DB items
     previral_urls = {p["url"] for p in out2["previral_standalone_picks"]}
     assert "https://github.com/sgl-project/sglang/releases/v0.6" not in previral_urls
     assert "https://semiengineering.com/cowos-warpage-2026" in previral_urls
 
-    # Verify Telegram HTML delivery includes both Part 2A and Part 2B
     ok = duplicate_output_to_telegram(
         payload=payload,
         dashboard_md=md,
@@ -340,11 +335,10 @@ def test_end_to_end_multi_db_match_telegram_html_and_watcher(tmp_path) -> None:
     assert ok is True
     assert tg.messages[0]["parse_mode"] == "HTML"
     assert "PART 1: LIVE EXTERNAL TRENDS" in tg.messages[0]["text"]
-    assert "PART 2A: TREND-JACKING DB MATCHES" in tg.messages[0]["text"]
-    assert "PART 2B: PRE-VIRAL STANDALONE X PICKS" in tg.messages[0]["text"]
+    assert "PART 2A: LIVE TREND × BOT DB MATCHES" in tg.messages[0]["text"]
+    assert "PART 2B: PRE-VIRAL X PICKS" in tg.messages[0]["text"]
     assert len(tg.documents) == 2
 
-    # Verify MultiDBStateWatcher detects changes across any of the 3 DBs
     watcher = MultiDBStateWatcher(configs, StateStore(state_db))
     changed1, _ = watcher.check_and_mark_changed(force_inspect=True)
     assert changed1 is True
@@ -359,7 +353,6 @@ def test_platform_normalized_velocity_prevents_hn_crowding_hf_papers(tmp_path) -
     pub_iso = (now - timedelta(hours=2)).isoformat()
 
     signals: list[ExternalSignal] = []
-    # 12 distinct generic HN stories with high raw rates (80/hr to 190/hr)
     for i in range(12):
         signals.append(
             ExternalSignal(
@@ -377,7 +370,6 @@ def test_platform_normalized_velocity_prevents_hn_crowding_hf_papers(tmp_path) -
             )
         )
 
-    # 4 Hugging Face Daily Papers with lower raw rates (2/hr to 10/hr)
     for j, rate_score in enumerate((4.0, 8.0, 12.0, 20.0)):
         signals.append(
             ExternalSignal(
@@ -474,7 +466,6 @@ def test_overlap_coefficient_and_llm_adjacent_plus_previral_scoring(tmp_path) ->
         trigger_reason="test_llm",
     )
 
-    # Confirm bulky tweet-drafting fields are not requested in any LLM prompt
     joined_prompts = "\n".join(captured_prompts)
     for removed_key in (
         "x_hook",
@@ -488,7 +479,6 @@ def test_overlap_coefficient_and_llm_adjacent_plus_previral_scoring(tmp_path) ->
     ):
         assert removed_key not in joined_prompts
 
-    # Confirm full technical input context and internal verification rationale are preserved
     assert "Top Terms:" in joined_prompts
     assert "Thesis:" in joined_prompts
     assert "Domain:" in joined_prompts
@@ -518,10 +508,10 @@ def test_overlap_coefficient_and_llm_adjacent_plus_previral_scoring(tmp_path) ->
         "first_30m_playbook",
     ):
         assert removed_field not in picks[0]
-    assert "Output 2B: Pre-Viral Standalone X Picks" in md
+    assert "Output 2B: Pre-Viral X Picks" in md
 
 
-def test_hn_domain_queries_capture_niche_stories_and_deduplicate() -> None:
+def test_hn_domain_queries_capture_niche_stories_deduplicate_and_filter_hiring_meta() -> None:
     seen_params: list[dict[str, Any]] = []
     now_unix = int(datetime.now(timezone.utc).timestamp()) - 3600
 
@@ -537,12 +527,20 @@ def test_hn_domain_queries_capture_niche_stories_and_deduplicate() -> None:
                         "hits": [
                             {
                                 "objectID": "1",
-                                "title": "General frontpage story",
+                                "title": "Show HN: Open-source FP4 kernel compiler",
                                 "url": "https://example.com/general-1",
                                 "points": 200,
                                 "num_comments": 50,
                                 "created_at_i": now_unix,
-                            }
+                            },
+                            {
+                                "objectID": "99",
+                                "title": "Ask HN: Who is hiring? (December 2026)",
+                                "url": "https://news.ycombinator.com/item?id=99",
+                                "points": 300,
+                                "num_comments": 450,
+                                "created_at_i": now_unix,
+                            },
                         ]
                     },
                 )
@@ -559,10 +557,9 @@ def test_hn_domain_queries_capture_niche_stories_and_deduplicate() -> None:
                                 "num_comments": 4,
                                 "created_at_i": now_unix,
                             },
-                            # Duplicate of general story to test URL dedup
                             {
                                 "objectID": "1",
-                                "title": "General frontpage story",
+                                "title": "Show HN: Open-source FP4 kernel compiler",
                                 "url": "https://example.com/general-1?utm_source=hn",
                                 "points": 200,
                                 "num_comments": 50,
@@ -581,7 +578,8 @@ def test_hn_domain_queries_capture_niche_stories_and_deduplicate() -> None:
     assert st.status == "ok"
     assert len(sigs) == 2
     assert any("TSMC CoWoS-L" in s.title for s in sigs)
-    # Confirm single-term Algolia query params (no boolean OR)
+    assert any("Show HN:" in s.title for s in sigs)
+    assert not any("Who is hiring" in s.title for s in sigs)
     queries_sent = [p.get("query") for p in seen_params if "query" in p]
     assert queries_sent == ["tsmc", "quantum"]
 
@@ -625,7 +623,7 @@ def test_dual_llm_provider_failover_and_header_auth() -> None:
     assert len(calls) == 2
     gem_url, gem_headers = calls[1]
     assert "gemini-3.5-flash-lite:generateContent" in gem_url
-    assert "key=" not in gem_url  # Never leak API key in query string
+    assert "key=" not in gem_url
     assert gem_headers["x-goog-api-key"] == "gem_test_secret"
 
 
