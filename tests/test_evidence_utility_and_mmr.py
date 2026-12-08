@@ -1,6 +1,6 @@
-"""Unit tests for Empirical-Bayes evidence confidence, continuous Information-Gain Match Utility,
-full-corpus on-the-fly topic/cluster MMR (zero publisher bias or pool truncation), exact artifact
-linking, and non-restrictive breakout preservation."""
+"""Unit tests for dependence-discounted Empirical-Bayes evidence confidence, continuous
+Information-Gain Match Utility, full-corpus on-the-fly topic/cluster MMR (zero publisher bias
+or pool truncation), exact artifact linking, and non-restrictive breakout preservation."""
 
 from __future__ import annotations
 
@@ -190,6 +190,148 @@ def test_empirical_bayes_shrinks_weak_hn_fluke_but_preserves_hn_exclusive_breako
 
     assert weak.evidence_confidence <= 0.20
     assert weak.trend_score <= 8.0
+
+
+def test_dependence_discounted_noisy_or_handles_duplicates_syndication_and_same_paper_across_platforms(tmp_path) -> None:
+    """Same-platform duplicates/syndicated articles must NOT inflate Noisy-OR confidence,
+    and the same underlying paper across multiple platforms must produce strictly lower
+    confidence & N_eff than genuinely independent stories with identical engagement."""
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    pub_iso = (now - timedelta(hours=2)).isoformat()
+
+    # 1. Same-platform duplicated / syndicated copies (3 copies of same paper/headline on HN)
+    dup_signals = [
+        ExternalSignal(
+            signal_id="hn_dup_1",
+            platform="hacker_news",
+            source_name="Hacker News",
+            url="https://arxiv.org/abs/2612.33333",
+            title="Compute-in-HBM Base Die Architecture Cuts Decode Energy 40%",
+            summary="Compute-in-HBM base die simulation and energy breakdown.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,  # E = 25, prior = 25 -> c = 0.50
+            age_hours=2.0,
+        ),
+        ExternalSignal(
+            signal_id="hn_dup_2",
+            platform="hacker_news",
+            source_name="Hacker News",
+            url="https://arxiv.org/pdf/2612.33333",
+            title="Compute-in-HBM Base Die Architecture Cuts Decode Energy 40%",
+            summary="PDF mirror of Compute-in-HBM base die simulation.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,
+            age_hours=2.0,
+        ),
+        ExternalSignal(
+            signal_id="hn_syndicated_3",
+            platform="hacker_news",
+            source_name="Hacker News",
+            url="https://yahoo.example.com/syndicated-chbm-copy",
+            title="Compute-in-HBM Base Die Architecture Cuts Decode Energy 40%",
+            summary="Syndicated copy of Compute-in-HBM base die simulation.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,
+            age_hours=2.0,
+        ),
+    ]
+    dup_clusters = detect_external_trends(
+        signals=dup_signals,
+        state_store=StateStore(str(tmp_path / "dup_state.db")),
+        embedding_engine=None,
+        top_n=10,
+    )
+    assert len(dup_clusters) == 1
+    # All 3 copies on the same platform collapse to N_eff = 1.0 and C = 0.50 (NOT 1 - 0.5^3 = 0.875)
+    assert dup_clusters[0].effective_evidence_count == 1.0
+    assert abs(dup_clusters[0].evidence_confidence - 0.50) < 0.01
+
+    # 2. Same underlying paper appearing across 2 different platforms (HN + HF Daily Papers)
+    same_paper_cross = [
+        ExternalSignal(
+            signal_id="hn_paper",
+            platform="hacker_news",
+            source_name="Hacker News",
+            url="https://arxiv.org/abs/2612.44444",
+            title="Compute-in-HBM Base Die Cuts Decode Energy 40%",
+            summary="HN thread on Compute-in-HBM paper.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,  # c = 0.50 (small-platform prior 25)
+            age_hours=2.0,
+        ),
+        ExternalSignal(
+            signal_id="hf_paper",
+            platform="hf_daily_papers",
+            source_name="Hugging Face Daily Papers",
+            url="https://huggingface.co/papers/2612.44444",
+            title="Compute-in-HBM Base Die Cuts Decode Energy 40%",
+            summary="HF Daily Papers mirror of Compute-in-HBM paper.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,  # c = 0.50
+            age_hours=2.0,
+        ),
+    ]
+    mirror_clusters = detect_external_trends(
+        signals=same_paper_cross,
+        state_store=StateStore(str(tmp_path / "mirror_state.db")),
+        embedding_engine=None,
+        top_n=10,
+    )
+    assert len(mirror_clusters) == 1
+    # 1 + 0.45 = 1.45 effective evidence; C = 1 - 0.5^1.45 ≈ 0.634 (above 0.50, below independent 0.75)
+    assert mirror_clusters[0].effective_evidence_count == 1.45
+    assert 0.60 < mirror_clusters[0].evidence_confidence < 0.67
+
+    # 3. Two genuinely independent stories on 2 platforms with identical engagement (c = 0.50 each)
+    indep_cross = [
+        ExternalSignal(
+            signal_id="hn_blog",
+            platform="hacker_news",
+            source_name="Hacker News",
+            url="https://semiengineering.com/chbm-thermal-analysis",
+            title="Thermal Modeling of Compute-in-HBM Base-Die Stacks for 2027 Accelerators",
+            summary="Independent packaging thermal study on Compute-in-HBM stacks.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,  # c = 0.50
+            age_hours=2.0,
+        ),
+        ExternalSignal(
+            signal_id="gh_sim",
+            platform="github",
+            source_name="GitHub Velocity",
+            url="https://github.com/open-silicon/chbm-sim",
+            title="chbm-sim: Open RTL Simulator for Compute-in-HBM Base-Die Stacks",
+            summary="Open-source simulator benchmarking Compute-in-HBM accelerator decode throughput.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=25.0,
+            comments=0.0,  # c = 0.50
+            age_hours=2.0,
+        ),
+    ]
+    indep_clusters = detect_external_trends(
+        signals=indep_cross,
+        state_store=StateStore(str(tmp_path / "indep_state.db")),
+        embedding_engine=None,
+        top_n=10,
+    )
+    assert len(indep_clusters) == 1
+    assert indep_clusters[0].effective_evidence_count == 2.0
+    assert abs(indep_clusters[0].evidence_confidence - 0.75) < 0.01
+    assert indep_clusters[0].evidence_confidence > mirror_clusters[0].evidence_confidence > dup_clusters[0].evidence_confidence
 
 
 def test_utility_sinks_weak_show_hn_self_echo_but_preserves_mid_and_mega_exclusive_breakouts() -> None:
@@ -514,11 +656,9 @@ def test_full_corpus_mmr_has_zero_publisher_bias_across_distinct_breakouts_and_c
 
     matches = res["matched_database_items"]
     ordered_ids = [m["db_item_id"] for m in matches]
-    # All 4 higher-utility distinct arXiv breakthroughs stay strictly ahead of lower-utility #6
     assert ordered_ids[:4] == [2, 3, 4, 5]
     assert 6 in ordered_ids
 
-    # Exact arXiv <-> HF Daily Papers mirror is still tagged `paper_mirror` with I_gain < 1.0
     mirror = next(m for m in matches if m["db_item_id"] == 1)
     assert mirror["corroboration_type"] == "paper_mirror"
     assert mirror["information_gain"] < 1.0
@@ -638,7 +778,6 @@ def test_full_corpus_mmr_scales_to_3500_items_without_150_pool_truncation() -> N
         trend_score=74.0,
     )
 
-    # 3,499 high-utility duplicates on cluster_1 + 1 distinct breakthrough on cluster_2 at rank #3500
     db_items = [
         _make_db_item(
             i,
@@ -663,7 +802,6 @@ def test_full_corpus_mmr_scales_to_3500_items_without_150_pool_truncation() -> N
         )
     )
 
-    # 1. Sparse TF-IDF full-corpus run
     t0 = time.monotonic()
     res_sparse = match_db_items_to_external_trends(
         external_trends=[cluster_1, cluster_2],
@@ -677,10 +815,8 @@ def test_full_corpus_mmr_scales_to_3500_items_without_150_pool_truncation() -> N
     elapsed_sparse = time.monotonic() - t0
     assert res_sparse["matched_count"] == 6
     assert elapsed_sparse < 5.0
-    # Item #3500 (cluster_2) was ranked 3,500th by raw utility — full-corpus MMR MUST reach it as Pick #2!
     assert res_sparse["matched_database_items"][1]["db_item_id"] == 3500
 
-    # 2. Dense 64-D full-corpus run
     vec_c1 = [1.0] + [0.0] * 63
     vec_c2 = [0.0, 1.0] + [0.0] * 62
     cluster_1.centroid_embedding = vec_c1
