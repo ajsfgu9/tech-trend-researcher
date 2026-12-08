@@ -37,10 +37,11 @@ engine operating strictly on fresh (<=72h fail-closed) upstream bot DB items:
    - Rotates out items already surfaced within `cooldown_hours` whenever unseen fresh
      candidates exist, with graceful fallback if all fresh candidates were surfaced.
 
-5. Calibrated X-Native LLM Synthesis & Score Blending:
-   - Passes full quantitative telemetry (age, convergence, novelty, cashtags, adjacent
+5. Lean X-Native LLM Scoring & Blending:
+   - Passes quantitative telemetry (age, convergence, novelty, cashtags, adjacent
      live trend) into `DualLLMClient.score_previral_db_items()` and ranks final picks
-     by `blended_previral_score = 0.60 * llm_score + 0.40 * quant_score`.
+     by `blended_previral_score = 0.60 * llm_score + 0.40 * quant_score`, returning
+     only scores, cashtags, and concise item overviews without drafting tweet copy.
 """
 
 from __future__ import annotations
@@ -279,8 +280,6 @@ class _FreshCandidate:
     corpus_novelty: float = 0.75
     adjacent_trend_label: str = ""
     adjacent_trend_sim: float = 0.0
-    archetype: str = "architecture_breakdown"
-    recommended_format: str = "single_post_with_chart"
     breakdown: dict[str, float] = field(default_factory=dict)
     surface_count: int = 0
     in_cooldown: bool = False
@@ -330,26 +329,6 @@ def _score_source_asymmetry(item: BotDBItem) -> tuple[float, str]:
     if any(k in src for k in MAINSTREAM_SATURATED_SOURCES):
         return 1.5, ""
     return 5.0, ""
-
-
-def _classify_x_archetype(
-    metrics: list[str],
-    polarity_hits: list[str],
-    cashtags: list[str],
-    item: BotDBItem,
-) -> tuple[str, str]:
-    low = f"{item.title} {item.bottleneck_addressed} {item.domain}".lower()
-    if any(w in low for w in ("replaces", "beats", "outperforms", "vs", "versus", "kills", "obsolete")):
-        return "david_vs_goliath", "single_post_with_chart"
-    if cashtags and any(
-        w in low for w in ("yield", "warpage", "cowos", "packaging", "wafer", "fab", "shortage", "capex", "margin", "euv", "hbm")
-    ):
-        return "supply_chain_alpha", "3_post_mini_thread"
-    if len(metrics) >= 2:
-        return "benchmark_shock", "single_post_with_chart"
-    if len(polarity_hits) >= 2 or len(item.bottleneck_addressed.strip()) >= 25:
-        return "contrarian_bottleneck", "3_post_mini_thread"
-    return "architecture_breakdown", "single_post_with_chart"
 
 
 def _compute_similarity_blocks(
@@ -560,16 +539,12 @@ def _score_candidate(
     else:
         raw_total = round(raw_total, 1)
 
-    archetype, rec_fmt = _classify_x_archetype(metrics, polarity_hits, cashtags, item)
-
     cand.quant_score = raw_total
     cand.drivers = drivers[:5]
     cand.cashtags = cashtags[:5]
     cand.entities = entities[:5]
     cand.metrics = metrics[:5]
     cand.polarity_hits = polarity_hits[:5]
-    cand.archetype = archetype
-    cand.recommended_format = rec_fmt
     cand.breakdown = {
         "reply_polarity": round(reply_pts, 1),
         "copy_link_share_density": round(share_density_pts, 1),
@@ -635,43 +610,6 @@ def _build_diverse_shortlist(candidates: list[_FreshCandidate], limit: int = 15)
 
     selected.sort(key=lambda c: (c.quant_score, c.item.relevance_score, -c.age_hours), reverse=True)
     return selected
-
-
-def _build_deterministic_x_copy(cand: _FreshCandidate) -> dict[str, str]:
-    """Generate crisp, zero-URL, non-generic deterministic X copy for --no-llm fallback."""
-    it = cand.item
-    bottleneck = it.bottleneck_addressed or it.domain or "this system bottleneck"
-    tech = it.specific_tech or it.title[:65]
-    metric_tag = f" ({cand.metrics[0]})" if cand.metrics else ""
-    cash_prefix = f"{' '.join(cand.cashtags[:2])} — " if cand.cashtags else ""
-
-    if cand.archetype == "benchmark_shock" and cand.metrics:
-        x_hook = f"{cash_prefix}{tech} just posted {cand.metrics[0]} on {bottleneck}. {it.why_it_matters}"[:240]
-    elif cand.archetype == "supply_chain_alpha":
-        x_hook = f"{cash_prefix}Supply-chain check: {bottleneck}{metric_tag}. {tech} — {it.why_it_matters}"[:240]
-    elif cand.archetype == "david_vs_goliath":
-        x_hook = f"{cash_prefix}{tech} is directly challenging the incumbent stack on {bottleneck}{metric_tag}."[:240]
-    else:
-        x_hook = f"{cash_prefix}{tech}{metric_tag} targets {bottleneck}. {it.why_it_matters}"[:240]
-
-    sniper_reply = f"Primary data point on {bottleneck}: {it.title[:120]}{metric_tag}"[:220]
-    reply_prompt = f"Does {tech[:55]} actually clear {bottleneck[:55]}, or just move the wall downstream?"
-    visual_idea = (
-        f"Native 3-row spec/delta table highlighting {', '.join(cand.metrics[:2])} from {it.source}."
-        if cand.metrics
-        else f"Crop the primary architecture/benchmark figure from {it.source} (put link in reply #1)."
-    )
-    playbook = (
-        "Post native chart/table with zero URL in root tweet; put source link in reply #1, space "
-        "posts apart for Phoenix Author Diversity, and reply to early pushbacks within 1-2h."
-    )
-    return {
-        "x_hook": x_hook,
-        "sniper_reply_angle": sniper_reply,
-        "reply_prompt": reply_prompt,
-        "visual_idea": visual_idea,
-        "first_30m_playbook": playbook,
-    }
 
 
 def select_previral_standalone_picks(
@@ -816,8 +754,6 @@ def select_previral_standalone_picks(
             "corpus_novelty_pct": int(round(c.corpus_novelty * 100)),
             "target_cashtags": c.cashtags,
             "adjacent_external_trend": c.adjacent_trend_label,
-            "x_archetype": c.archetype,
-            "x_signal_breakdown": c.breakdown,
         }
         for c in shortlist
     }
@@ -849,7 +785,6 @@ def select_previral_standalone_picks(
                     + cand.cashtags
                 )
             )[:5]
-            det_copy = _build_deterministic_x_copy(cand)
             picks.append(
                 PreViralPick(
                     bot_name=it.bot_name,
@@ -864,19 +799,13 @@ def select_previral_standalone_picks(
                     specific_tech=it.specific_tech,
                     bottleneck_addressed=it.bottleneck_addressed,
                     x_virality_score=round(llm_score, 1),
+                    why_it_matters=it.why_it_matters,
                     virality_drivers=merged_drivers,
                     scoring_mode="llm",
-                    x_hook=str(lp.get("x_hook") or "").strip() or det_copy["x_hook"],
-                    sniper_reply_angle=str(lp.get("sniper_reply_angle") or "").strip() or det_copy["sniper_reply_angle"],
-                    reply_prompt=str(lp.get("reply_prompt") or "").strip() or det_copy["reply_prompt"],
-                    visual_idea=str(lp.get("visual_idea") or "").strip() or det_copy["visual_idea"],
                     published_age_hours=cand.age_hours,
                     quant_previral_score=cand.quant_score,
                     blended_previral_score=blended,
-                    x_archetype=str(lp.get("x_archetype") or "").strip() or cand.archetype,
                     target_cashtags=cashtags,
-                    recommended_format=str(lp.get("recommended_format") or "").strip() or cand.recommended_format,
-                    first_30m_playbook=str(lp.get("first_30m_playbook") or "").strip() or det_copy["first_30m_playbook"],
                     convergence_count=cand.convergence_count,
                     corpus_novelty=cand.corpus_novelty,
                     adjacent_external_trend=cand.adjacent_trend_label,
@@ -891,7 +820,6 @@ def select_previral_standalone_picks(
             if cand.quant_score < 42.0:
                 continue
             it = cand.item
-            det_copy = _build_deterministic_x_copy(cand)
             picks.append(
                 PreViralPick(
                     bot_name=it.bot_name,
@@ -906,19 +834,13 @@ def select_previral_standalone_picks(
                     specific_tech=it.specific_tech,
                     bottleneck_addressed=it.bottleneck_addressed,
                     x_virality_score=cand.quant_score,
+                    why_it_matters=it.why_it_matters,
                     virality_drivers=cand.drivers,
                     scoring_mode="deterministic",
-                    x_hook=det_copy["x_hook"],
-                    sniper_reply_angle=det_copy["sniper_reply_angle"],
-                    reply_prompt=det_copy["reply_prompt"],
-                    visual_idea=det_copy["visual_idea"],
                     published_age_hours=cand.age_hours,
                     quant_previral_score=cand.quant_score,
                     blended_previral_score=cand.quant_score,
-                    x_archetype=cand.archetype,
                     target_cashtags=cand.cashtags,
-                    recommended_format=cand.recommended_format,
-                    first_30m_playbook=det_copy["first_30m_playbook"],
                     convergence_count=cand.convergence_count,
                     corpus_novelty=cand.corpus_novelty,
                     adjacent_external_trend=cand.adjacent_trend_label,

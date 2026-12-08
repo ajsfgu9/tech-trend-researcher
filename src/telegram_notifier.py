@@ -21,8 +21,25 @@ def _esc(value: Any) -> str:
     return html.escape(str(value or ""), quote=False)
 
 
+def _truncate(value: Any, max_len: int) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= max_len:
+        return text
+    if max_len <= 1:
+        return text[:max_len]
+    return text[: max_len - 1].rstrip() + "…"
+
+
+def _brief_overview(*candidates: Any, max_len: int = 120) -> str:
+    for candidate in candidates:
+        text = " ".join(str(candidate or "").split())
+        if text:
+            return _truncate(text, max_len)
+    return ""
+
+
 def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "scheduled") -> str:
-    """Format the two-part trend, Track 2A utility/MMR match, and Track 2B pre-viral report as valid Telegram HTML."""
+    """Format a compact two-part trend, Track 2A match, and Track 2B pre-viral digest as valid Telegram HTML."""
     gen_at = _esc(payload.get("generated_at_utc", datetime.now(timezone.utc).isoformat()))
     out1 = payload.get("output_1_external_trends", [])
     out2 = payload.get("output_2_database_viral_matches", {})
@@ -55,16 +72,17 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
         for idx, tr in enumerate(out1[:8], start=1):
             platforms = ", ".join(tr.get("platforms", []))
             analysis = tr.get("llm_analysis") or {}
-            summary = str(analysis.get("summary") or "")[:180]
+            summary = _truncate(str(analysis.get("summary") or ""), 120)
             lead_url = ""
             sources = tr.get("sources") or []
             if sources and sources[0].get("url"):
                 lead_url = str(sources[0]["url"])
 
+            label_text = _esc(_truncate(tr.get("label", "Trend"), 100))
             title_html = (
-                f'<a href="{html.escape(lead_url, quote=True)}">{_esc(tr.get("label", "Trend")[:100])}</a>'
+                f'<a href="{html.escape(lead_url, quote=True)}">{label_text}</a>'
                 if lead_url.startswith(("http://", "https://"))
-                else _esc(tr.get("label", "Trend")[:100])
+                else label_text
             )
             conf_val = tr.get("evidence_confidence")
             conf_part = (
@@ -80,11 +98,11 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
             lines.append(
                 f"<b>{idx:02d}. {title_html}</b>\n"
                 f"• Score: <code>{tr.get('trend_score', 0):.1f}</code>{conf_part} | "
-                f"Rate: <code>{tr.get('max_engagement_rate_per_hour', 0):.1f}/hr</code>{z_part}\n"
-                f"• Platforms: <code>{_esc(platforms)}</code> ({tr.get('signal_count', 0)} signal(s))"
+                f"Rate: <code>{tr.get('max_engagement_rate_per_hour', 0):.1f}/hr</code>{z_part} | "
+                f"<code>{_esc(platforms)}</code> ({tr.get('signal_count', 0)})"
             )
             if summary:
-                lines.append(f"• Note: {_esc(summary)}")
+                lines.append(f"• {_esc(summary)}")
             lines.append("")
 
     lines.extend(
@@ -101,7 +119,7 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
     if out2.get("has_viral_db_matches") == "YES":
         for m in out2.get("matched_database_items", [])[:6]:
             url = str(m.get("url") or "")
-            title = _esc(str(m.get("title") or "")[:95])
+            title = _esc(_truncate(str(m.get("title") or ""), 95))
             title_link = (
                 f'<a href="{html.escape(url, quote=True)}">{title}</a>'
                 if url.startswith(("http://", "https://"))
@@ -118,18 +136,18 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
             lines.append(
                 f"🎯 <b>[{_esc(m.get('bot_name'))} #{m.get('db_item_id')} | {_esc(mtype)}] {title_link}</b>\n"
                 f"• {util_part}Match: <code>{m.get('combined_match_score', 0):.1f}%</code> | "
-                f"Origin: <code>{_esc(corr)}</code> | "
-                f"DB Rel: <code>{m.get('db_relevance_score', 0):.1f}</code>\n"
-                f"• Live Trend: <code>{_esc(str(m.get('matched_trend_label') or '')[:80])}</code>"
+                f"<code>{_esc(corr)}</code> | "
+                f"Rel: <code>{m.get('db_relevance_score', 0):.1f}</code>\n"
+                f"• Trend: <code>{_esc(_truncate(str(m.get('matched_trend_label') or ''), 80))}</code>"
             )
-            if m.get("llm_rationale"):
-                lines.append(f"• Link: {_esc(str(m['llm_rationale'])[:180])}")
-            if m.get("llm_x_hook"):
-                lines.append(f"• X Hook: <i>{_esc(str(m['llm_x_hook'])[:240])}</i>")
-            if m.get("llm_sniper_reply"):
-                lines.append(f"• Sniper Reply: <i>{_esc(str(m['llm_sniper_reply'])[:220])}</i>")
-            if m.get("llm_visual_idea"):
-                lines.append(f"• Visual: {_esc(str(m['llm_visual_idea'])[:150])}")
+            overview = _brief_overview(
+                m.get("why_it_matters"),
+                m.get("bottleneck_addressed"),
+                m.get("specific_tech"),
+                max_len=120,
+            )
+            if overview:
+                lines.append(f"• {_esc(overview)}")
             lines.append("")
 
     previral_picks = out2.get("previral_standalone_picks") or []
@@ -145,44 +163,35 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
     else:
         for p in previral_picks[:4]:
             url = str(p.get("url") or "")
-            title = _esc(str(p.get("title") or "")[:95])
+            title = _esc(_truncate(str(p.get("title") or ""), 95))
             title_link = (
                 f'<a href="{html.escape(url, quote=True)}">{title}</a>'
                 if url.startswith(("http://", "https://"))
                 else title
             )
             age_val = p.get("published_age_hours")
-            age_part = f" | Age: <code>{age_val:.0f}h</code>" if isinstance(age_val, (int, float)) else ""
+            age_part = f" | <code>{age_val:.0f}h</code>" if isinstance(age_val, (int, float)) else ""
             quant_val = p.get("quant_previral_score")
-            quant_part = f" (Quant: <code>{quant_val:.1f}</code>)" if isinstance(quant_val, (int, float)) and quant_val > 0 else ""
-            arch = str(p.get("x_archetype") or "").strip()
+            quant_part = (
+                f" (Quant: <code>{quant_val:.1f}</code>)"
+                if isinstance(quant_val, (int, float)) and quant_val > 0
+                else ""
+            )
             tags = " ".join(p.get("target_cashtags") or [])
-            fmt = str(p.get("recommended_format") or "").strip()
-            drivers = ", ".join(p.get("virality_drivers") or [])[:150]
+            tags_part = f" | <code>{_esc(tags)}</code>" if tags else ""
             lines.append(
                 f"🚀 <b>[{_esc(p.get('bot_name'))} #{p.get('db_item_id')}] {title_link}</b>\n"
-                f"• X Virality: <code>{p.get('x_virality_score', 0):.1f}/100</code>{quant_part}{age_part} | "
-                f"Mode: <code>{_esc(p.get('scoring_mode') or 'deterministic')}</code>"
+                f"• X Score: <code>{p.get('x_virality_score', 0):.1f}</code>{quant_part}{age_part}{tags_part}"
             )
-            meta_bits = []
-            if arch:
-                meta_bits.append(f"Archetype: <code>{_esc(arch)}</code>")
-            if tags:
-                meta_bits.append(f"Cashtags: <code>{_esc(tags)}</code>")
-            if fmt:
-                meta_bits.append(f"Format: <code>{_esc(fmt)}</code>")
-            if meta_bits:
-                lines.append("• " + " | ".join(meta_bits))
-            if drivers:
-                lines.append(f"• Drivers: {_esc(drivers)}")
-            if p.get("x_hook"):
-                lines.append(f"• X Hook: <i>{_esc(str(p['x_hook'])[:240])}</i>")
-            if p.get("sniper_reply_angle"):
-                lines.append(f"• Sniper Reply: <i>{_esc(str(p['sniper_reply_angle'])[:220])}</i>")
-            if p.get("visual_idea"):
-                lines.append(f"• Visual: {_esc(str(p['visual_idea'])[:150])}")
-            if p.get("first_30m_playbook"):
-                lines.append(f"• 30m Playbook: {_esc(str(p['first_30m_playbook'])[:180])}")
+            overview = _brief_overview(
+                p.get("why_it_matters"),
+                p.get("bottleneck_addressed"),
+                p.get("specific_tech"),
+                ", ".join(p.get("virality_drivers") or []),
+                max_len=120,
+            )
+            if overview:
+                lines.append(f"• {_esc(overview)}")
             lines.append("")
 
     return "\n".join(lines).strip()

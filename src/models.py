@@ -214,11 +214,6 @@ class DBViralMatch:
     corroboration_type: str = "cross_source"  # cross_source | same_platform_related | paper_mirror | self_echo
     match_type: str = "direct"  # direct | adjacent
     llm_verified: bool | None = None
-    llm_rationale: str = ""
-    llm_x_hook: str = ""
-    llm_sniper_reply: str = ""
-    llm_reply_prompt: str = ""
-    llm_visual_idea: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -240,19 +235,13 @@ class PreViralPick:
     specific_tech: str
     bottleneck_addressed: str
     x_virality_score: float
+    why_it_matters: str = ""
     virality_drivers: list[str] = field(default_factory=list)
     scoring_mode: str = "deterministic"  # llm | deterministic
-    x_hook: str = ""
-    sniper_reply_angle: str = ""
-    reply_prompt: str = ""
-    visual_idea: str = ""
     published_age_hours: float | None = None
     quant_previral_score: float = 0.0
     blended_previral_score: float = 0.0
-    x_archetype: str = ""
     target_cashtags: list[str] = field(default_factory=list)
-    recommended_format: str = ""
-    first_30m_playbook: str = ""
     convergence_count: int = 1
     corpus_novelty: float = 1.0
     adjacent_external_trend: str = ""

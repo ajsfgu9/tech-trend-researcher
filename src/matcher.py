@@ -574,11 +574,6 @@ def match_db_items_to_external_trends(
 
         llm_verified: bool | None = None
         match_type = "direct"
-        rationale = ""
-        x_hook = ""
-        sniper_reply = ""
-        reply_prompt = ""
-        visual_idea = ""
 
         if (
             llm_client is not None
@@ -590,10 +585,6 @@ def match_db_items_to_external_trends(
             llm_verified = verdict.get("is_true_match")
             match_type = str(verdict.get("match_type") or "direct")
             rationale = str(verdict.get("rationale") or "")
-            x_hook = str(verdict.get("x_hook") or "")
-            sniper_reply = str(verdict.get("sniper_reply_angle") or "")
-            reply_prompt = str(verdict.get("reply_prompt") or "")
-            visual_idea = str(verdict.get("visual_idea") or "")
             if llm_verified is False:
                 log.info(
                     "LLM rejected false-positive match [%s #%d] vs '%s': %s",
@@ -640,11 +631,6 @@ def match_db_items_to_external_trends(
                 corroboration_type=cand.corroboration_type,
                 match_type=match_type if match_type in {"direct", "adjacent"} else "direct",
                 llm_verified=llm_verified,
-                llm_rationale=rationale,
-                llm_x_hook=x_hook,
-                llm_sniper_reply=sniper_reply,
-                llm_reply_prompt=reply_prompt,
-                llm_visual_idea=visual_idea,
             )
         )
 

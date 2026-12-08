@@ -369,6 +369,7 @@ def test_previral_x_ranks_high_polarity_metrics_and_convergence_over_pr_fluff() 
     assert top["published_age_hours"] == 4.0
     assert top["quant_previral_score"] >= 65.0
     assert top["x_signal_breakdown"]["convergence"] >= 5.0
+    assert "Interposer warpage caps" in top["why_it_matters"]
 
 
 def test_previral_cooldown_rotates_to_unseen_fresh_items_across_runs(tmp_path) -> None:
@@ -428,7 +429,7 @@ def test_previral_cooldown_rotates_to_unseen_fresh_items_across_runs(tmp_path) -
 
 
 def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
-    """LLM Track 2B prompt must receive age/convergence/cashtags telemetry and blend 60/40 with quant score."""
+    """LLM Track 2B prompt receives full context + telemetry, blends 60/40, and omits tweet copy."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_5h = (now - timedelta(hours=5)).isoformat()
     captured_prompts: list[str] = []
@@ -484,15 +485,8 @@ def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
                     {
                         "composite_id": "ai_hardware:10",
                         "x_virality_score": 90,
-                        "x_archetype": "supply_chain_alpha",
                         "target_cashtags": ["$ASML", "$TSM"],
-                        "recommended_format": "single_post_with_chart",
                         "virality_drivers": ["22% 1.4nm yield hit", "High-NA pellicle debate"],
-                        "x_hook": "$ASML High-NA EUV stochastic mask defects just showed a 22% yield cliff at 1.4nm pitch.",
-                        "sniper_reply_angle": "The real High-NA bottleneck is the 14% pellicle transmission hit driving stochastic defects.",
-                        "reply_prompt": "Does TSMC delay High-NA another node and stick with multi-patterning?",
-                        "visual_idea": "Crop defect-density vs NA curve + 3-row 0.33 NA vs 0.55 NA table.",
-                        "first_30m_playbook": "Post cropped yield curve with zero root URL; put link in reply #1 and engage foundry pushback in 30m.",
                     }
                 ]
             }
@@ -518,9 +512,11 @@ def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
     assert len(picks) == 1
     p = picks[0]
     assert p["scoring_mode"] == "llm"
-    assert p["x_archetype"] == "supply_chain_alpha"
-    assert p["recommended_format"] == "single_post_with_chart"
     assert "$ASML" in p["target_cashtags"]
-    assert p["first_30m_playbook"]
+    assert "Mask pellicle transmission drops 14%" in p["why_it_matters"]
     assert p["blended_previral_score"] == round(0.60 * 90.0 + 0.40 * p["quant_previral_score"], 1)
     assert captured_prompts and "Age: 5.0h" in captured_prompts[0] and "$ASML" in captured_prompts[0]
+    assert "Domain:" in captured_prompts[0] and "Thesis:" in captured_prompts[0]
+    for removed in ("x_hook", "sniper_reply_angle", "visual_idea", "first_30m_playbook", "x_archetype", "recommended_format"):
+        assert removed not in captured_prompts[0]
+        assert removed not in p
