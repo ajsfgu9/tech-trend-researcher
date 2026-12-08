@@ -16,6 +16,8 @@ log = logging.getLogger(__name__)
 
 
 def touch_heartbeat(heartbeat_path: str) -> None:
+    if not heartbeat_path:
+        return
     try:
         atomic_write_text(
             heartbeat_path,
