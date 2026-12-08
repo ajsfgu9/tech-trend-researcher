@@ -195,7 +195,7 @@ def test_empirical_bayes_shrinks_weak_hn_fluke_but_preserves_hn_exclusive_breako
 def test_dependence_discounted_noisy_or_handles_duplicates_syndication_and_same_paper_across_platforms(tmp_path) -> None:
     """Same-platform duplicates/syndicated articles must NOT inflate Noisy-OR confidence,
     and the same underlying paper across multiple platforms must produce strictly lower
-    confidence & N_eff than genuinely independent stories with identical engagement."""
+    confidence, N_eff, and trend_score than genuinely independent stories with identical engagement."""
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     pub_iso = (now - timedelta(hours=2)).isoformat()
@@ -332,6 +332,8 @@ def test_dependence_discounted_noisy_or_handles_duplicates_syndication_and_same_
     assert indep_clusters[0].effective_evidence_count == 2.0
     assert abs(indep_clusters[0].evidence_confidence - 0.75) < 0.01
     assert indep_clusters[0].evidence_confidence > mirror_clusters[0].evidence_confidence > dup_clusters[0].evidence_confidence
+    assert indep_clusters[0].trend_score > mirror_clusters[0].trend_score > dup_clusters[0].trend_score
+    assert indep_clusters[0].trend_score - mirror_clusters[0].trend_score >= 8.0
 
 
 def test_utility_sinks_weak_show_hn_self_echo_but_preserves_mid_and_mega_exclusive_breakouts() -> None:
@@ -751,6 +753,52 @@ def test_exact_artifact_matching_normalizes_http_www_and_ignores_blank_urls() ->
     assert [m["db_item_id"] for m in matches] == [1]
     assert matches[0]["combined_match_score"] >= 95.0
     assert matches[0]["matched_cluster_id"] == "ext_www_mirror"
+
+
+def test_track2a_deduplicates_cross_bot_arxiv_variants_keeping_highest_utility() -> None:
+    """When two upstream bots ingest `/abs/` and `/pdf/` of the same arXiv paper, Track 2A collapses
+    them into a single match and retains the higher-utility record."""
+    cluster = _make_cluster(
+        cid="ext_chbm_paper",
+        title="Compute-in-HBM base-die logic for sub-4-bit decoding",
+        url="https://arxiv.org/abs/2612.70707",
+        platforms=["hacker_news", "github"],
+        top_terms=["compute-in-hbm", "base-die", "sub-4-bit", "decoding"],
+        trend_score=86.0,
+    )
+    low_copy = _make_db_item(
+        1,
+        title="Compute-in-HBM Base-Die Logic for Sub-4-Bit Decoding",
+        url="https://arxiv.org/abs/2612.70707",
+        source="arXiv / cs.AR",
+        source_type="research",
+        tech="Compute-in-HBM base-die",
+        bottleneck="Memory wall",
+        rel=7.5,
+    )
+    high_copy = _make_db_item(
+        2,
+        title="Compute-in-HBM Base-Die Logic for Sub-4-Bit Decoding",
+        url="https://arxiv.org/pdf/2612.70707",
+        source="arXiv / cs.LG",
+        source_type="research",
+        tech="Compute-in-HBM base-die",
+        bottleneck="Autoregressive decode HBM bandwidth ceiling",
+        rel=9.6,
+    )
+
+    res = match_db_items_to_external_trends(
+        external_trends=[cluster],
+        db_items=[low_copy, high_copy],
+        embedding_engine=None,
+        llm_client=None,
+        min_match_utility=32.0,
+    )
+
+    matches = res["matched_database_items"]
+    assert len(matches) == 1
+    assert matches[0]["db_item_id"] == 2
+    assert matches[0]["db_relevance_score"] == 9.6
 
 
 def test_dense_zero_overlap_drift_guard_blocks_unrelated_physics_paper() -> None:

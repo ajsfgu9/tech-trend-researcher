@@ -412,17 +412,18 @@ def test_substance_gated_bridge_ranks_lab_breakthrough_above_ticker_corporate_fl
     assert "https://techcrunch.com/nvidia-tsmc-amd-roadmap-recap" not in [p["url"] for p in picks]
 
 
-def test_previral_substance_gate_blocks_pr_fluff_verbs_and_allows_non_numeric_tech_releases() -> None:
-    """PR fluff using generic verbs ('accelerate', 'record', '10k attendees') must stay capped,
-    while non-numeric technical releases with concrete empirical artifacts unlock full X bridge credit."""
+def test_previral_substance_gate_blocks_pr_fluff_dollars_and_allows_non_numeric_tech_releases() -> None:
+    """PR fluff using generic verbs or dollar deals ('$50M strategic partnership', '$2B bond offering')
+    must stay capped, while non-numeric technical releases with concrete empirical artifacts unlock
+    full X bridge credit, and Track 2A exclusions match across arXiv URL variants."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_3h = (now - timedelta(hours=3)).isoformat()
 
-    pr_buzzword_fluff = _make_item(
+    pr_dollar_fluff = _make_item(
         1,
         bot_name="ai_hardware",
         url="https://techcrunch.com/nvidia-tsmc-partnership-accelerate",
-        title="NVIDIA and TSMC Announce Strategic Partnership to Accelerate Enterprise AI for Record 10k Attendees",
+        title="NVIDIA and TSMC Announce $50M Strategic Partnership to Accelerate Enterprise AI for Record 10k Attendees",
         source="TechCrunch",
         source_type="rss",
         published_at=fresh_3h,
@@ -434,8 +435,35 @@ def test_previral_substance_gate_blocks_pr_fluff_verbs_and_allows_non_numeric_te
         why="Executives unveiled a novel first-ever collaboration that reduces friction and eliminates silos.",
         thesis="Ecosystem expansion.",
     )
-    non_numeric_release = _make_item(
+    pure_finance_dollar = _make_item(
         2,
+        bot_name="ai_hardware",
+        url="https://reuters.com/nvidia-corporate-bond-offering",
+        title="NVIDIA Raises $2B in Annual Corporate Bond Offering for Working Capital",
+        source="Reuters",
+        source_type="rss",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        domain="Corporate Finance",
+        bottleneck="",
+        tech="Debt issuance",
+        rel=8.0,
+        why="Treasury team completed routine refinancing.",
+        thesis="Balance sheet management.",
+    )
+    already_matched_pdf = _make_item(
+        3,
+        bot_name="ai_hardware",
+        url="https://arxiv.org/pdf/2612.55555",
+        title="TSMC CoWoS-L 3.5x Reticle Interposer Warpage Cuts Blackwell Yield 18%",
+        source="arXiv / cs.AR",
+        source_type="research",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        rel=9.5,
+    )
+    non_numeric_release = _make_item(
+        4,
         bot_name="ai_software_stack",
         url="https://github.com/org/blackwell-fp4-compiler/releases/v1.0",
         title="Open-Weight FP4 Quantization Kernel and Compiler Architecture for NVIDIA Blackwell",
@@ -452,11 +480,12 @@ def test_previral_substance_gate_blocks_pr_fluff_verbs_and_allows_non_numeric_te
     )
 
     picks = select_previral_standalone_picks(
-        db_items=[pr_buzzword_fluff, non_numeric_release],
+        db_items=[pr_dollar_fluff, pure_finance_dollar, already_matched_pdf, non_numeric_release],
+        exclude_urls={"https://arxiv.org/abs/2612.55555"},
         llm_client=None,
         lookback_hours=72,
         min_relevance=7.5,
-        max_picks=2,
+        max_picks=3,
         now_utc=now,
     )
 

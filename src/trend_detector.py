@@ -14,7 +14,7 @@ Key guarantees:
   (across `arxiv.org` and `huggingface.co/papers`) at similarity `1.0` before UPGMA
   clustering so cross-platform corroboration is never missed due to paraphrased titles.
 - Applies dependence-discounted Empirical-Bayes Noisy-OR evidence confidence:
-      C = 1 - prod((1 - c_i) ** w_i),   N_eff = sum(w_i)
+      C = 1 - prod((1 - c_i) ** w_i),   N_eff = sum(w_i),   P_eff = sum_p max_{i in p} w_i
   where `w_i` accounts for correlated/non-independent evidence BEFORE aggregation:
   - Same-platform duplicate URLs, arXiv variants (`/abs/` vs `/pdf/`), identical titles,
     or near-verbatim syndicated reposts collapse at `w_i = 0.0` (only strongest copy counts).
@@ -226,11 +226,12 @@ def _compute_cluster_evidence_confidence(
     signal_credibility: dict[str, float],
     raw_sim_matrix: np.ndarray,
     is_dense: bool,
-) -> tuple[float, float]:
-    """Compute dependence-discounted Noisy-OR confidence C and effective sample size N_eff.
+) -> tuple[float, float, float]:
+    """Compute dependence-discounted Noisy-OR confidence C, effective sample size N_eff,
+    and effective cross-platform count P_eff.
 
     Formulation:
-        C = 1 - prod((1 - c_i) ** w_i),    N_eff = sum(w_i)
+        C = 1 - prod((1 - c_i) ** w_i),    N_eff = sum(w_i),    P_eff = sum_p max_{i in p} w_i
     Signals are ordered descending by credibility `c_i` so the strongest observation of any
     duplicated, syndicated, or cross-posted artifact anchors at `w = 1.0`:
     - Same-platform exact artifact, identical normalized title, or near-verbatim text duplicate
@@ -243,7 +244,7 @@ def _compute_cluster_evidence_confidence(
     - Truly independent evidence: `w_i = 1.0`.
     """
     if not member_indices:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
 
     ordered_indices = sorted(
         member_indices,
@@ -262,6 +263,7 @@ def _compute_cluster_evidence_confidence(
     artifact_counts: Counter[str] = Counter()
     title_counts: Counter[str] = Counter()
     origin_counts: Counter[str] = Counter()
+    platform_max_weight: dict[str, float] = {}
 
     miss_prob = 1.0
     eff_evidence_count = 0.0
@@ -307,6 +309,8 @@ def _compute_cluster_evidence_confidence(
         if w_i > 0.0:
             miss_prob *= (1.0 - c_i) ** w_i
             eff_evidence_count += w_i
+            if w_i > platform_max_weight.get(plat, 0.0):
+                platform_max_weight[plat] = w_i
             counted_indices.append(idx)
             if art:
                 seen_platform_artifacts.add((plat, art))
@@ -318,7 +322,8 @@ def _compute_cluster_evidence_confidence(
                 origin_counts[orig] += 1
 
     evidence_conf = max(0.0, min(1.0, 1.0 - miss_prob))
-    return evidence_conf, eff_evidence_count
+    eff_platform_count = max(1.0, sum(platform_max_weight.values())) if eff_evidence_count > 0.0 else 0.0
+    return evidence_conf, eff_evidence_count, eff_platform_count
 
 
 def _agglomerative_average_linkage(
@@ -527,8 +532,9 @@ def detect_external_trends(
         z_scores = [s.velocity_z_score for s in member_sigs if s.velocity_z_score is not None]
         avg_z = (sum(z_scores) / len(z_scores)) if z_scores else None
 
-        # Dependence-discounted Noisy-OR evidence confidence & effective sample size (N_eff)
-        evidence_conf, eff_evidence_count = _compute_cluster_evidence_confidence(
+        # Dependence-discounted Noisy-OR evidence confidence, effective sample size (N_eff),
+        # and effective independent platform breadth (P_eff).
+        evidence_conf, eff_evidence_count, eff_platform_count = _compute_cluster_evidence_confidence(
             member_indices=members,
             signals=signals,
             signal_credibility=signal_credibility,
@@ -549,7 +555,7 @@ def detect_external_trends(
 
         # Transparent, scale-invariant, dependence-calibrated 0-100 ranking score:
         # 1. Platform-normalized engagement velocity (percentile rank + median-normalized intensity)
-        # 2. Cross-platform corroboration bonus
+        # 2. Dependence-discounted cross-platform corroboration bonus (uses P_eff, not raw platform count)
         # 3. Effective independent evidence volume bonus (uses N_eff, not raw duplicate count)
         # 4. Median-normalized snapshot acceleration + historical baseline z-score bonus
         # 5. Dependence-discounted Empirical-Bayes shrinkage: raw_score * (0.25 + 0.75 * C)
@@ -566,7 +572,7 @@ def detect_external_trends(
                 best_vel_pts = pts
         velocity_pts = min(45.0, best_vel_pts)
 
-        platform_pts = min(25.0, 12.5 * (len(platforms) - 1))
+        platform_pts = min(25.0, 12.5 * max(0.0, eff_platform_count - 1.0))
         volume_pts = min(15.0, 5.0 * math.log1p(max(1.0, eff_evidence_count)))
 
         accel_pts = 0.0

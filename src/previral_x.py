@@ -27,17 +27,17 @@ upstream bot DB items that are also primed to travel on X/Twitter (for downstrea
      and specialist trade press ahead of mainstream X saturation.
    - Substance-Gated X Liquidity Bridge (0-10): rewards ties to high-liquidity X tickers
      and flagship ecosystems ($NVDA, $TSM, $ASML, OpenAI, etc.) ONLY when backed by real
-     technical mechanisms, hard metrics, or empirical artifacts (capped at 2.0 for fluff/
-     commentary so non-ticker foundational lab breakthroughs outrank ticker-stuffed PR).
+     engineering metrics, technical mechanisms, or empirical artifacts with zero PR fluff
+     (capped at 2.0 for corporate PR or pure financial dollar announcements).
    - X-Aligned Freshness Decay (0-12, H = 24h) matching X's 48h For-You cutoff +
      Macro Wave Adjacency (+4 / -4) + Strict PR-Fluff Guard (up to -22, protecting
      against Phoenix `not_interested` = -55.72 and `mute` = -58.8) + SQLite Cooldown Rotation.
 
 3. Pure-Merit Topic-Deduplicated Shortlist & Lean Discovery × X LLM Blending:
-   - Deduplicates near-identical fresh items across bots, selects top 15 strictly on
-     merit (no artificial per-bot quotas), passes full technical context + telemetry
-     into `DualLLMClient.score_previral_db_items()`, and ranks final picks by
-     `blended_previral_score = 0.60 * llm_score + 0.40 * quant_score`.
+   - Deduplicates near-identical fresh items across bots (including artifact URL variants),
+     selects top 15 strictly on merit (no artificial per-bot quotas), passes full technical
+     context + telemetry into `DualLLMClient.score_previral_db_items()`, and ranks final
+     picks by `blended_previral_score = 0.60 * llm_score + 0.40 * quant_score`.
 """
 
 from __future__ import annotations
@@ -51,6 +51,7 @@ from typing import Any
 
 import numpy as np
 
+from src.external_collectors import canonicalize_url
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, ExternalTrendCluster, PreViralPick
 from src.similarity import (
@@ -60,6 +61,7 @@ from src.similarity import (
 )
 from src.state_store import StateStore
 from src.time_utils import parse_timestamp_utc, resolve_item_freshness_utc
+from src.trend_detector import _artifact_key
 
 log = logging.getLogger(__name__)
 
@@ -286,6 +288,14 @@ class _FreshCandidate:
     in_cooldown: bool = False
 
 
+def _url_dedup_key(url: str) -> str:
+    """Canonical artifact key for cross-track exclusion, cross-bot dedup, and cooldown lookups."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    return _artifact_key(raw) or canonicalize_url(raw) or raw
+
+
 def _extract_entities_and_cashtags(low_text: str) -> tuple[list[str], list[str]]:
     entities: list[str] = []
     cashtags: list[str] = []
@@ -485,16 +495,18 @@ def _score_candidate(
         drivers.append(asym_label)
 
     # --- 7. Substance-Gated X Liquidity / Ecosystem Bridge (0-10 pts) ---
-    # Rewards X-relevant entities/cashtags ONLY when backed by real quantitative metrics,
-    # non-PR technical mechanisms, or concrete empirical artifacts (>=2 rigor markers),
-    # so ticker-stuffed corporate fluff cannot outrank foundational lab breakthroughs while
-    # legitimate non-numeric open-weight/kernel/compiler releases still qualify cleanly.
+    # Rewards X-relevant entities/cashtags ONLY when free of corporate PR fluff AND backed
+    # by non-dollar engineering metrics, technical mechanisms, >=2 empirical rigor artifacts,
+    # or dollar unit-economics paired with empirical rigor (blocking "$50M partnership" PR
+    # and pure corporate-finance headlines while allowing non-numeric technical releases).
     fluff_hits = PR_FLUFF_RE.findall(text)
     entities, cashtags = _extract_entities_and_cashtags(low)
-    has_tech_substance = bool(
-        metrics
-        or (mech_hits and not fluff_hits)
-        or (len(rigor_hits) >= 2 and not fluff_hits)
+    has_engineering_metric = any(not m.lstrip().startswith("$") for m in metrics)
+    has_tech_substance = (not fluff_hits) and bool(
+        has_engineering_metric
+        or mech_hits
+        or len(rigor_hits) >= 2
+        or (bool(metrics) and bool(rigor_hits))
     )
     bridge_pts = 0.0
     if cashtags:
@@ -643,6 +655,7 @@ def select_previral_standalone_picks(
 
     now = now_utc or datetime.now(timezone.utc)
     excluded = exclude_urls or set()
+    excluded_keys = {_url_dedup_key(u) for u in excluded if u}
     cooldown_cutoff = now - timedelta(hours=max(0, int(cooldown_hours)))
 
     history = (
@@ -650,10 +663,14 @@ def select_previral_standalone_picks(
         if state_store is not None
         else {}
     )
+    history_by_key: dict[str, dict[str, Any]] = {}
+    for h_url, h_rec in history.items():
+        hk = _url_dedup_key(h_url)
+        if hk and hk not in history_by_key:
+            history_by_key[hk] = h_rec
 
-    fresh_candidates: list[_FreshCandidate] = []
+    fresh_by_key: dict[str, _FreshCandidate] = {}
     archive_items: list[BotDBItem] = []
-    seen_fresh_urls: set[str] = set()
     rejected_stale = 0
     rejected_unparseable = 0
 
@@ -680,13 +697,13 @@ def select_previral_standalone_picks(
                     archive_items.append(item)
             continue
 
-        if item.url in excluded or item.url in seen_fresh_urls:
+        dedup_key = _url_dedup_key(item.url)
+        if not dedup_key or item.url in excluded or dedup_key in excluded_keys:
             continue
         if item.relevance_score < min_relevance:
             continue
 
-        seen_fresh_urls.add(item.url)
-        hist = history.get(item.url)
+        hist = history.get(item.url) or history_by_key.get(dedup_key)
         surface_count = int(hist["surface_count"]) if hist else 0
         in_cooldown = False
         if hist and cooldown_hours > 0:
@@ -694,15 +711,18 @@ def select_previral_standalone_picks(
             if last_dt is not None and last_dt >= cooldown_cutoff:
                 in_cooldown = True
 
-        fresh_candidates.append(
-            _FreshCandidate(
-                item=item,
-                effective_dt=eff_dt,
-                age_hours=age_h,
-                surface_count=surface_count,
-                in_cooldown=in_cooldown,
-            )
+        cand = _FreshCandidate(
+            item=item,
+            effective_dt=eff_dt,
+            age_hours=age_h,
+            surface_count=surface_count,
+            in_cooldown=in_cooldown,
         )
+        prev = fresh_by_key.get(dedup_key)
+        if prev is None or (item.relevance_score, -age_h) > (prev.item.relevance_score, -prev.age_hours):
+            fresh_by_key[dedup_key] = cand
+
+    fresh_candidates = list(fresh_by_key.values())
 
     if rejected_unparseable or rejected_stale:
         log.info(

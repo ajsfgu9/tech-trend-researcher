@@ -19,10 +19,11 @@ Discovery-first architectural guarantees (zero arbitrary publisher quotas, zero 
   Evaluates 100% of candidates clearing `min_match_utility` (no 150-item truncation and no
   25% per-source quota) using on-the-fly vectorized dot products (`cand_vecs @ cand_vecs[ci]`
   in dense mode; inverted postings in sparse mode — avoiding any MxM similarity matrix
-  allocation with O(M) working buffers). Deduplicates strictly on **semantic topic & cluster
-  overlap** (`0.60 * item_sim + 0.40 * same_cluster`) with zero publisher/source-count fatigue
-  so multiple genuine breakthroughs from the same research venue are never suppressed.
-  Updates redundancy state ONLY on LLM-accepted matches.
+  allocation with O(M) working buffers). Deduplicates cross-bot artifact variants
+  (e.g., `/abs/` vs `/pdf/`, `http`/`www` mirrors) keeping the highest-utility record,
+  deduplicates MMR strictly on **semantic topic & cluster overlap** (`0.60 * item_sim +
+  0.40 * same_cluster`) with zero publisher/source-count fatigue, and updates redundancy
+  state ONLY on LLM-accepted matches.
 - If Output 1 is empty, Track 2A strictly returns `has_viral_db_matches: "NO"` with 0 matches.
 - Track 2B (`src/previral_x.py`) scores strictly fresh (<=72h fail-closed) high-conviction
   DB items using a Tech Breakthrough × Dec 2026 X Phoenix pre-viral engine.
@@ -312,19 +313,19 @@ def match_db_items_to_external_trends(
 
     dense_sem_floor = max(0.40, eff_threshold - 0.06)
     zero_overlap_dense_floor = max(eff_threshold + 0.06, 0.64)
-    candidates: list[_MatchCandidate] = []
-    seen_urls: set[str] = set()
+    best_by_artifact: dict[str, _MatchCandidate] = {}
     below_utility_floor = 0
 
     for db_idx, item in enumerate(db_items):
         canon_db_url = canonicalize_url(item.url)
-        if not canon_db_url or canon_db_url in seen_urls:
+        if not canon_db_url:
             continue
 
         db_origin = _infer_db_origin_platform(item)
         norm_db_title = _normalize_title_for_dedup(item.title)
         db_arxiv_id = _extract_arxiv_id(item.url)
         db_artifact = _artifact_key(item.url)
+        dedup_key = db_artifact or canon_db_url
 
         best_cand: _MatchCandidate | None = None
         any_above_sim = False
@@ -408,8 +409,17 @@ def match_db_items_to_external_trends(
 
         if best_cand is not None:
             if best_cand.utility >= float(min_match_utility):
-                seen_urls.add(canon_db_url)
-                candidates.append(best_cand)
+                prev = best_by_artifact.get(dedup_key)
+                if prev is None or (
+                    best_cand.utility,
+                    best_cand.combined,
+                    best_cand.item.relevance_score,
+                ) > (
+                    prev.utility,
+                    prev.combined,
+                    prev.item.relevance_score,
+                ):
+                    best_by_artifact[dedup_key] = best_cand
             elif any_above_sim:
                 below_utility_floor += 1
 
@@ -422,7 +432,8 @@ def match_db_items_to_external_trends(
 
     # Sort descending by discovery utility across the FULL surviving candidate corpus
     # (zero 150-item truncation, zero per-source quotas).
-    candidates.sort(
+    candidates = sorted(
+        best_by_artifact.values(),
         key=lambda c: (c.utility, c.combined, c.item.relevance_score),
         reverse=True,
     )
