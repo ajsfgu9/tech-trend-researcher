@@ -70,7 +70,6 @@ def _create_hw_or_deeptech_db(db_path: str, rows: list[tuple[Any, ...]]) -> None
             why_it_matters TEXT,
             ai_revolution_thesis TEXT,
             raw_summary TEXT,
-            raw_llm_json TEXT,
             created_at TEXT
         )
         """
