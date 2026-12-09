@@ -639,7 +639,7 @@ def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
                         "composite_id": "ai_hardware:10",
                         "x_virality_score": 90,
                         "target_cashtags": ["$ASML", "$TSM"],
-                        "virality_drivers": ["22% 1.4nm yield hit", "High-NA pellicle debate"],
+                        "virality_drivers": ["22% 1.4nm yield hit", "High-NA pellicle limit"],
                     }
                 ]
             }
@@ -880,29 +880,40 @@ def test_evaluated_rejected_items_not_resubmitted_until_convergence_increases(tm
 
 
 def test_cohort_outlier_gate_and_routine_survey_dampener_stop_queue_draining() -> None:
-    """In a cohort of >=8 fresh items, routine academic surveys and mediocre baseline papers
+    """In a cohort of >=8 distinct fresh items, routine academic surveys and mediocre baseline papers
     must fail the fixed-reference median+MAD outlier gate while a genuine outlier passes."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_10h = (now - timedelta(hours=10)).isoformat()
 
+    distinct_routine_specs = [
+        ("A Survey of Acoustic Phoneme Alignment in Speech Recognition", "Audio ASR", "Phoneme boundary labeling", "Hidden Markov alignment"),
+        ("Literature Review of Collaborative Filtering for Retail Catalogs", "Recommender Systems", "Cold-start item ranking", "Matrix factorization review"),
+        ("Position Paper on Static Type Checking in Spreadsheet Macros", "Programming Languages", "Formula lint diagnostics", "Spreadsheet macro types"),
+        ("A Case Study of Pedestrian Crosswalk Signage Detection", "Traffic Vision", "Rainy crosswalk annotation", "Road sign detector"),
+        ("Preliminary Study of Tabular Missing Value Imputation", "Tabular ML", "Imputation column bias", "Nearest neighbor imputer"),
+        ("An Empirical Study of Markdown Document Layout Parsing", "Document OCR", "Nested bullet indentation", "Rule-based parser"),
+        ("Comparative Study of Municipal Bus Timetable Forecasting", "Urban Transit", "Peak hour schedule drift", "Seasonal ARIMA model"),
+        ("Tutorial on Federated Averaging Communication Logs", "Distributed Logs", "Client heartbeat logging", "Federated telemetry format"),
+        ("Taxonomy of Pull Request Code Style Linting Policies", "Developer Tooling", "Whitespace formatting rules", "AST style checker"),
+    ]
     routine_items = [
         _make_item(
             100 + i,
             bot_name="ai_software_stack",
             url=f"https://arxiv.org/abs/2612.09{i:03d}",
-            title=f"A Survey of Prompt Tuning Benchmarks for Domain Task Alpha{i}",
+            title=title,
             source="arXiv / cs.CL",
             source_type="research",
             published_at=fresh_10h,
             created_at=fresh_10h,
-            domain=f"NLP Topic {i}",
-            bottleneck=f"Evaluation consistency across dataset split{i}",
-            tech=f"Prompt tuning taxonomy{i}",
+            domain=domain,
+            bottleneck=bottleneck,
+            tech=tech,
             rel=8.1,
-            why=f"Summarizes prior literature with 2% average accuracy variance across suite{i}.",
-            thesis=f"Standardizes academic reporting for area{i}.",
+            why=f"Summarizes prior literature with 2% average variance on {domain.lower()}.",
+            thesis=f"Documents standard taxonomy for {domain.lower()}.",
         )
-        for i in range(9)
+        for i, (title, domain, bottleneck, tech) in enumerate(distinct_routine_specs)
     ]
 
     true_breakthrough = _make_item(
