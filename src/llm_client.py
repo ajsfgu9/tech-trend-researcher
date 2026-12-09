@@ -461,13 +461,17 @@ class DualLLMClient:
             "rationale": str(parsed.get("rationale") or "").strip(),
         }
 
-    def score_previral_db_items(
+    def score_previral_db_items_with_status(
         self,
         db_items: list[BotDBItem],
         max_picks: int = 3,
         candidate_context: dict[str, dict[str, Any]] | None = None,
-    ) -> list[dict[str, Any]]:
-        """Score strictly fresh DB items for technological breakthrough importance AND X Phoenix virality (0-100).
+        min_llm_score: float = 72.0,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Score strictly fresh DB items for breakthrough importance AND X Phoenix virality (0-100).
+
+        Returns `(cleaned_picks, succeeded)` so callers can cleanly distinguish an intentional
+        editorial rejection (`([], True)`) from an LLM/network/parse outage (`([], False)`).
 
         Combines technical merit with Dec 2026 X Phoenix (`xai-org/x-algorithm` `param.rs`) distribution:
         - Technological Breakthrough & Physical Impact (0-30): real compute/silicon/algorithmic/deep-tech step-change.
@@ -481,12 +485,15 @@ class DualLLMClient:
           hard-rejects corporate PR fluff that triggers `not_interested` (-55.72) or `mute` (-58.8).
         Returns lean scores, cashtags, and concise drivers only (no tweet drafting).
         """
-        if not db_items or not self.has_available_provider() or max_picks <= 0:
-            return []
+        if not db_items or max_picks <= 0:
+            return [], True
+        if not self.has_available_provider():
+            return [], False
 
-        shortlist = db_items[:15]
+        shortlist = db_items[:12]
         valid_ids = {item.composite_id for item in shortlist}
         ctx_map = candidate_context or {}
+        score_bar = max(55.0, min(95.0, float(min_llm_score)))
 
         lines: list[str] = []
         for it in shortlist:
@@ -495,6 +502,8 @@ class DualLLMClient:
             age_str = f"{age_h:.1f}h" if isinstance(age_h, (int, float)) else "fresh"
             q_score = ctx.get("quant_previral_score")
             q_str = f"{q_score:.1f}" if isinstance(q_score, (int, float)) else "n/a"
+            z_val = ctx.get("cohort_z_score")
+            z_str = f"{z_val:+.2f}σ" if isinstance(z_val, (int, float)) else "n/a"
             conv = int(ctx.get("convergence_count") or 1)
             nov = ctx.get("corpus_novelty_pct")
             nov_str = f"{nov}%" if isinstance(nov, (int, float)) else "n/a"
@@ -504,7 +513,7 @@ class DualLLMClient:
             lines.append(
                 f"- ID: {it.composite_id} | DB: {it.bot_name} | Age: {age_str} | "
                 f"Source: {it.source} ({it.source_type or 'rss'}) | Rel: {it.relevance_score:.1f} | "
-                f"QuantX: {q_str} | Conv: {conv}x | Novelty: {nov_str} | Cashtags: {tags}\n"
+                f"QuantX: {q_str} | CohortZ: {z_str} | Conv: {conv}x | Novelty: {nov_str} | Cashtags: {tags}\n"
                 f"  Title: {it.title}\n"
                 f"  Domain: {it.domain} | Tech: {it.specific_tech}\n"
                 f"  Bottleneck: {it.bottleneck_addressed}\n"
@@ -514,9 +523,9 @@ class DualLLMClient:
         items_block = "\n".join(lines)
 
         system_prompt = (
-            "You are a principal technology research scientist and X/Twitter (AI, Semiconductor & Deep-Tech) "
-            "curator selecting fresh (<72h) technological developments that are BOTH technically important "
-            "AND primed to travel organically when turned into X posts.\n"
+            "You are a ruthless principal technology research scientist and X/Twitter (AI, Semiconductor "
+            "& Deep-Tech) chief editor selecting ONLY unmistakable, outlier fresh (<72h) technological "
+            "developments that are BOTH technically important AND primed to break out organically on X.\n"
             "Score each candidate 0-100 across 5 pillars calibrated to technical rigor and X's Dec 2026 "
             "Phoenix (`xai-org/x-algorithm` `param.rs`) weights:\n"
             "1. Technological Breakthrough & Physical Impact (0-30): Prerequisite — breaks a fundamental "
@@ -531,13 +540,21 @@ class DualLLMClient:
             "ecosystems/tickers ($NVDA, $TSM, $ASML, $AMD, $AVGO, $MU, OpenAI, Anthropic, etc.) — do NOT "
             "reward empty ticker name-dropping over substantive foundational breakthroughs.\n"
             "5. Pre-Viral Timing & Anti-PR Rigor (0-10): Primary research/specialist edge ahead of mainstream "
-            "X saturation. HARD REJECT corporate PR, partnerships, awards, webinars, or incremental patch notes "
-            "that trigger X's heavy `not_interested` (-55.72) / `mute` (-58.8) penalties.\n"
-            "Return strict JSON only. Do NOT write tweets, hooks, replies, or playbooks."
+            "X saturation. HARD REJECT corporate PR, partnerships, awards, webinars, literature surveys, "
+            "minor incremental tweaks, or patch notes that trigger X's `not_interested` (-55.72) / `mute` (-58.8).\n"
+            "ABSOLUTE SCORE CALIBRATION (DO NOT GRADE ON A CURVE):\n"
+            "- 90-100: World-media shockwave or paradigm-shifting breakthrough engineers will quote all week.\n"
+            "- 75-89: High-conviction technical breakthrough with hard empirical proof primed to travel on X.\n"
+            "- 55-74: Solid routine research, survey, or incremental improvement — DO NOT SELECT.\n"
+            "- <55: Routine news, PR fluff, or commentary — REJECT.\n"
+            "SILENCE-BY-DEFAULT EDITORIAL RULE: Returning {\"picks\": []} is the expected, preferred "
+            "outcome on quiet cycles. NEVER pad up to max_picks with mediocre items.\n"
+            "Return strict JSON only. Do NOT write tweets or drafts."
         )
         user_prompt = (
-            f"Evaluate these {len(shortlist)} fresh (<72h) database items and select up to {max_picks} "
-            "most important, tweet-worthy pre-viral tech breakthroughs (score >= 62; return fewer if none qualify):\n\n"
+            f"Evaluate these {len(shortlist)} fresh (<72h) database items and select ONLY true outlier "
+            f"breakthroughs (0 to {max_picks} items; strictly require score >= {int(round(score_bar))}; "
+            f"return {{\"picks\": []}} if none unmistakably qualify):\n\n"
             f"{items_block}\n\n"
             "Return JSON with exact schema:\n"
             "{\n"
@@ -554,7 +571,7 @@ class DualLLMClient:
 
         parsed = self.generate_json(system_prompt, user_prompt)
         if not parsed or not isinstance(parsed.get("picks"), list):
-            return []
+            return [], False
 
         cleaned: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -569,7 +586,7 @@ class DualLLMClient:
             except (TypeError, ValueError):
                 score = 0.0
             score = max(0.0, min(100.0, score))
-            if score < 55.0:
+            if score < score_bar:
                 continue
             seen.add(cid)
             drivers = [
@@ -592,4 +609,20 @@ class DualLLMClient:
             )
 
         cleaned.sort(key=lambda r: r["x_virality_score"], reverse=True)
-        return cleaned[:max_picks]
+        return cleaned[:max_picks], True
+
+    def score_previral_db_items(
+        self,
+        db_items: list[BotDBItem],
+        max_picks: int = 3,
+        candidate_context: dict[str, dict[str, Any]] | None = None,
+        min_llm_score: float = 72.0,
+    ) -> list[dict[str, Any]]:
+        """Backwards-compatible wrapper returning only the selected Track 2B picks."""
+        picks, _ = self.score_previral_db_items_with_status(
+            db_items=db_items,
+            max_picks=max_picks,
+            candidate_context=candidate_context,
+            min_llm_score=min_llm_score,
+        )
+        return picks

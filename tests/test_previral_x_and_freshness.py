@@ -1,4 +1,4 @@
-"""Unit tests for Track 2B strict fail-closed 72h freshness and Tech Breakthrough × X Phoenix engine."""
+"""Unit tests for Track 2B strict fail-closed 72h freshness and Silence-by-Default Tech Breakthrough × X Phoenix engine."""
 
 from __future__ import annotations
 
@@ -675,3 +675,427 @@ def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
     for removed in ("x_hook", "sniper_reply_angle", "visual_idea", "first_30m_playbook", "x_archetype", "recommended_format"):
         assert removed not in captured_prompts[0]
         assert removed not in p
+
+
+def test_llm_empty_picks_never_falls_back_to_deterministic() -> None:
+    """When the LLM succeeds and deliberately returns `{"picks": []}`, Track 2B MUST stay silent
+    instead of falling back to deterministic scoring and forcing items out."""
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_3h = (now - timedelta(hours=3)).isoformat()
+
+    item = _make_item(
+        21,
+        bot_name="ai_hardware",
+        url="https://arxiv.org/abs/2612.02101",
+        title="TSMC CoWoS-L 3.5x Reticle Interposer Warpage Cuts Blackwell Yield 18%",
+        source="arXiv / cs.AR",
+        source_type="research",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        rel=9.3,
+    )
+
+    class SilentLLMSession:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+            return _DummyResponse(200, {"choices": [{"message": {"content": '{"picks": []}'}}]})
+
+    llm = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=SilentLLMSession(),
+        max_retries=1,
+    )
+
+    picks = select_previral_standalone_picks(
+        db_items=[item],
+        llm_client=llm,
+        lookback_hours=72,
+        max_picks=3,
+        now_utc=now,
+    )
+    assert picks == []
+
+
+def test_cooldown_never_backfills_already_surfaced_items_and_suppresses_topic_duplicates(tmp_path) -> None:
+    """Once fresh items have been surfaced, recurring daemon cycles must return [] (NEVER backfill
+    from cooldown_pool) and suppress near-duplicate follow-up articles on the same topic."""
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_2h = (now - timedelta(hours=2)).isoformat()
+    store = StateStore(str(tmp_path / "no_backfill_state.db"))
+
+    item_1 = _make_item(
+        31,
+        bot_name="ai_hardware",
+        url="https://arxiv.org/abs/2612.03101",
+        title="TSMC CoWoS-L 3.5x Reticle Interposer Warpage Cuts Blackwell Yield 18%",
+        source="arXiv / cs.AR",
+        source_type="research",
+        published_at=fresh_2h,
+        created_at=fresh_2h,
+        rel=9.4,
+    )
+
+    # Cycle 1 surfaces item_1
+    picks_1 = select_previral_standalone_picks(
+        db_items=[item_1],
+        llm_client=None,
+        max_picks=3,
+        state_store=store,
+        cooldown_hours=72,
+        now_utc=now,
+    )
+    assert len(picks_1) == 1
+    assert picks_1[0]["url"] == item_1.url
+
+    # Cycle 2 (30m later) with the same pool MUST return [] rather than backfilling item_1
+    picks_2 = select_previral_standalone_picks(
+        db_items=[item_1],
+        llm_client=None,
+        max_picks=3,
+        state_store=store,
+        cooldown_hours=72,
+        now_utc=now + timedelta(minutes=30),
+    )
+    assert picks_2 == []
+
+    # Cycle 3 (1h later): a near-duplicate URL on the exact same already-surfaced topic is also suppressed
+    topic_dup = _make_item(
+        32,
+        bot_name="ai_hardware",
+        url="https://semiengineering.com/tsmc-cowos-l-warpage-followup",
+        title="TSMC CoWoS-L 3.5x Reticle Interposer Warpage Cuts Blackwell Yield by 18%",
+        source="Semiconductor Engineering",
+        source_type="specialist_rss",
+        published_at=(now + timedelta(minutes=45)).isoformat(),
+        created_at=(now + timedelta(minutes=45)).isoformat(),
+        rel=9.2,
+    )
+    picks_3 = select_previral_standalone_picks(
+        db_items=[topic_dup],
+        llm_client=None,
+        max_picks=3,
+        state_store=store,
+        cooldown_hours=72,
+        now_utc=now + timedelta(hours=1),
+    )
+    assert picks_3 == []
+
+
+def test_evaluated_rejected_items_not_resubmitted_until_convergence_increases(tmp_path) -> None:
+    """Items evaluated and rejected by the LLM must not be re-submitted on the next cycle
+    unless new independent cross-source convergence arrives."""
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_3h = (now - timedelta(hours=3)).isoformat()
+    store = StateStore(str(tmp_path / "eval_mem_state.db"))
+
+    item_a = _make_item(
+        41,
+        bot_name="ai_hardware",
+        url="https://arxiv.org/abs/2612.04101",
+        title="Glass Core Substrate Micro-Via Warpage Cuts 2.5D Interposer Loss 28%",
+        source="arXiv / cs.AR",
+        source_type="research",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        bottleneck="Glass core substrate micro-via thermomechanical cracking ceiling",
+        tech="TGV glass-core substrate",
+        rel=9.2,
+        why="Experimental silicon test vehicles show 28% lower signal loss on NVIDIA/TSMC substrates.",
+    )
+
+    llm_calls = 0
+
+    class RejectThenAcceptSession:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+            nonlocal llm_calls
+            llm_calls += 1
+            if llm_calls == 1:
+                return _DummyResponse(200, {"choices": [{"message": {"content": '{"picks": []}'}}]})
+            payload = {
+                "picks": [
+                    {
+                        "composite_id": "ai_hardware:41",
+                        "x_virality_score": 88,
+                        "target_cashtags": ["$TSM", "$NVDA"],
+                        "virality_drivers": ["2-source convergence", "28% lower glass-core loss"],
+                    }
+                ]
+            }
+            return _DummyResponse(200, {"choices": [{"message": {"content": json.dumps(payload)}}]})
+
+    llm = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=RejectThenAcceptSession(),
+        max_retries=1,
+    )
+
+    # Cycle 1: LLM evaluates item_a and rejects it
+    picks_1 = select_previral_standalone_picks(
+        db_items=[item_a],
+        llm_client=llm,
+        max_picks=3,
+        state_store=store,
+        now_utc=now,
+    )
+    assert picks_1 == []
+    assert llm_calls == 1
+
+    # Cycle 2 (30m later, no new evidence): item_a is skipped with ZERO LLM calls!
+    picks_2 = select_previral_standalone_picks(
+        db_items=[item_a],
+        llm_client=llm,
+        max_picks=3,
+        state_store=store,
+        now_utc=now + timedelta(minutes=30),
+    )
+    assert picks_2 == []
+    assert llm_calls == 1
+
+    # Cycle 3 (1h later): independent 2nd source converges on the same topic -> re-eligible and accepted!
+    corroborating = _make_item(
+        42,
+        bot_name="ai_software_stack",
+        url="https://semiengineering.com/tgv-glass-core-warpage-loss-2026",
+        title="Glass Core Substrate Micro-Via Warpage Cuts 2.5D Interposer Loss 28% in Foundry Tests",
+        source="Semiconductor Engineering",
+        source_type="specialist_rss",
+        published_at=(now + timedelta(minutes=45)).isoformat(),
+        created_at=(now + timedelta(minutes=45)).isoformat(),
+        bottleneck="Glass core substrate micro-via thermomechanical cracking ceiling",
+        tech="TGV glass-core substrate",
+        rel=9.0,
+        why="Foundry reliability data confirms 28% loss cut on TGV glass core substrates.",
+    )
+    picks_3 = select_previral_standalone_picks(
+        db_items=[item_a, corroborating],
+        llm_client=llm,
+        max_picks=3,
+        state_store=store,
+        now_utc=now + timedelta(hours=1),
+    )
+    assert llm_calls == 2
+    assert len(picks_3) == 1
+    assert picks_3[0]["convergence_count"] == 2
+
+
+def test_cohort_outlier_gate_and_routine_survey_dampener_stop_queue_draining() -> None:
+    """In a cohort of >=8 distinct fresh items, routine academic surveys and mediocre baseline papers
+    must fail the fixed-reference median+MAD outlier gate while a genuine outlier passes."""
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_10h = (now - timedelta(hours=10)).isoformat()
+
+    distinct_routine_specs = [
+        ("A Survey of Acoustic Phoneme Alignment in Speech Recognition", "Audio ASR", "Phoneme boundary labeling", "Hidden Markov alignment"),
+        ("Literature Review of Collaborative Filtering for Retail Catalogs", "Recommender Systems", "Cold-start item ranking", "Matrix factorization review"),
+        ("Position Paper on Static Type Checking in Spreadsheet Macros", "Programming Languages", "Formula lint diagnostics", "Spreadsheet macro types"),
+        ("A Case Study of Pedestrian Crosswalk Signage Detection", "Traffic Vision", "Rainy crosswalk annotation", "Road sign detector"),
+        ("Preliminary Study of Tabular Missing Value Imputation", "Tabular ML", "Imputation column bias", "Nearest neighbor imputer"),
+        ("An Empirical Study of Markdown Document Layout Parsing", "Document OCR", "Nested bullet indentation", "Rule-based parser"),
+        ("Comparative Study of Municipal Bus Timetable Forecasting", "Urban Transit", "Peak hour schedule drift", "Seasonal ARIMA model"),
+        ("Tutorial on Federated Averaging Communication Logs", "Distributed Logs", "Client heartbeat logging", "Federated telemetry format"),
+        ("Taxonomy of Pull Request Code Style Linting Policies", "Developer Tooling", "Whitespace formatting rules", "AST style checker"),
+    ]
+    routine_items = [
+        _make_item(
+            100 + i,
+            bot_name="ai_software_stack",
+            url=f"https://arxiv.org/abs/2612.09{i:03d}",
+            title=title,
+            source="arXiv / cs.CL",
+            source_type="research",
+            published_at=fresh_10h,
+            created_at=fresh_10h,
+            domain=domain,
+            bottleneck=bottleneck,
+            tech=tech,
+            rel=8.1,
+            why=f"Summarizes prior literature with 2% average variance on {domain.lower()}.",
+            thesis=f"Documents standard taxonomy for {domain.lower()}.",
+        )
+        for i, (title, domain, bottleneck, tech) in enumerate(distinct_routine_specs)
+    ]
+
+    true_breakthrough = _make_item(
+        200,
+        bot_name="ai_hardware",
+        url="https://arxiv.org/abs/2612.09999",
+        title="Co-Packaged Silicon Photonics Switch Cuts NVIDIA NVLink Power Wall 46% at 3.2 Tbps",
+        source="arXiv / physics.optics",
+        source_type="research",
+        published_at=(now - timedelta(hours=2)).isoformat(),
+        created_at=(now - timedelta(hours=2)).isoformat(),
+        domain="Optical Interconnects",
+        bottleneck="Copper SerDes reach and AI cluster optical interconnect power wall",
+        tech="Monolithic silicon photonics co-packaged optics switch",
+        rel=9.6,
+        why="Tape-out silicon measurements verify 46% lower energy (1.1 pJ/bit) at 3.2 Tbps for $NVDA/$TSM.",
+        thesis="Co-packaged optics breaks the multi-rack bandwidth and thermal wall.",
+    )
+
+    picks = select_previral_standalone_picks(
+        db_items=routine_items + [true_breakthrough],
+        llm_client=None,
+        lookback_hours=72,
+        min_relevance=8.0,
+        max_picks=3,
+        cohort_z_min=1.0,
+        now_utc=now,
+    )
+
+    assert len(picks) == 1
+    assert picks[0]["url"] == true_breakthrough.url
+    assert picks[0]["cohort_z_score"] is not None and picks[0]["cohort_z_score"] >= 1.5
+    assert picks[0]["x_signal_breakdown"]["routine_academic_penalty"] == 0.0
+
+
+def test_rolling_24h_pacing_raises_bar_without_hard_capping_mega_breakouts(tmp_path) -> None:
+    """After 5 items were already surfaced in the last 24h (target=3), pacing smoothly raises
+    the LLM/blended conviction bar (+8 pts): a mediocre 75-pt item is rejected while a 94-pt
+    historic world-media shockwave still passes cleanly with zero hard daily ban."""
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_3h = (now - timedelta(hours=3)).isoformat()
+    store = StateStore(str(tmp_path / "pacing_state.db"))
+
+    # Seed 5 previously surfaced distinct picks within the past 12h (overflow = 5 - 3 = 2 -> +8.0 bar bump)
+    store.record_previral_picks(
+        [
+            {
+                "url": f"https://example.com/prior-pick-{i}",
+                "composite_id": f"ai_hardware:{i}",
+                "title": f"Unrelated historical breakthrough zeta{i}",
+                "match_text": f"Unrelated historical breakthrough zeta{i}",
+                "dedup_key": f"url:example.com/prior-pick-{i}",
+                "convergence_count": 1,
+            }
+            for i in range(1, 6)
+        ],
+        surfaced_at_utc=(now - timedelta(hours=6)).isoformat(),
+    )
+
+    borderline = _make_item(
+        51,
+        bot_name="ai_software_stack",
+        url="https://github.com/org/borderline-kernel/releases/v1",
+        title="Triton FP8 Attention Kernel Cuts Latency 24% on NVIDIA H200",
+        source="GitHub Releases",
+        source_type="github_release",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        domain="Inference Kernels",
+        bottleneck="Attention memory bandwidth latency on H200 GPUs",
+        tech="Triton FP8 fused kernel",
+        rel=8.9,
+        why="Benchmarks verify 24% lower latency on long-context inference.",
+    )
+    mega_shockwave = _make_item(
+        52,
+        bot_name="ai_hardware",
+        url="https://arxiv.org/abs/2612.05200",
+        title="TSMC CoWoS-L 3.5x Reticle Warpage Halves 2027 NVIDIA Rubin Packaging Yield by 50%",
+        source="arXiv / cs.AR",
+        source_type="research",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        domain="Advanced Packaging",
+        bottleneck="3.5x reticle CoWoS-L thermomechanical warpage packaging yield cliff",
+        tech="TSMC CoWoS-L 3.5x reticle silicon interposer",
+        rel=9.8,
+        why="Finite-element and wafer-lot ablation show a 50% yield cliff capping $NVDA/$TSM shipments.",
+    )
+
+    class PacingTestSession:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+            payload = {
+                "picks": [
+                    {
+                        "composite_id": "ai_software_stack:51",
+                        "x_virality_score": 75,  # Below paced bar (72 + 8 = 80) -> dropped!
+                        "target_cashtags": ["$NVDA"],
+                        "virality_drivers": ["24% latency cut"],
+                    },
+                    {
+                        "composite_id": "ai_hardware:52",
+                        "x_virality_score": 94,  # Clears paced bar (80) & blended bar (76) -> passes!
+                        "target_cashtags": ["$TSM", "$NVDA"],
+                        "virality_drivers": ["50% Rubin packaging yield cliff"],
+                    },
+                ]
+            }
+            return _DummyResponse(200, {"choices": [{"message": {"content": json.dumps(payload)}}]})
+
+    llm = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=PacingTestSession(),
+        max_retries=1,
+    )
+
+    picks = select_previral_standalone_picks(
+        db_items=[borderline, mega_shockwave],
+        llm_client=llm,
+        state_store=store,
+        daily_pacing_target=3,
+        min_llm_score=72.0,
+        min_blended_score=68.0,
+        now_utc=now,
+    )
+
+    assert len(picks) == 1
+    assert picks[0]["composite_id"] == "ai_hardware:52"
+    assert picks[0]["selection_threshold_used"] == 76.0
+
+
+def test_already_saturated_external_trend_excluded_from_track2b() -> None:
+    """A story already trending heavily in Output 1 (exact topic saturation) must NOT double-fire
+    as a 'pre-viral' pick in Track 2B."""
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_3h = (now - timedelta(hours=3)).isoformat()
+
+    saturated_item = _make_item(
+        61,
+        bot_name="ai_software_stack",
+        url="https://semiengineering.com/sglang-fp4-disaggregated-kv-cache-serving",
+        title="SGLang FP4 Disaggregated KV-Cache Engine Slashes MoE Latency 42%",
+        source="Semiconductor Engineering",
+        source_type="specialist_rss",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        domain="Inference Serving",
+        bottleneck="KV-cache HBM bandwidth saturation and prefill-decode latency",
+        tech="SGLang FP4 disaggregated serving",
+        rel=9.4,
+        why="Benchmarks show 42% lower MoE tail latency on NVIDIA Blackwell.",
+    )
+    active_cluster = ExternalTrendCluster(
+        cluster_id="ext_sglang_sat",
+        label="SGLang FP4 Disaggregated KV-Cache Engine Slashes MoE Latency 42%",
+        signals=[
+            ExternalSignal(
+                signal_id="hn_sat_1",
+                platform="hacker_news",
+                source_name="Hacker News",
+                url="https://news.ycombinator.com/item?id=77777",
+                title="SGLang FP4 Disaggregated KV-Cache Engine Slashes MoE Latency 42%",
+                summary="KV-cache HBM bandwidth saturation and prefill-decode latency benchmark.",
+                published_at_utc=fresh_3h,
+                fetched_at_utc=now.isoformat(),
+                score=420.0,
+                comments=180.0,
+                age_hours=3.0,
+            )
+        ],
+        platforms=["hacker_news", "github"],
+        trend_score=88.0,
+        top_terms=["sglang", "fp4", "disaggregated", "kv-cache", "moe", "latency"],
+    )
+
+    picks = select_previral_standalone_picks(
+        db_items=[saturated_item],
+        external_trends=[active_cluster],
+        llm_client=None,
+        lookback_hours=72,
+        max_picks=3,
+        now_utc=now,
+    )
+    assert picks == []

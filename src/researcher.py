@@ -142,7 +142,7 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
         ]
     )
     if not previral:
-        lines.append("_No fresh (<72h) pre-viral X tech picks met the score threshold in this window._")
+        lines.append("_No fresh (<=72h) pre-viral X tech picks met the score threshold in this window._")
     else:
         lines.extend(
             [
@@ -183,9 +183,14 @@ def run_pipeline(
     match_mmr_lambda: float = 0.72,
     max_track2a_matches: int = 15,
     previral_lookback_hours: int = 72,
-    previral_min_relevance: float = 7.5,
+    previral_min_relevance: float = 8.0,
     max_previral_picks: int = 3,
-    previral_cooldown_hours: int = 24,
+    previral_cooldown_hours: int = 72,
+    previral_min_quant_score: float = 55.0,
+    previral_min_llm_score: float = 72.0,
+    previral_min_blended_score: float = 68.0,
+    previral_cohort_z_min: float = 1.0,
+    previral_daily_pacing_target: int = 3,
     max_llm_trend_analyses: int = 8,
     max_llm_match_verifications: int = 15,
     llm_client: DualLLMClient | None = None,
@@ -253,7 +258,7 @@ def run_pipeline(
         mmr_lambda=match_mmr_lambda,
     )
 
-    # Step 4B: Track 2B — Tech Breakthrough × X Phoenix pre-viral engine on strictly fresh (<=72h) DB items
+    # Step 4B: Track 2B — Silence-by-default Tech Breakthrough × X Phoenix pre-viral engine (<=72h)
     matched_urls = {str(m.get("url") or "") for m in db_matches.get("matched_database_items", [])}
     previral_picks = select_previral_standalone_picks(
         db_items=db_items,
@@ -266,6 +271,11 @@ def run_pipeline(
         embedding_engine=embedder,
         state_store=state_store,
         cooldown_hours=previral_cooldown_hours,
+        min_quant_score=previral_min_quant_score,
+        min_llm_score=previral_min_llm_score,
+        min_blended_score=previral_min_blended_score,
+        cohort_z_min=previral_cohort_z_min,
+        daily_pacing_target=previral_daily_pacing_target,
     )
     db_matches["previral_standalone_picks"] = previral_picks
     db_matches["previral_count"] = len(previral_picks)
@@ -387,9 +397,14 @@ def main() -> None:
             match_mmr_lambda=float(os.getenv("MATCH_MMR_LAMBDA", "0.72")),
             max_track2a_matches=int(os.getenv("MAX_TRACK2A_MATCHES", "15")),
             previral_lookback_hours=int(os.getenv("PREVIRAL_LOOKBACK_HOURS", "72")),
-            previral_min_relevance=float(os.getenv("PREVIRAL_MIN_RELEVANCE", "7.5")),
+            previral_min_relevance=float(os.getenv("PREVIRAL_MIN_RELEVANCE", "8.0")),
             max_previral_picks=int(os.getenv("MAX_PREVIRAL_PICKS", "3")),
-            previral_cooldown_hours=int(os.getenv("PREVIRAL_COOLDOWN_HOURS", "24")),
+            previral_cooldown_hours=int(os.getenv("PREVIRAL_COOLDOWN_HOURS", "72")),
+            previral_min_quant_score=float(os.getenv("PREVIRAL_MIN_QUANT_SCORE", "55.0")),
+            previral_min_llm_score=float(os.getenv("PREVIRAL_MIN_LLM_SCORE", "72.0")),
+            previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "68.0")),
+            previral_cohort_z_min=float(os.getenv("PREVIRAL_COHORT_Z_MIN", "1.0")),
+            previral_daily_pacing_target=int(os.getenv("PREVIRAL_DAILY_PACING_TARGET", "3")),
             max_llm_trend_analyses=int(os.getenv("MAX_LLM_TREND_ANALYSES", "8")),
             max_llm_match_verifications=int(os.getenv("MAX_LLM_MATCH_VERIFICATIONS", "15")),
             llm_client=llm_client,

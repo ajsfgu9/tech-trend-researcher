@@ -248,6 +248,8 @@ class PreViralPick:
     corpus_novelty: float = 1.0
     adjacent_external_trend: str = ""
     x_signal_breakdown: dict[str, float] = field(default_factory=dict)
+    cohort_z_score: float | None = None
+    selection_threshold_used: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

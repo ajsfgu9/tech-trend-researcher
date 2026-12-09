@@ -70,12 +70,44 @@ class StateStore:
                     url TEXT PRIMARY KEY,
                     composite_id TEXT NOT NULL,
                     last_surfaced_at_utc TEXT NOT NULL,
-                    surface_count INTEGER NOT NULL DEFAULT 1
+                    surface_count INTEGER NOT NULL DEFAULT 1,
+                    title TEXT NOT NULL DEFAULT '',
+                    match_text TEXT NOT NULL DEFAULT '',
+                    dedup_key TEXT NOT NULL DEFAULT '',
+                    convergence_count INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE INDEX IF NOT EXISTS idx_previral_history_time
                     ON previral_history (last_surfaced_at_utc DESC);
+
+                CREATE TABLE IF NOT EXISTS previral_evaluations (
+                    dedup_key TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    evaluated_at_utc TEXT NOT NULL,
+                    outcome TEXT NOT NULL DEFAULT 'rejected',
+                    quant_score REAL NOT NULL DEFAULT 0.0,
+                    convergence_count INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE INDEX IF NOT EXISTS idx_previral_evaluations_time
+                    ON previral_evaluations (evaluated_at_utc DESC);
                 """
             )
+
+            # Safe idempotent migration for pre-existing previral_history tables
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(previral_history)").fetchall()
+            }
+            migrations = (
+                ("title", "TEXT NOT NULL DEFAULT ''"),
+                ("match_text", "TEXT NOT NULL DEFAULT ''"),
+                ("dedup_key", "TEXT NOT NULL DEFAULT ''"),
+                ("convergence_count", "INTEGER NOT NULL DEFAULT 1"),
+            )
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE previral_history ADD COLUMN {col_name} {col_def}"
+                    )
 
     def get_state(self, key: str) -> str | None:
         with self._connect() as conn:
@@ -186,13 +218,19 @@ class StateStore:
         std = math.sqrt(variance)
         return mean, max(std, 1e-6), n
 
-    def get_previral_history(self, lookback_hours: int = 168) -> dict[str, dict[str, Any]]:
+    def get_previral_history(
+        self,
+        lookback_hours: int = 168,
+        now_utc: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
         """Return recently surfaced Track 2B picks keyed by URL."""
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=max(1, int(lookback_hours)))).isoformat()
+        now = now_utc or datetime.now(timezone.utc)
+        cutoff = (now - timedelta(hours=max(1, int(lookback_hours)))).isoformat()
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT url, composite_id, last_surfaced_at_utc, surface_count
+                SELECT url, composite_id, last_surfaced_at_utc, surface_count,
+                       title, match_text, dedup_key, convergence_count
                 FROM previral_history
                 WHERE last_surfaced_at_utc >= ?
                 """,
@@ -203,21 +241,52 @@ class StateStore:
                 "composite_id": str(r["composite_id"]),
                 "last_surfaced_at_utc": str(r["last_surfaced_at_utc"]),
                 "surface_count": int(r["surface_count"] or 1),
+                "title": str(r["title"] or ""),
+                "match_text": str(r["match_text"] or ""),
+                "dedup_key": str(r["dedup_key"] or ""),
+                "convergence_count": int(r["convergence_count"] or 1),
             }
             for r in rows
         }
+
+    def count_recent_previral_picks(
+        self,
+        hours: int = 24,
+        now_utc: datetime | None = None,
+    ) -> int:
+        """Count distinct Track 2B items surfaced within the rolling lookback window."""
+        now = now_utc or datetime.now(timezone.utc)
+        cutoff = (now - timedelta(hours=max(1, int(hours)))).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM previral_history
+                WHERE last_surfaced_at_utc >= ?
+                """,
+                (cutoff,),
+            ).fetchone()
+            return int(row["cnt"] or 0) if row else 0
 
     def record_previral_picks(
         self,
         picks: list[dict[str, Any]],
         surfaced_at_utc: str | None = None,
     ) -> None:
-        """Persist surfaced Track 2B picks so recurring daemon runs rotate fresh stories."""
+        """Persist surfaced Track 2B picks so recurring daemon runs never repeat alerts."""
         if not picks:
             return
         now_iso = surfaced_at_utc or datetime.now(timezone.utc).isoformat()
         rows = [
-            (str(p.get("url") or "").strip(), str(p.get("composite_id") or "").strip(), now_iso)
+            (
+                str(p.get("url") or "").strip(),
+                str(p.get("composite_id") or "").strip(),
+                now_iso,
+                str(p.get("title") or "").strip(),
+                str(p.get("match_text") or p.get("title") or "").strip(),
+                str(p.get("dedup_key") or "").strip(),
+                int(p.get("convergence_count") or 1),
+            )
             for p in picks
             if p.get("url")
         ]
@@ -226,12 +295,87 @@ class StateStore:
         with self._connect() as conn:
             conn.executemany(
                 """
-                INSERT INTO previral_history (url, composite_id, last_surfaced_at_utc, surface_count)
-                VALUES (?, ?, ?, 1)
+                INSERT INTO previral_history (
+                    url, composite_id, last_surfaced_at_utc, surface_count,
+                    title, match_text, dedup_key, convergence_count
+                )
+                VALUES (?, ?, ?, 1, ?, ?, ?, ?)
                 ON CONFLICT(url) DO UPDATE SET
                     composite_id = excluded.composite_id,
                     last_surfaced_at_utc = excluded.last_surfaced_at_utc,
-                    surface_count = previral_history.surface_count + 1
+                    surface_count = previral_history.surface_count + 1,
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE previral_history.title END,
+                    match_text = CASE WHEN excluded.match_text != '' THEN excluded.match_text ELSE previral_history.match_text END,
+                    dedup_key = CASE WHEN excluded.dedup_key != '' THEN excluded.dedup_key ELSE previral_history.dedup_key END,
+                    convergence_count = MAX(previral_history.convergence_count, excluded.convergence_count)
+                """,
+                rows,
+            )
+
+    def get_previral_evaluations(
+        self,
+        lookback_hours: int = 72,
+        now_utc: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Return recently LLM-evaluated Track 2B candidates keyed by dedup_key."""
+        now = now_utc or datetime.now(timezone.utc)
+        cutoff = (now - timedelta(hours=max(1, int(lookback_hours)))).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT dedup_key, url, evaluated_at_utc, outcome, quant_score, convergence_count
+                FROM previral_evaluations
+                WHERE evaluated_at_utc >= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+        return {
+            str(r["dedup_key"]): {
+                "url": str(r["url"]),
+                "evaluated_at_utc": str(r["evaluated_at_utc"]),
+                "outcome": str(r["outcome"]),
+                "quant_score": float(r["quant_score"] or 0.0),
+                "convergence_count": int(r["convergence_count"] or 1),
+            }
+            for r in rows
+        }
+
+    def record_previral_evaluations(
+        self,
+        records: list[dict[str, Any]],
+        evaluated_at_utc: str | None = None,
+    ) -> None:
+        """Persist LLM-evaluated/rejected Track 2B candidates so leftovers are not re-evaluated."""
+        if not records:
+            return
+        now_iso = evaluated_at_utc or datetime.now(timezone.utc).isoformat()
+        rows = [
+            (
+                str(r.get("dedup_key") or "").strip(),
+                str(r.get("url") or "").strip(),
+                now_iso,
+                str(r.get("outcome") or "rejected").strip(),
+                float(r.get("quant_score") or 0.0),
+                int(r.get("convergence_count") or 1),
+            )
+            for r in records
+            if str(r.get("dedup_key") or "").strip()
+        ]
+        if not rows:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO previral_evaluations (
+                    dedup_key, url, evaluated_at_utc, outcome, quant_score, convergence_count
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(dedup_key) DO UPDATE SET
+                    url = excluded.url,
+                    evaluated_at_utc = excluded.evaluated_at_utc,
+                    outcome = excluded.outcome,
+                    quant_score = excluded.quant_score,
+                    convergence_count = MAX(previral_evaluations.convergence_count, excluded.convergence_count)
                 """,
                 rows,
             )
@@ -245,6 +389,10 @@ class StateStore:
             )
             conn.execute(
                 "DELETE FROM previral_history WHERE last_surfaced_at_utc < ?",
+                (cutoff,),
+            )
+            conn.execute(
+                "DELETE FROM previral_evaluations WHERE evaluated_at_utc < ?",
                 (cutoff,),
             )
             return cur.rowcount
