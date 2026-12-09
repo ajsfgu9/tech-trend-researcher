@@ -1,45 +1,47 @@
-"""Track 2B: Tech Breakthrough × X/Twitter Pre-Viral Engine (Dec 2026 Phoenix-Calibrated).
+"""Track 2B: Silence-by-Default Tech Breakthrough × X/Twitter Pre-Viral Engine (Dec 2026 Phoenix).
 
-Surfaces genuinely important technological developments from strictly fresh (<=72h fail-closed)
-upstream bot DB items that are also primed to travel on X/Twitter (for downstream tweet creation):
+Surfaces ONLY genuine outlier technological developments from strictly fresh (<=72h fail-closed)
+upstream bot DB items that are primed to travel organically on X/Twitter—returning 0 picks on
+quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
 
 1. Strict Fail-Closed 72h Freshness Gate (`src/time_utils.py`):
    - Parses RFC 2822 RSS dates, ISO-8601, scraped web strings, and Unix epochs.
    - Rejects stale published_at even when created_at is today, fails closed on
      unparseable timestamps, and catches stale URL dates stamped with utc_now().
 
-2. Tech Discovery × X Phoenix Quantitative Score (0-100 pts, calibrated to Dec 2026
+2. Anti-Slop Tech Discovery × X Phoenix Quantitative Score (0-100 pts, calibrated to Dec 2026
    `xai-org/x-algorithm` `home-mixer/params/param.rs` weights):
-   - Technical Mechanism & Reply/Quote Polarity (0-18): real physical, silicon,
-     algorithmic, quantum, energy, or biomedical bottlenecks and concrete trade-offs
-     driving Phoenix replies (+5 / +20 mutual) and quote-tweets (+5), without social clickbait.
+   - Technical Mechanism & Reply/Quote Polarity (0-18): concrete physical, silicon,
+     algorithmic, quantum, energy, or biomedical bottlenecks and trade-offs driving
+     Phoenix replies (+5 / +20 mutual) and quote-tweets (+5), without social clickbait.
    - Empirical Proof & Copy-Link / DM-Share Density (0-16): hard quantitative deltas
-     (nm, pJ/bit, TB/s, tok/s, GW/MW, %, x, qubits, Phase 1/2/3) + experimental/visual
-     rigor driving Phoenix's top-weighted `share_via_copy_link` (+20), `share_via_dm` (+5),
-     and click/read-through dwell (+0.385 / +0.05).
-   - Upstream Domain-Bot Technical Conviction (0-16): anchors ranking in full-article
-     technical grading from the 3 specialized upstream bots.
-   - Independent Multi-Source / Cross-Bot Convergence (0-10): detects when >=2
-     independent sources or upstream bots converge on the same fresh development (<72h).
-   - Corpus Novelty vs. 14-Day Archive (0-9): elevates genuine breakthroughs over
-     repetitive coverage echoing last week's archive.
-   - Primary Research & Specialist Source Asymmetry (0-9): rewards primary papers/releases
-     and specialist trade press ahead of mainstream X saturation.
-   - Substance-Gated X Liquidity Bridge (0-10): rewards ties to high-liquidity X tickers
-     and flagship ecosystems ($NVDA, $TSM, $ASML, OpenAI, etc.) ONLY when backed by real
-     engineering metrics, technical mechanisms, or empirical artifacts with zero PR fluff
-     (capped at 2.0 for corporate PR or pure financial dollar announcements), using
-     context-aware entity extraction so robotics "arm", electrical "18A", "meta-learning",
-     and satellite "constellation" do not produce false cashtag hits.
-   - X-Aligned Freshness Decay (0-12, H = 24h) matching X's 48h For-You cutoff +
-     Macro Wave Adjacency (+4 / -4) + Strict PR-Fluff Guard (up to -22, protecting
-     against Phoenix `not_interested` = -55.72 and `mute` = -58.8) + SQLite Cooldown Rotation.
+     with step-change magnitude recognition (>=20% cut/gain, >=2x leap, TB/s, GW/MW,
+     Phase 2/3, qubits) and verifiable open-artifact proof driving Phoenix
+     `share_via_copy_link` (+20), `share_via_dm` (+5), and read-through dwell.
+   - Convex Upstream Domain-Bot Conviction (0-16): convex scaling `16 * ((rel - 7) / 3)^1.35`
+     so routine 7.5–8.0 items separate decisively from 9.0+ breakthroughs.
+   - Independent Multi-Source / Cross-Bot Convergence (0-10) & Corpus Novelty (0-9).
+   - Primary Research & Specialist Source Asymmetry (0-9).
+   - Substance-Gated & Context-Aware X Liquidity Bridge (0-10): capped at 2.0 for corporate
+     PR or pure financial announcements, guarded against robotics "arm", electrical "18A",
+     "meta-learning", and satellite "constellation" false positives.
+   - X-Aligned Freshness Decay (0-12, H = 24h) + Macro Wave Adjacency (+4 / -4) +
+     External-Saturation Disqualification (drops stories already viral in Output 1) +
+     Strict PR-Fluff Guard (up to -22) + Routine Academic/Survey Dampener (-12 unless
+     corroborated by >=2 independent sources).
 
-3. Pure-Merit Topic-Deduplicated Shortlist & Lean Discovery × X LLM Blending:
-   - Deduplicates near-identical fresh items across bots (including artifact URL variants),
-     selects top 15 strictly on merit (no artificial per-bot quotas), passes full technical
-     context + telemetry into `DualLLMClient.score_previral_db_items()`, and ranks final
-     picks by `blended_previral_score = 0.60 * llm_score + 0.40 * quant_score`.
+3. Fixed-Reference 72h Statistical Outlier Gate + No-Backfill Cooldown & Rejection Memory:
+   - Computes robust cohort median + MAD z-scores across the FULL deduplicated 72h pool
+     before removing surfaced/rejected items so the statistical baseline never drifts down.
+   - Never backfills from already-surfaced cooldown items; enforces topic-level cooldown
+     dedup and `previral_evaluations` rejection memory so recurring 30-minute daemon cycles
+     cannot drain the 72h backlog 3 mediocre items at a time unless new convergence arrives.
+
+4. Cap-Free Rolling 24h Dynamic Conviction Pacing + Silence-by-Default LLM Qualification:
+   - Smoothly raises required LLM/blended conviction bars beyond `daily_pacing_target`
+     (default 3 picks / 24h) without imposing a hard cap on historic multi-breakthrough days.
+   - Respects intentional LLM silence (`{"picks": []}`) — deterministic fallback runs ONLY
+     when the LLM is disabled, unavailable, or errors, never to override an editorial reject.
 """
 
 from __future__ import annotations
@@ -187,6 +189,25 @@ QUANT_BENCHMARK_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Step-change proof magnitude detector (separates shock deltas from routine 1-3% tweaks)
+STEP_CHANGE_METRIC_RE = re.compile(
+    r"(?:"
+    r"\b(?:[2-9]\d|\d{3,})(?:\.\d+)?\s*%"
+    r"|\b(?:[2-9]|\d{2,})(?:\.\d+)?\s*x\b"
+    r"|\b0?\.\d+\s*%\s*(?:logical\s+)?error\b"
+    r"|\b\d+(?:\.\d+)?\s*(?:tb/s\b|tbps\b|gw\b|mw\b|pj/bit\b|pflops\b|tflops\b|qubits?\b|reticles?\b)"
+    r"|\b(?:1\.\d|2(?:\.0)?)\s*nm\b"
+    r"|\bphase\s*[23]\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Reproducible open-artifact proof markers (lets non-numeric open-weight/compiler releases qualify)
+OPEN_ARTIFACT_PROOF_RE = re.compile(
+    r"\b(?:open-?source|open-?weight|codebase|weights|tape-?out|clinical\s+trial|verified)\b",
+    re.IGNORECASE,
+)
+
 # Technical bottlenecks, capability leaps & substantive trade-offs driving X replies/quotes (no PR fluff verbs)
 TECH_MECHANISM_RE = re.compile(
     r"\b(?:"
@@ -223,6 +244,16 @@ PR_FLUFF_RE = re.compile(
     r"|wins award|named a leader|magic quadrant|booth at|exhibit at|sponsor(?:ing|s)?"
     r"|press release|opens new office|ribbon cutting|hiring spree|career fair"
     r"|quarterly newsletter|weekly roundup|event recap"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Routine academic surveys, literature reviews, and incremental empirical studies (dampened unless converged)
+ROUTINE_ACADEMIC_NOISE_RE = re.compile(
+    r"\b(?:"
+    r"a\s+survey\s+of|survey\s+on|comprehensive\s+survey|literature\s+review|systematic\s+review"
+    r"|position\s+paper|revisiting\b|towards?\s+understanding|a\s+case\s+study|preliminary\s+study"
+    r"|an\s+empirical\s+study|comparative\s+study|tutorial\s+on|taxonomy\s+of|overview\s+of"
     r")\b",
     re.IGNORECASE,
 )
@@ -291,14 +322,19 @@ AGGREGATOR_PUBLIC_SOURCES: tuple[str, ...] = (
 _HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\b", re.IGNORECASE)
 
 FRESHNESS_HALF_LIFE_HOURS = 24.0
+COHORT_OUTLIER_MIN_POOL = 8
+COHORT_FLOOR_CAP = 74.0
+REEVAL_QUANT_JUMP_DELTA = 8.0
 
 
 @dataclass
 class _FreshCandidate:
     item: BotDBItem
+    dedup_key: str
     effective_dt: datetime
     age_hours: float
     quant_score: float = 0.0
+    cohort_z_score: float | None = None
     drivers: list[str] = field(default_factory=list)
     cashtags: list[str] = field(default_factory=list)
     entities: list[str] = field(default_factory=list)
@@ -309,9 +345,22 @@ class _FreshCandidate:
     corpus_novelty: float = 0.75
     adjacent_trend_label: str = ""
     adjacent_trend_sim: float = 0.0
+    is_externally_saturated: bool = False
     breakdown: dict[str, float] = field(default_factory=dict)
     surface_count: int = 0
     in_cooldown: bool = False
+    prev_eval_record: dict[str, Any] | None = None
+
+
+def _median(values: list[float]) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return float(ordered[mid])
+    return 0.5 * (float(ordered[mid - 1]) + float(ordered[mid]))
 
 
 def _url_dedup_key(url: str) -> str:
@@ -384,30 +433,38 @@ def _score_source_asymmetry(item: BotDBItem) -> tuple[float, str]:
 def _compute_similarity_blocks(
     fresh_texts: list[str],
     archive_texts: list[str],
+    surfaced_texts: list[str],
     external_trends: list[ExternalTrendCluster] | None,
     embedding_engine: EmbeddingEngine | None,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, bool]:
-    """Compute (fresh_vs_fresh, fresh_vs_archive, fresh_vs_external, is_dense) matrices safely."""
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, bool]:
+    """Compute (fresh_vs_fresh, fresh_vs_archive, fresh_vs_surfaced, fresh_vs_external, is_dense)."""
     n_fresh = len(fresh_texts)
     n_arch = len(archive_texts)
+    n_surf = len(surfaced_texts)
     ext_list = external_trends or []
     n_ext = len(ext_list)
 
     if n_fresh == 0:
-        return np.zeros((0, 0), dtype=np.float32), None, None, False
+        return np.zeros((0, 0), dtype=np.float32), None, None, None, False
 
     # Try dense embeddings if configured (typically 100% SQLite cache hits after Track 2A)
     if embedding_engine is not None and embedding_engine.enabled:
-        db_texts = fresh_texts + archive_texts
+        db_texts = fresh_texts + archive_texts + surfaced_texts
         db_dense, db_backend = embedding_engine.embed_texts(db_texts)
         if db_dense is not None and db_dense.shape[0] == len(db_texts):
             fresh_dense = db_dense[:n_fresh]
-            arch_dense = db_dense[n_fresh:] if n_arch > 0 else None
+            arch_dense = db_dense[n_fresh : n_fresh + n_arch] if n_arch > 0 else None
+            surf_dense = db_dense[n_fresh + n_arch :] if n_surf > 0 else None
 
             fresh_vs_fresh = np.clip(fresh_dense @ fresh_dense.T, 0.0, 1.0)
             fresh_vs_arch = (
                 np.clip(fresh_dense @ arch_dense.T, 0.0, 1.0)
                 if arch_dense is not None and arch_dense.shape[0] > 0
+                else None
+            )
+            fresh_vs_surf = (
+                np.clip(fresh_dense @ surf_dense.T, 0.0, 1.0)
+                if surf_dense is not None and surf_dense.shape[0] > 0
                 else None
             )
 
@@ -433,25 +490,29 @@ def _compute_similarity_blocks(
                     ):
                         fresh_vs_ext = np.clip(fresh_dense @ ext_dense_try.T, 0.0, 1.0)
 
-            return fresh_vs_fresh, fresh_vs_arch, fresh_vs_ext, True
+            return fresh_vs_fresh, fresh_vs_arch, fresh_vs_surf, fresh_vs_ext, True
 
     # Low-memory sparse TF-IDF fallback (safe on 1 GB VPS droplets)
     ext_texts = [t.match_text() for t in ext_list]
-    all_texts = fresh_texts + archive_texts + ext_texts
+    all_texts = fresh_texts + archive_texts + surfaced_texts + ext_texts
     sparse_vecs, _, _ = compute_tfidf_sparse(all_texts)
 
     fresh_sp = sparse_vecs[:n_fresh]
     arch_sp = sparse_vecs[n_fresh : n_fresh + n_arch]
-    ext_sp = sparse_vecs[n_fresh + n_arch :]
+    surf_sp = sparse_vecs[n_fresh + n_arch : n_fresh + n_arch + n_surf]
+    ext_sp = sparse_vecs[n_fresh + n_arch + n_surf :]
 
     fresh_vs_fresh = sparse_cosine_similarity_matrix(fresh_sp, fresh_sp)
     fresh_vs_arch = (
         sparse_cosine_similarity_matrix(fresh_sp, arch_sp) if n_arch > 0 else None
     )
+    fresh_vs_surf = (
+        sparse_cosine_similarity_matrix(fresh_sp, surf_sp) if n_surf > 0 else None
+    )
     fresh_vs_ext = (
         sparse_cosine_similarity_matrix(fresh_sp, ext_sp) if n_ext > 0 else None
     )
-    return fresh_vs_fresh, fresh_vs_arch, fresh_vs_ext, False
+    return fresh_vs_fresh, fresh_vs_arch, fresh_vs_surf, fresh_vs_ext, False
 
 
 def _score_candidate(
@@ -483,14 +544,26 @@ def _score_candidate(
     # --- 2. Empirical Proof & Copy-Link / DM-Share Density (0-16 pts) ---
     metrics = list(dict.fromkeys(m.strip() for m in QUANT_BENCHMARK_RE.findall(text)))
     rigor_hits = list(dict.fromkeys(m.lower() for m in EMPIRICAL_RIGOR_RE.findall(text)))
-    metric_pts = min(10.0, 6.5 + 2.0 * (len(metrics) - 1)) if metrics else 0.0
+    metric_pts = min(9.0, 5.5 + 2.0 * (len(metrics) - 1)) if metrics else 0.0
+    step_change_bonus = (
+        2.0
+        if (bool(STEP_CHANGE_METRIC_RE.search(text)) or len(metrics) >= 2)
+        else 0.0
+    )
     rigor_pts = min(6.0, 2.0 * len(rigor_hits)) if rigor_hits else 0.0
-    evidence_pts = min(16.0, metric_pts + rigor_pts)
+    artifact_bonus = (
+        2.0
+        if (not metrics and len(rigor_hits) >= 3 and bool(OPEN_ARTIFACT_PROOF_RE.search(text)))
+        else 0.0
+    )
+    evidence_pts = min(16.0, metric_pts + step_change_bonus + rigor_pts + artifact_bonus)
     if metrics:
         drivers.append(f"Copy-link metric: {', '.join(metrics[:2])}")
 
-    # --- 3. Upstream Domain-Bot Technical Conviction (0-16 pts) ---
-    db_conv_pts = round(max(0.0, min(16.0, (item.relevance_score - 6.5) * (16.0 / 3.5))), 2)
+    # --- 3. Convex Upstream Domain-Bot Technical Conviction (0-16 pts) ---
+    # Convex curve (`^1.35` above 7.0) separates routine 7.5-8.0 items from 9.0+ breakthroughs.
+    rel_norm = max(0.0, min(1.0, (float(item.relevance_score) - 7.0) / 3.0))
+    db_conv_pts = round(16.0 * (rel_norm ** 1.35), 2)
 
     # --- 4. Independent Multi-Source / Cross-Bot Convergence (0-10 pts) ---
     conv_thresh = 0.68 if is_dense else 0.30
@@ -533,11 +606,7 @@ def _score_candidate(
     if asym_label:
         drivers.append(asym_label)
 
-    # --- 7. Substance-Gated X Liquidity / Ecosystem Bridge (0-10 pts) ---
-    # Rewards X-relevant entities/cashtags ONLY when free of corporate PR fluff AND backed
-    # by non-dollar engineering metrics, technical mechanisms, >=2 empirical rigor artifacts,
-    # or dollar unit-economics paired with empirical rigor (blocking "$50M partnership" PR
-    # and pure corporate-finance headlines while allowing non-numeric technical releases).
+    # --- 7. Substance-Gated & Context-Aware X Liquidity / Ecosystem Bridge (0-10 pts) ---
     fluff_hits = PR_FLUFF_RE.findall(text)
     entities, cashtags = _extract_entities_and_cashtags(low)
     has_engineering_metric = any(not m.lstrip().startswith("$") for m in metrics)
@@ -567,8 +636,9 @@ def _score_candidate(
     elif cand.age_hours <= 24.0:
         drivers.append(f"Fresh ({int(round(cand.age_hours))}h old)")
 
-    # --- 9. Macro Wave Adjacency (+4 / -4) & Strict PR-Fluff Guard (up to -22) ---
+    # --- 9. Macro Wave Adjacency (+4 / -4) & Hard External Saturation Guard ---
     wave_pts = 0.0
+    cand.is_externally_saturated = False
     if fresh_vs_ext is not None and external_trends and fresh_vs_ext.shape[1] > 0:
         best_ext_idx = int(np.argmax(fresh_vs_ext[idx]))
         best_ext_sim = float(fresh_vs_ext[idx, best_ext_idx])
@@ -576,7 +646,10 @@ def _score_candidate(
         cand.adjacent_trend_sim = round(best_ext_sim, 3)
 
         if is_dense:
-            if best_ext_sim >= 0.80:
+            if best_ext_sim >= 0.84 and best_trend.trend_score >= 45.0:
+                cand.is_externally_saturated = True
+                wave_pts = -18.0
+            elif best_ext_sim >= 0.80:
                 wave_pts = -4.0
             elif 0.34 <= best_ext_sim <= 0.58:
                 trend_mult = max(0.4, min(1.0, best_trend.trend_score / 85.0))
@@ -584,7 +657,10 @@ def _score_candidate(
                 cand.adjacent_trend_label = best_trend.label[:90]
                 drivers.append("Adjacent to active external wave")
         else:
-            if best_ext_sim >= 0.55:
+            if best_ext_sim >= 0.62 and best_trend.trend_score >= 45.0:
+                cand.is_externally_saturated = True
+                wave_pts = -18.0
+            elif best_ext_sim >= 0.55:
                 wave_pts = -4.0
             elif 0.07 <= best_ext_sim <= 0.25:
                 trend_mult = max(0.4, min(1.0, best_trend.trend_score / 85.0))
@@ -592,9 +668,17 @@ def _score_candidate(
                 cand.adjacent_trend_label = best_trend.label[:90]
                 drivers.append("Adjacent to active external wave")
 
+    # --- 10. Strict PR-Fluff Guard (up to -22) & Routine Academic/Survey Dampener (-12) ---
     fluff_penalty = min(22.0, 14.0 * len(fluff_hits)) if fluff_hits else 0.0
     if not has_tech_substance:
         fluff_penalty = min(22.0, fluff_penalty + 8.0)
+
+    survey_text = f"{item.title} {item.specific_tech}"
+    survey_penalty = (
+        12.0
+        if (cand.convergence_count < 2 and bool(ROUTINE_ACADEMIC_NOISE_RE.search(survey_text)))
+        else 0.0
+    )
 
     raw_total = max(
         0.0,
@@ -609,11 +693,12 @@ def _score_candidate(
             + bridge_pts
             + freshness_pts
             + wave_pts
-            - fluff_penalty,
+            - fluff_penalty
+            - survey_penalty,
         ),
     )
 
-    # Apply gentle fatigue penalty when an item has been surfaced repeatedly in prior daemon cycles
+    # Apply gentle fatigue penalty when an item has been surfaced in an older window
     if cand.surface_count > 0:
         fatigue = 0.72 ** min(cand.surface_count, 4)
         raw_total = round(raw_total * fatigue, 1)
@@ -637,6 +722,7 @@ def _score_candidate(
         "freshness_decay": round(freshness_pts, 1),
         "wave_adjacency": round(wave_pts, 1),
         "pr_fluff_penalty": round(-fluff_penalty, 1),
+        "routine_academic_penalty": round(-survey_penalty, 1),
     }
 
 
@@ -665,7 +751,48 @@ def _deduplicate_fresh_clusters(
     return kept
 
 
-def _build_merit_shortlist(candidates: list[_FreshCandidate], limit: int = 15) -> list[_FreshCandidate]:
+def _compute_cohort_outlier_gate(
+    deduped_all: list[_FreshCandidate],
+    min_quant_score: float,
+    cohort_z_min: float,
+) -> float:
+    """Compute robust median+MAD cohort z-scores across the FULL 72h fresh pool.
+
+    Anchored on the full deduplicated 72h pool BEFORE filtering out cooldown or rejected
+    items so the outlier bar never drifts downward as strong items exit the pool.
+    """
+    if not deduped_all:
+        return float(min_quant_score)
+
+    scores = [c.quant_score for c in deduped_all]
+    med = _median(scores)
+    mad = _median([abs(s - med) for s in scores])
+    sigma = max(4.0, 1.4826 * mad)
+
+    for cand in deduped_all:
+        cand.cohort_z_score = round((cand.quant_score - med) / sigma, 2)
+
+    if len(deduped_all) >= COHORT_OUTLIER_MIN_POOL and cohort_z_min > 0.0:
+        cohort_floor = min(COHORT_FLOOR_CAP, med + float(cohort_z_min) * sigma)
+        return round(max(float(min_quant_score), cohort_floor), 1)
+    return round(float(min_quant_score), 1)
+
+
+def _should_skip_previously_evaluated(cand: _FreshCandidate) -> bool:
+    """Skip leftovers already rejected by the LLM unless material new evidence arrived."""
+    prev = cand.prev_eval_record
+    if not prev or prev.get("outcome") != "rejected":
+        return False
+    prev_conv = int(prev.get("convergence_count") or 1)
+    prev_quant = float(prev.get("quant_score") or 0.0)
+    if cand.convergence_count > prev_conv:
+        return False
+    if cand.quant_score >= prev_quant + REEVAL_QUANT_JUMP_DELTA:
+        return False
+    return True
+
+
+def _build_merit_shortlist(candidates: list[_FreshCandidate], limit: int = 12) -> list[_FreshCandidate]:
     """Select the top distinct fresh technological developments strictly on merit (no artificial quotas)."""
     ordered = sorted(
         candidates,
@@ -680,15 +807,23 @@ def select_previral_standalone_picks(
     exclude_urls: set[str] | None = None,
     llm_client: DualLLMClient | None = None,
     lookback_hours: int = 72,
-    min_relevance: float = 7.5,
+    min_relevance: float = 8.0,
     max_picks: int = 3,
     external_trends: list[ExternalTrendCluster] | None = None,
     embedding_engine: EmbeddingEngine | None = None,
     state_store: StateStore | None = None,
-    cooldown_hours: int = 24,
+    cooldown_hours: int = 72,
+    min_quant_score: float = 55.0,
+    min_llm_score: float = 72.0,
+    min_blended_score: float = 68.0,
+    cohort_z_min: float = 1.0,
+    daily_pacing_target: int = 3,
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Track 2B: Surface strictly fresh (<=72h) DB items combining high technical impact with X pre-viral potential."""
+    """Track 2B: Surface ONLY genuine outlier fresh (<=72h) tech breakthroughs primed for X.
+
+    Silence-by-default: returns 0 items on quiet cycles rather than padding to `max_picks`.
+    """
     if not db_items or max_picks <= 0:
         return []
 
@@ -698,15 +833,39 @@ def select_previral_standalone_picks(
     cooldown_cutoff = now - timedelta(hours=max(0, int(cooldown_hours)))
 
     history = (
-        state_store.get_previral_history(lookback_hours=max(168, int(lookback_hours) * 2))
+        state_store.get_previral_history(
+            lookback_hours=max(168, int(lookback_hours) * 2),
+            now_utc=now,
+        )
         if state_store is not None
         else {}
     )
     history_by_key: dict[str, dict[str, Any]] = {}
+    active_surfaced_records: list[dict[str, Any]] = []
     for h_url, h_rec in history.items():
-        hk = _url_dedup_key(h_url)
+        hk = str(h_rec.get("dedup_key") or "").strip() or _url_dedup_key(h_url)
         if hk and hk not in history_by_key:
             history_by_key[hk] = h_rec
+        if cooldown_hours > 0:
+            last_dt = parse_timestamp_utc(h_rec.get("last_surfaced_at_utc"))
+            if last_dt is not None and last_dt >= cooldown_cutoff:
+                mtxt = str(h_rec.get("match_text") or h_rec.get("title") or "").strip()
+                if mtxt:
+                    active_surfaced_records.append(
+                        {
+                            "match_text": mtxt,
+                            "convergence_count": int(h_rec.get("convergence_count") or 1),
+                        }
+                    )
+
+    prev_evaluations = (
+        state_store.get_previral_evaluations(
+            lookback_hours=max(24, int(lookback_hours)),
+            now_utc=now,
+        )
+        if state_store is not None
+        else {}
+    )
 
     fresh_by_key: dict[str, _FreshCandidate] = {}
     archive_items: list[BotDBItem] = []
@@ -752,10 +911,12 @@ def select_previral_standalone_picks(
 
         cand = _FreshCandidate(
             item=item,
+            dedup_key=dedup_key,
             effective_dt=eff_dt,
             age_hours=age_h,
             surface_count=surface_count,
             in_cooldown=in_cooldown,
+            prev_eval_record=prev_evaluations.get(dedup_key),
         )
         prev = fresh_by_key.get(dedup_key)
         if prev is None or (item.relevance_score, -age_h) > (prev.item.relevance_score, -prev.age_hours):
@@ -775,12 +936,14 @@ def select_previral_standalone_picks(
     if not fresh_candidates:
         return []
 
-    # Compute similarity matrices (fresh vs fresh convergence, fresh vs archive novelty, fresh vs external wave)
+    # Compute similarity matrices (convergence, archive novelty, topic cooldown, external wave)
     fresh_texts = [c.item.match_text() for c in fresh_candidates]
     archive_texts = [it.match_text() for it in archive_items]
-    fresh_vs_fresh, fresh_vs_arch, fresh_vs_ext, is_dense = _compute_similarity_blocks(
+    surfaced_texts = [r["match_text"] for r in active_surfaced_records]
+    fresh_vs_fresh, fresh_vs_arch, fresh_vs_surf, fresh_vs_ext, is_dense = _compute_similarity_blocks(
         fresh_texts=fresh_texts,
         archive_texts=archive_texts,
+        surfaced_texts=surfaced_texts,
         external_trends=external_trends,
         embedding_engine=embedding_engine,
     )
@@ -798,6 +961,18 @@ def select_previral_standalone_picks(
             is_dense=is_dense,
         )
 
+    # Topic-level cooldown suppression against recently surfaced picks (unless convergence grew)
+    if fresh_vs_surf is not None and fresh_vs_surf.shape[1] > 0:
+        topic_cd_thresh = 0.78 if is_dense else 0.48
+        for idx, cand in enumerate(fresh_candidates):
+            if cand.in_cooldown:
+                continue
+            for s_idx, s_rec in enumerate(active_surfaced_records):
+                if float(fresh_vs_surf[idx, s_idx]) >= topic_cd_thresh:
+                    if cand.convergence_count <= int(s_rec["convergence_count"]):
+                        cand.in_cooldown = True
+                    break
+
     # Deduplicate near-identical fresh items across feeds/bots so picks stay distinct
     deduped = _deduplicate_fresh_clusters(
         candidates=fresh_candidates,
@@ -806,21 +981,69 @@ def select_previral_standalone_picks(
         is_dense=is_dense,
     )
 
-    # Prioritize fresh unseen items over recently surfaced items in cooldown
-    unseen_pool = [c for c in deduped if not c.in_cooldown]
-    cooldown_pool = [c for c in deduped if c.in_cooldown]
-    if len(unseen_pool) >= max_picks:
-        active_pool = unseen_pool
-    else:
-        active_pool = unseen_pool + cooldown_pool
+    # Fixed-reference 72h statistical outlier floor (computed BEFORE removing cooldown/rejected items)
+    effective_quant_floor = _compute_cohort_outlier_gate(
+        deduped_all=deduped,
+        min_quant_score=min_quant_score,
+        cohort_z_min=cohort_z_min,
+    )
 
-    shortlist = _build_merit_shortlist(active_pool, limit=15)
+    # Strictly unseen, non-saturated, non-previously-rejected candidates clearing the outlier gate.
+    # NEVER backfill from cooldown_pool just to fill max_picks.
+    qualifying_pool: list[_FreshCandidate] = []
+    skipped_cooldown = 0
+    skipped_saturated = 0
+    skipped_prev_eval = 0
+    skipped_below_floor = 0
+
+    for cand in deduped:
+        if cand.in_cooldown:
+            skipped_cooldown += 1
+            continue
+        if cand.is_externally_saturated:
+            skipped_saturated += 1
+            continue
+        if _should_skip_previously_evaluated(cand):
+            skipped_prev_eval += 1
+            continue
+        if cand.quant_score < effective_quant_floor:
+            skipped_below_floor += 1
+            continue
+        qualifying_pool.append(cand)
+
+    if not qualifying_pool:
+        log.info(
+            "Track 2B silent cycle: 0/%d fresh topics cleared gates (floor=%.1f; cooldown=%d, saturated=%d, prev_rejected=%d, below_floor=%d).",
+            len(deduped),
+            effective_quant_floor,
+            skipped_cooldown,
+            skipped_saturated,
+            skipped_prev_eval,
+            skipped_below_floor,
+        )
+        return []
+
+    # Cap-free rolling 24h dynamic conviction pacing: smoothly raises required conviction
+    # beyond `daily_pacing_target` so normal days stay quiet while historic shockwaves still pass.
+    recent_24h = (
+        state_store.count_recent_previral_picks(hours=24, now_utc=now)
+        if state_store is not None
+        else 0
+    )
+    pacing_overflow = max(0, recent_24h - max(1, int(daily_pacing_target)))
+    pacing_bump = min(12.0, 4.0 * float(pacing_overflow))
+    eff_min_llm = round(min(88.0, float(min_llm_score) + pacing_bump), 1)
+    eff_min_blended = round(min(86.0, float(min_blended_score) + pacing_bump), 1)
+    eff_fallback_quant = round(min(80.0, effective_quant_floor + pacing_bump), 1)
+
+    shortlist = _build_merit_shortlist(qualifying_pool, limit=12)
     by_cid = {c.item.composite_id: c for c in shortlist}
     shortlist_items = [c.item for c in shortlist]
     candidate_context: dict[str, dict[str, Any]] = {
         c.item.composite_id: {
             "age_hours": c.age_hours,
             "quant_previral_score": c.quant_score,
+            "cohort_z_score": c.cohort_z_score,
             "convergence_count": c.convergence_count,
             "corpus_novelty_pct": int(round(c.corpus_novelty * 100)),
             "target_cashtags": c.cashtags,
@@ -831,64 +1054,118 @@ def select_previral_standalone_picks(
 
     picks: list[PreViralPick] = []
     use_llm = llm_client is not None and llm_client.has_available_provider()
-    if use_llm:
-        llm_picks = llm_client.score_previral_db_items(
+    llm_succeeded = False
+
+    if use_llm and llm_client is not None:
+        llm_picks, llm_succeeded = llm_client.score_previral_db_items_with_status(
             shortlist_items,
             max_picks=max_picks,
             candidate_context=candidate_context,
+            min_llm_score=eff_min_llm,
         )
-        for lp in llm_picks:
-            cand = by_cid.get(lp["composite_id"])
-            if cand is None:
-                continue
-            it = cand.item
-            llm_score = float(lp["x_virality_score"])
-            blended = round(0.60 * llm_score + 0.40 * cand.quant_score, 1)
-            merged_drivers = list(
-                dict.fromkeys(
-                    [str(d).strip() for d in (lp.get("virality_drivers") or []) if str(d).strip()]
-                    + cand.drivers
-                )
-            )[:6]
-            cashtags = list(
-                dict.fromkeys(
-                    [str(t).strip() for t in (lp.get("target_cashtags") or []) if str(t).strip()]
-                    + cand.cashtags
-                )
-            )[:5]
-            picks.append(
-                PreViralPick(
-                    bot_name=it.bot_name,
-                    db_item_id=it.item_id,
-                    composite_id=it.composite_id,
-                    title=it.title,
-                    url=it.url,
-                    source=it.source,
-                    domain=it.domain,
-                    published_at=it.published_at or cand.effective_dt.isoformat(),
-                    db_relevance_score=it.relevance_score,
-                    specific_tech=it.specific_tech,
-                    bottleneck_addressed=it.bottleneck_addressed,
-                    x_virality_score=round(llm_score, 1),
-                    why_it_matters=it.why_it_matters,
-                    virality_drivers=merged_drivers,
-                    scoring_mode="llm",
-                    published_age_hours=cand.age_hours,
-                    quant_previral_score=cand.quant_score,
-                    blended_previral_score=blended,
-                    target_cashtags=cashtags,
-                    convergence_count=cand.convergence_count,
-                    corpus_novelty=cand.corpus_novelty,
-                    adjacent_external_trend=cand.adjacent_trend_label,
-                    x_signal_breakdown=cand.breakdown,
-                )
-            )
-        picks.sort(key=lambda p: (p.blended_previral_score, p.x_virality_score), reverse=True)
-        picks = picks[:max_picks]
+        if llm_succeeded:
+            accepted_cids: set[str] = set()
+            rejected_eval_records: list[dict[str, Any]] = []
 
-    if not picks:
+            for lp in llm_picks:
+                cand = by_cid.get(lp["composite_id"])
+                if cand is None:
+                    continue
+                it = cand.item
+                llm_score = float(lp["x_virality_score"])
+                blended = round(0.60 * llm_score + 0.40 * cand.quant_score, 1)
+                if llm_score < eff_min_llm or blended < eff_min_blended:
+                    rejected_eval_records.append(
+                        {
+                            "dedup_key": cand.dedup_key,
+                            "url": it.url,
+                            "outcome": "rejected",
+                            "quant_score": cand.quant_score,
+                            "convergence_count": cand.convergence_count,
+                        }
+                    )
+                    continue
+
+                accepted_cids.add(it.composite_id)
+                merged_drivers = list(
+                    dict.fromkeys(
+                        [str(d).strip() for d in (lp.get("virality_drivers") or []) if str(d).strip()]
+                        + cand.drivers
+                    )
+                )[:6]
+                cashtags = list(
+                    dict.fromkeys(
+                        [str(t).strip() for t in (lp.get("target_cashtags") or []) if str(t).strip()]
+                        + cand.cashtags
+                    )
+                )[:5]
+                picks.append(
+                    PreViralPick(
+                        bot_name=it.bot_name,
+                        db_item_id=it.item_id,
+                        composite_id=it.composite_id,
+                        title=it.title,
+                        url=it.url,
+                        source=it.source,
+                        domain=it.domain,
+                        published_at=it.published_at or cand.effective_dt.isoformat(),
+                        db_relevance_score=it.relevance_score,
+                        specific_tech=it.specific_tech,
+                        bottleneck_addressed=it.bottleneck_addressed,
+                        x_virality_score=round(llm_score, 1),
+                        why_it_matters=it.why_it_matters,
+                        virality_drivers=merged_drivers,
+                        scoring_mode="llm",
+                        published_age_hours=cand.age_hours,
+                        quant_previral_score=cand.quant_score,
+                        blended_previral_score=blended,
+                        target_cashtags=cashtags,
+                        convergence_count=cand.convergence_count,
+                        corpus_novelty=cand.corpus_novelty,
+                        adjacent_external_trend=cand.adjacent_trend_label,
+                        x_signal_breakdown=cand.breakdown,
+                        cohort_z_score=cand.cohort_z_score,
+                        selection_threshold_used=eff_min_blended,
+                    )
+                )
+
+            picks.sort(key=lambda p: (p.blended_previral_score, p.x_virality_score), reverse=True)
+            picks = picks[:max_picks]
+
+            # If the LLM had open slots (returned fewer than max_picks), every unpicked shortlist
+            # item was intentionally rejected — persist rejection memory so cycles stop re-testing them.
+            if len(llm_picks) < max_picks:
+                for cand in shortlist:
+                    if cand.item.composite_id not in accepted_cids:
+                        rejected_eval_records.append(
+                            {
+                                "dedup_key": cand.dedup_key,
+                                "url": cand.item.url,
+                                "outcome": "rejected",
+                                "quant_score": cand.quant_score,
+                                "convergence_count": cand.convergence_count,
+                            }
+                        )
+
+            if state_store is not None and rejected_eval_records:
+                state_store.record_previral_evaluations(
+                    rejected_eval_records,
+                    evaluated_at_utc=now.isoformat(),
+                )
+
+            if not picks:
+                log.info(
+                    "Track 2B LLM silence: 0/%d shortlisted candidate(s) cleared conviction bars (min_llm=%.1f, min_blended=%.1f, recent_24h=%d).",
+                    len(shortlist),
+                    eff_min_llm,
+                    eff_min_blended,
+                    recent_24h,
+                )
+
+    # Deterministic fallback runs STRICTLY when LLM is disabled or errored — NEVER to override LLM silence.
+    if not use_llm or not llm_succeeded:
         for cand in shortlist[:max_picks]:
-            if cand.quant_score < 42.0:
+            if cand.quant_score < eff_fallback_quant:
                 continue
             it = cand.item
             picks.append(
@@ -916,11 +1193,21 @@ def select_previral_standalone_picks(
                     corpus_novelty=cand.corpus_novelty,
                     adjacent_external_trend=cand.adjacent_trend_label,
                     x_signal_breakdown=cand.breakdown,
+                    cohort_z_score=cand.cohort_z_score,
+                    selection_threshold_used=eff_fallback_quant,
                 )
             )
 
     result_dicts = [p.to_dict() for p in picks]
     if state_store is not None and result_dicts:
-        state_store.record_previral_picks(result_dicts, surfaced_at_utc=now.isoformat())
+        persist_rows = []
+        for p_dict in result_dicts:
+            cand_obj = by_cid.get(str(p_dict.get("composite_id") or ""))
+            row = dict(p_dict)
+            if cand_obj is not None:
+                row["match_text"] = cand_obj.item.match_text()
+                row["dedup_key"] = cand_obj.dedup_key
+            persist_rows.append(row)
+        state_store.record_previral_picks(persist_rows, surfaced_at_utc=now.isoformat())
 
     return result_dicts
