@@ -61,6 +61,7 @@ _ARXIV_ID_RE = re.compile(
 )
 _HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\s*[:\-–—]?\s*", re.IGNORECASE)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_INDEX_SUFFIX_RE = re.compile(r"/index\.(?:html?|php)$", re.IGNORECASE)
 
 # Multi-tenant platforms where distinct items/papers are NOT from the same editorial publisher
 _MULTI_TENANT_HOSTS = frozenset(
@@ -113,7 +114,8 @@ def _extract_arxiv_id(url: str) -> str:
 
 
 def _artifact_key(url: str) -> str:
-    """Canonical underlying artifact key collapsing arXiv URL variants and http/https/www mirrors."""
+    """Canonical underlying artifact key collapsing arXiv URL variants, http/https/www mirrors,
+    and trailing `/index.html` pages."""
     aid = _extract_arxiv_id(url)
     if aid:
         return f"arxiv:{aid}"
@@ -124,7 +126,8 @@ def _artifact_key(url: str) -> str:
     host = parsed.netloc.lower().removeprefix("www.")
     if not host:
         return ""
-    path = parsed.path.rstrip("/") or "/"
+    raw_path = _INDEX_SUFFIX_RE.sub("", parsed.path or "")
+    path = raw_path.rstrip("/") or "/"
     query = f"?{parsed.query}" if parsed.query else ""
     return f"url:{host}{path}{query}"
 
