@@ -286,7 +286,7 @@ class EmbeddingEngine:
         raw_dims = (
             dimensions
             if dimensions is not None
-            else int(os.getenv("EMBEDDING_DIMENSIONS", "768"))
+            else int(os.getenv("EMBEDDING_DIMENSIONS", "1536"))
         )
         self.dimensions = max(0, int(raw_dims))
         self.session = session or build_http_session()
