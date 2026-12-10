@@ -4,10 +4,13 @@ Surfaces ONLY genuine outlier technological developments from strictly fresh (<=
 upstream bot DB items that are primed to travel organically on X/Twitter—returning 0 picks on
 quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
 
-1. Strict Fail-Closed 72h Freshness Gate (`src/time_utils.py`):
+1. Strict Fail-Closed 72h Freshness Gate & Noise-URL Hygiene (`src/time_utils.py`):
    - Parses RFC 2822 RSS dates, ISO-8601, scraped web strings, and Unix epochs.
    - Rejects stale published_at even when created_at is today, fails closed on
-     unparseable timestamps, and catches stale URL dates stamped with utc_now().
+     unparseable timestamps, and catches stale URL dates (Nature DOIs, DIGITIMES IDs,
+     Techmeme dates, arXiv IDs, `/YYYY/MM/DD/` paths).
+   - Filters automated GitHub CI/nightly/commit-counter tags (`ciflow/*`, `viable/strict/*`,
+     `trunk/*`, `b130xx`, `-rc2`) and already-live `x.com`/`twitter.com` status links.
 
 2. Anti-Slop Tech Discovery × X Phoenix Quantitative Score (0-100 pts, calibrated to Dec 2026
    `xai-org/x-algorithm` `home-mixer/params/param.rs` weights):
@@ -52,6 +55,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import numpy as np
 
@@ -239,7 +243,10 @@ EMPIRICAL_RIGOR_RE = re.compile(
 # Corporate PR fluff patterns that trigger X's `not_interested` (-55.72) / `mute` (-58.8) suppression
 PR_FLUFF_RE = re.compile(
     r"\b(?:"
-    r"announces partnership|strategic partnership|joins board|board of directors"
+    r"announces partnership|strategic partnership|partners?\s+with|partnering\s+with"
+    r"|teams?\s+up\s+with|collaborates?\s+with|announces\s+collaboration"
+    r"|signs\s+(?:mou|memorandum|agreement|deal)"
+    r"|joins board|board of directors"
     r"|names new|appoints|appointed as|webinar|podcast|fireside chat|panel discussion"
     r"|wins award|named a leader|magic quadrant|booth at|exhibit at|sponsor(?:ing|s)?"
     r"|press release|opens new office|ribbon cutting|hiring spree|career fair"
@@ -257,6 +264,21 @@ ROUTINE_ACADEMIC_NOISE_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+
+# Automated GitHub CI/nightly/commit-counter/RC tags that are not milestone releases
+_AUTO_GH_TAG_RE = re.compile(
+    r"^(?:"
+    r"(?:ciflow|viable|trunk|nightly|canary|snapshot|dev|ci|auto|test)(?:[/._-]|$)"
+    r"|[br]\d{4,}$"
+    r"|(?:nightly|weekly|daily|build|dev)[._-]?\d{6,8}"
+    r"|20\d{2}[._-]?\d{2}[._-]?\d{2}(?:[._-]|$)"
+    r")"
+    r"|(?:^|[._-])(?:rc|alpha|beta|pre)[._-]?\d+(?:$|[._-])"
+    r"|\d+(?:rc|alpha|beta)\d+$",
+    re.IGNORECASE,
+)
+
+_ALREADY_ON_X_HOSTS = frozenset({"x.com", "twitter.com", "mobile.twitter.com", "mobile.x.com"})
 
 PRIMARY_HIGH_ASYMMETRY_SOURCES: tuple[str, ...] = (
     "arxiv",
@@ -317,6 +339,7 @@ AGGREGATOR_PUBLIC_SOURCES: tuple[str, ...] = (
     "ycombinator",
     "show hn",
     "ask hn",
+    "techmeme",
 )
 
 _HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\b", re.IGNORECASE)
@@ -371,6 +394,29 @@ def _url_dedup_key(url: str) -> str:
     return _artifact_key(raw) or canonicalize_url(raw) or raw
 
 
+def _is_automated_release_tag_url(url: str) -> bool:
+    """Return True for automated GitHub CI/nightly/commit-counter/RC tags (not milestone releases)."""
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    parsed = urlsplit(raw)
+    host = parsed.netloc.lower().removeprefix("www.")
+    if host != "github.com":
+        return False
+    path = unquote(parsed.path or "")
+    m = re.search(r"/releases/tag/(.+)$", path, re.IGNORECASE)
+    if not m:
+        return False
+    tag = m.group(1).strip("/")
+    return bool(_AUTO_GH_TAG_RE.search(tag))
+
+
+def _is_already_on_x_url(url: str) -> bool:
+    """Return True when a DB item points directly to an already-live X/Twitter post."""
+    host = urlsplit((url or "").strip()).netloc.lower().removeprefix("www.")
+    return host in _ALREADY_ON_X_HOSTS
+
+
 def _extract_entities_and_cashtags(low_text: str) -> tuple[list[str], list[str]]:
     entities: list[str] = []
     cashtags: list[str] = []
@@ -410,7 +456,7 @@ def _extract_entities_and_cashtags(low_text: str) -> tuple[list[str], list[str]]
 def _score_source_asymmetry(item: BotDBItem) -> tuple[float, str]:
     src = f"{item.source} {item.source_type} {item.url}".lower()
     src_only = (item.source or "").strip().lower()
-    # Softly calibrate HN-sourced DB items (already visible on HN, still allowed to compete on merit)
+    # Softly calibrate HN/Techmeme-sourced DB items (already visible on aggregators, still allowed on merit)
     if (
         any(k in src for k in AGGREGATOR_PUBLIC_SOURCES)
         or src_only in {"hn", "hn_algolia"}
@@ -871,9 +917,18 @@ def select_previral_standalone_picks(
     archive_items: list[BotDBItem] = []
     rejected_stale = 0
     rejected_unparseable = 0
+    rejected_automated_tag = 0
+    rejected_already_on_x = 0
 
     for item in db_items:
         if not item.url:
+            continue
+
+        if _is_automated_release_tag_url(item.url):
+            rejected_automated_tag += 1
+            continue
+        if _is_already_on_x_url(item.url):
+            rejected_already_on_x += 1
             continue
 
         is_fresh, eff_dt, age_h, reason = resolve_item_freshness_utc(
@@ -924,13 +979,16 @@ def select_previral_standalone_picks(
 
     fresh_candidates = list(fresh_by_key.values())
 
-    if rejected_unparseable or rejected_stale:
+    if rejected_unparseable or rejected_stale or rejected_automated_tag or rejected_already_on_x:
         log.info(
-            "Track 2B strict %dh gate: %d fresh candidate(s), %d rejected stale, %d rejected unparseable/missing date.",
+            "Track 2B strict %dh gate: %d fresh candidate(s), %d rejected stale, "
+            "%d rejected unparseable/missing date, %d automated CI/build tags, %d already-on-X URLs.",
             lookback_hours,
             len(fresh_candidates),
             rejected_stale,
             rejected_unparseable,
+            rejected_automated_tag,
+            rejected_already_on_x,
         )
 
     if not fresh_candidates:

@@ -254,13 +254,13 @@ class StateStore:
         hours: int = 24,
         now_utc: datetime | None = None,
     ) -> int:
-        """Count distinct Track 2B items surfaced within the rolling lookback window."""
+        """Count distinct Track 2B artifacts surfaced within the rolling lookback window."""
         now = now_utc or datetime.now(timezone.utc)
         cutoff = (now - timedelta(hours=max(1, int(hours)))).isoformat()
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT COUNT(*) AS cnt
+                SELECT COUNT(DISTINCT COALESCE(NULLIF(dedup_key, ''), url)) AS cnt
                 FROM previral_history
                 WHERE last_surfaced_at_utc >= ?
                 """,

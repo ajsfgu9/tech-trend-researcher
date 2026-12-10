@@ -6,9 +6,10 @@ Upstream RSS/web/arXiv bots store timestamps in heterogeneous formats:
 - Scraped web strings (`October 14, 2024`, `14 Oct 2024`, `2024/10/14`)
 - Numeric Unix timestamps (seconds or milliseconds)
 
-Additionally, web scrapers sometimes fall back to `utc_now()` when a webpage
-lacks a parseable date even though the article URL itself encodes an old date
-(e.g. `/2024/03/old-article` or `arxiv.org/abs/2305.12345`).
+Additionally, web scrapers or re-indexed feeds sometimes stamp `published_at` with
+a recent date even when the article URL itself encodes an older publication date
+(e.g., `/2024/03/old-article`, `arxiv.org/abs/2305.12345`, `nature.com/articles/s41586-024-...`,
+`digitimes.com/news/a20261202...`, or `techmeme.com/261202/p13`).
 """
 
 from __future__ import annotations
@@ -59,6 +60,18 @@ _URL_YMD_RE = re.compile(
 _URL_YM_RE = re.compile(r"/(20\d{2})/(0[1-9]|1[0-2])(?:/|$)")
 _ARXIV_ID_RE = re.compile(
     r"arxiv\.org/(?:abs|pdf|html)/(\d{2})(0[1-9]|1[0-2])\.\d{4,5}",
+    re.IGNORECASE,
+)
+_NATURE_DOI_RE = re.compile(
+    r"nature\.com/articles/[sd]\d+-0(\d{2})-\d+",
+    re.IGNORECASE,
+)
+_DIGITIMES_DATE_RE = re.compile(
+    r"digitimes\.com/news/[a-z](20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])[a-z0-9]+",
+    re.IGNORECASE,
+)
+_TECHMEME_DATE_RE = re.compile(
+    r"techmeme\.com/(\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])/p\d+",
     re.IGNORECASE,
 )
 
@@ -170,11 +183,11 @@ def parse_timestamp_utc(raw: str | int | float | None) -> datetime | None:
     return None
 
 
-def extract_url_date_upper_bound_utc(url: str) -> datetime | None:
-    """Return an upper-bound UTC publication timestamp inferred from canonical date paths or arXiv IDs."""
+def _extract_url_date_upper_bound_with_precision(url: str) -> tuple[datetime | None, str]:
+    """Return `(upper_bound_utc, precision)` (`day` | `month` | `year`) inferred from a URL."""
     raw = (url or "").strip()
     if not raw or len(raw) > 2048:
-        return None
+        return None, ""
 
     m_arxiv = _ARXIV_ID_RE.search(raw)
     if m_arxiv:
@@ -182,25 +195,62 @@ def extract_url_date_upper_bound_utc(url: str) -> datetime | None:
         month = int(m_arxiv.group(2))
         if 1995 <= year <= 2100:
             last_day = calendar.monthrange(year, month)[1]
-            return datetime(year, month, last_day, 23, 59, 59, tzinfo=timezone.utc)
+            return datetime(year, month, last_day, 23, 59, 59, tzinfo=timezone.utc), "month"
+
+    m_nature = _NATURE_DOI_RE.search(raw)
+    if m_nature:
+        year = 2000 + int(m_nature.group(1))
+        if 1995 <= year <= 2100:
+            return datetime(year, 12, 31, 23, 59, 59, tzinfo=timezone.utc), "year"
+
+    m_digitimes = _DIGITIMES_DATE_RE.search(raw)
+    if m_digitimes:
+        year, month, day = (
+            int(m_digitimes.group(1)),
+            int(m_digitimes.group(2)),
+            int(m_digitimes.group(3)),
+        )
+        try:
+            return datetime(year, month, day, 23, 59, 59, tzinfo=timezone.utc), "day"
+        except ValueError:
+            return None, ""
+
+    m_techmeme = _TECHMEME_DATE_RE.search(raw)
+    if m_techmeme:
+        year, month, day = (
+            2000 + int(m_techmeme.group(1)),
+            int(m_techmeme.group(2)),
+            int(m_techmeme.group(3)),
+        )
+        try:
+            return datetime(year, month, day, 23, 59, 59, tzinfo=timezone.utc), "day"
+        except ValueError:
+            return None, ""
 
     path = urlsplit(raw).path or ""
     m_ymd = _URL_YMD_RE.search(path)
     if m_ymd:
         year, month, day = int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))
         try:
-            return datetime(year, month, day, 23, 59, 59, tzinfo=timezone.utc)
+            return datetime(year, month, day, 23, 59, 59, tzinfo=timezone.utc), "day"
         except ValueError:
-            return None
+            return None, ""
 
     m_ym = _URL_YM_RE.search(path)
     if m_ym:
         year, month = int(m_ym.group(1)), int(m_ym.group(2))
         if 1995 <= year <= 2100:
             last_day = calendar.monthrange(year, month)[1]
-            return datetime(year, month, last_day, 23, 59, 59, tzinfo=timezone.utc)
+            return datetime(year, month, last_day, 23, 59, 59, tzinfo=timezone.utc), "month"
 
-    return None
+    return None, ""
+
+
+def extract_url_date_upper_bound_utc(url: str) -> datetime | None:
+    """Return an upper-bound UTC publication timestamp inferred from canonical date paths,
+    arXiv IDs, Nature DOIs, DIGITIMES IDs, or Techmeme URLs."""
+    dt, _ = _extract_url_date_upper_bound_with_precision(url)
+    return dt
 
 
 def resolve_item_freshness_utc(
@@ -219,8 +269,8 @@ def resolve_item_freshness_utc(
       `created_at` is recent (prevents backfilled/newly-scraped old articles).
     - Fails CLOSED when `published_at` is non-empty and unparseable, or when both
       `published_at` and `created_at` are missing/unparseable.
-    - Rejects old scraped web pages or archived URLs stamped with `utc_now()` when
-      the URL path itself encodes a clearly stale publication date.
+    - Rejects old scraped web pages or re-dated feed items when the URL itself encodes
+      a stale exact-day date (allowing a 12h timezone cushion) or stale month/year ID.
     """
     now = now_utc or datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=max(1, int(lookback_hours)))
@@ -247,11 +297,15 @@ def resolve_item_freshness_utc(
             return False, created_dt, round(age_h, 2), "created_older_than_window"
         effective_dt = created_dt
 
-    # Guard against scraped webpages where missing pub_date fell back to utc_now()
-    url_upper_dt = extract_url_date_upper_bound_utc(url)
+    # Guard against scraped webpages or re-dated feeds whose canonical URL encodes a stale date
+    url_upper_dt, url_precision = _extract_url_date_upper_bound_with_precision(url)
     if url_upper_dt is not None:
         is_scraped = (source_type or "").strip().lower() == "scraped_web"
-        if (is_scraped and url_upper_dt < cutoff) or (url_upper_dt < cutoff - timedelta(days=30)):
+        if (
+            (is_scraped and url_upper_dt < cutoff)
+            or (url_precision == "day" and url_upper_dt < cutoff - timedelta(hours=12))
+            or (url_upper_dt < cutoff - timedelta(days=30))
+        ):
             age_h = (now - url_upper_dt).total_seconds() / 3600.0
             return False, url_upper_dt, round(age_h, 2), "url_date_stale"
 

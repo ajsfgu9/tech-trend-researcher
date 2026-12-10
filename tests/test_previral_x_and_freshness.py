@@ -10,7 +10,14 @@ from typing import Any
 from src.db_bridge import load_bot_db_items
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, SourceDBConfig
-from src.previral_x import _extract_entities_and_cashtags, select_previral_standalone_picks
+from src.previral_x import (
+    _extract_entities_and_cashtags,
+    _is_already_on_x_url,
+    _is_automated_release_tag_url,
+    _score_source_asymmetry,
+    _url_dedup_key,
+    select_previral_standalone_picks,
+)
 from src.state_store import StateStore
 from src.time_utils import (
     extract_url_date_upper_bound_utc,
@@ -94,7 +101,7 @@ def test_parse_timestamp_utc_handles_rfc2822_iso_scraped_and_unix() -> None:
 
 
 def test_strict_72h_gate_rejects_old_rfc2822_unparseable_and_stale_url_dates() -> None:
-    """Track 2B must fail CLOSED on old RSS dates, unparseable strings, and backfilled scraped URLs."""
+    """Track 2B must fail CLOSED on old RSS dates, unparseable strings, and stale publisher URLs."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_iso = (now - timedelta(hours=8)).isoformat()
     old_rfc2822 = "Mon, 14 Oct 2024 12:00:00 GMT"
@@ -178,6 +185,69 @@ def test_strict_72h_gate_rejects_old_rfc2822_unparseable_and_stale_url_dates() -
     assert reason7 == "ok"
     assert eff_dt == datetime(2026, 12, 4, 6, 0, 0, tzinfo=timezone.utc)
     assert age_h == 6.0
+
+
+def test_url_date_guards_catch_old_nature_doi_and_stale_digitimes_techmeme() -> None:
+    """Nature DOI year (`s41586-024-...`), DIGITIMES `aYYYYMMDD`, and Techmeme `/YYMMDD/`
+    URL dates must be extracted and enforced even when RSS/DB `published_at` is fresh."""
+    now = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_iso = (now - timedelta(hours=4)).isoformat()
+
+    # 2024 Nature paper re-surfaced in Dec 2026 -> REJECTED
+    assert extract_url_date_upper_bound_utc(
+        "https://www.nature.com/articles/s41586-024-07338-8"
+    ) == datetime(2024, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    ok_nat, _, _, reason_nat = resolve_item_freshness_utc(
+        published_at=fresh_iso,
+        created_at=fresh_iso,
+        url="https://www.nature.com/articles/s41586-024-07338-8",
+        source_type="rss",
+        now_utc=now,
+        lookback_hours=72,
+    )
+    assert ok_nat is False
+    assert reason_nat == "url_date_stale"
+
+    # 6-day-old DIGITIMES article stamped with fresh published_at -> REJECTED
+    assert extract_url_date_upper_bound_utc(
+        "https://www.digitimes.com/news/a20261202VL230/cpo-2027-manufacturing-optics-production.html"
+    ) == datetime(2026, 12, 2, 23, 59, 59, tzinfo=timezone.utc)
+    ok_dt, _, _, reason_dt = resolve_item_freshness_utc(
+        published_at=fresh_iso,
+        created_at=fresh_iso,
+        url="https://www.digitimes.com/news/a20261202VL230/cpo-2027-manufacturing-optics-production.html",
+        source_type="specialist_rss",
+        now_utc=now,
+        lookback_hours=72,
+    )
+    assert ok_dt is False
+    assert reason_dt == "url_date_stale"
+
+    # Fresh DIGITIMES article (Dec 7 on Dec 8) -> ACCEPTED
+    ok_dt_fresh, _, _, _ = resolve_item_freshness_utc(
+        published_at=fresh_iso,
+        created_at=fresh_iso,
+        url="https://www.digitimes.com/news/a20261207VL228/sk-hynix-hbm-tsmc-development-technology.html",
+        source_type="specialist_rss",
+        now_utc=now,
+        lookback_hours=72,
+    )
+    assert ok_dt_fresh is True
+
+    # Stale Techmeme URL (Dec 2 on Dec 8) -> REJECTED
+    assert extract_url_date_upper_bound_utc("https://www.techmeme.com/261202/p13") == datetime(
+        2026, 12, 2, 23, 59, 59, tzinfo=timezone.utc
+    )
+    ok_tm, _, _, reason_tm = resolve_item_freshness_utc(
+        published_at=fresh_iso,
+        created_at=fresh_iso,
+        url="https://www.techmeme.com/261202/p13",
+        source_type="rss",
+        now_utc=now,
+        lookback_hours=72,
+    )
+    assert ok_tm is False
+    assert reason_tm == "url_date_stale"
 
 
 def test_db_bridge_filters_old_rfc2822_rows_and_preserves_created_at(tmp_path) -> None:
@@ -497,6 +567,134 @@ def test_previral_substance_gate_blocks_pr_fluff_dollars_and_allows_non_numeric_
     assert p["quant_previral_score"] >= 55.0
 
 
+def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_and_partners_pr(tmp_path) -> None:
+    """Automated GitHub CI/nightly/RC tags and live X/Twitter status URLs must be excluded,
+    Techmeme must calibrate as an aggregator, `/index.html` variants must collapse,
+    `partners with` PR must be penalized, and StateStore pacing must count distinct dedup keys."""
+    # 1. Automated CI / rolling build tags vs real milestone releases
+    assert _is_automated_release_tag_url("https://github.com/pytorch/pytorch/releases/tag/ciflow%2Fxpu%2F207464") is True
+    assert _is_automated_release_tag_url("https://github.com/pytorch/pytorch/releases/tag/viable%2Fstrict%2F1796633409") is True
+    assert _is_automated_release_tag_url("https://github.com/pytorch/pytorch/releases/tag/trunk%2F5956ee9f0ec") is True
+    assert _is_automated_release_tag_url("https://github.com/ggml-org/llama.cpp/releases/tag/b13030") is True
+    assert _is_automated_release_tag_url("https://github.com/vllm-project/vllm/releases/tag/v0.35.0rc2") is True
+    assert _is_automated_release_tag_url("https://github.com/vllm-project/vllm/releases/tag/v0.35.0") is False
+    assert _is_automated_release_tag_url("https://github.com/sgl-project/sglang/releases/tag/v0.7") is False
+
+    # 2. Already-on-X URLs & Techmeme aggregator calibration
+    assert _is_already_on_x_url("https://twitter.com/ethereumfndn/status/2129579712187949567") is True
+    assert _is_already_on_x_url("https://x.com/redp314/status/2130027338125721705") is True
+    assert _is_already_on_x_url("https://semiengineering.com/cowos-l") is False
+
+    techmeme_item = _make_item(1, url="https://www.techmeme.com/261208/p17", source="Techmeme")
+    assert _score_source_asymmetry(techmeme_item)[0] == 2.5
+
+    # 3. `/index.html` normalization collapses directory vs index.html duplicates
+    assert _url_dedup_key("https://www.math.ias.edu/~bhatt/resolutions/") == _url_dedup_key(
+        "https://www.math.ias.edu/~bhatt/resolutions/index.html"
+    )
+
+    # 4. End-to-end Track 2B filter check
+    now = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_3h = (now - timedelta(hours=3)).isoformat()
+
+    ci_tag = _make_item(
+        10,
+        bot_name="ai_software_stack",
+        url="https://github.com/pytorch/pytorch/releases/tag/viable%2Fstrict%2F1796806232",
+        title="PyTorch Viable Strict CI Snapshot Cuts Kernel Overhead 25%",
+        source="GitHub Releases",
+        source_type="github_release",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        rel=9.5,
+    )
+    llama_build = _make_item(
+        11,
+        bot_name="ai_software_stack",
+        url="https://github.com/ggml-org/llama.cpp/releases/tag/b13077",
+        title="llama.cpp b13077 Improves FP4 Quantization Throughput 30%",
+        source="GitHub Releases",
+        source_type="github_release",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        rel=9.4,
+    )
+    live_tweet = _make_item(
+        12,
+        bot_name="ai_hardware",
+        url="https://twitter.com/redp314/status/2130027338125721705",
+        title="NVIDIA Blackwell NVLink Benchmark Thread Shows 40% Gain",
+        source="Twitter",
+        source_type="rss",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        rel=9.5,
+    )
+    partners_pr = _make_item(
+        13,
+        bot_name="ai_hardware",
+        url="https://www.datacenterdynamics.com/en/news/terraflow-partners-with-nvidia-pilot/",
+        title="TerraFlow Energy Partners With Dell and NVIDIA to Pilot Modular Flow Battery Power",
+        source="Data Center Dynamics",
+        source_type="rss",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        domain="Data Center Power",
+        bottleneck="",
+        tech="Modular pilot",
+        rel=8.2,
+        why="Companies plan a commercial pilot for enterprise AI infrastructure.",
+        thesis="Partner ecosystem expansion.",
+    )
+    real_milestone = _make_item(
+        14,
+        bot_name="ai_software_stack",
+        url="https://github.com/vllm-project/vllm/releases/tag/v0.35.0",
+        title="vLLM v0.35.0 Disaggregated FP4 KV-Cache Engine Cuts MoE Latency 38% on NVIDIA Blackwell",
+        source="GitHub Releases",
+        source_type="github_release",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        domain="Inference Serving",
+        bottleneck="Prefill-decode HBM bandwidth saturation and KV-cache tail latency",
+        tech="vLLM v0.35.0 disaggregated FP4 engine",
+        rel=9.5,
+        why="Verified benchmarks show 38% lower MoE latency and 2.1x tok/s on Blackwell.",
+    )
+
+    picks = select_previral_standalone_picks(
+        db_items=[ci_tag, llama_build, live_tweet, partners_pr, real_milestone],
+        llm_client=None,
+        lookback_hours=72,
+        min_relevance=8.0,
+        max_picks=3,
+        now_utc=now,
+    )
+    assert [p["url"] for p in picks] == [real_milestone.url]
+
+    # 5. StateStore.count_recent_previral_picks counts distinct dedup_keys (no double counting)
+    store = StateStore(str(tmp_path / "distinct_pacing.db"))
+    shared_dk = _url_dedup_key("https://www.math.ias.edu/~bhatt/resolutions/")
+    store.record_previral_picks(
+        [
+            {
+                "url": "https://www.math.ias.edu/~bhatt/resolutions/",
+                "composite_id": "frontier_deeptech:1",
+                "title": "Resolutions",
+                "dedup_key": shared_dk,
+            },
+            {
+                "url": "https://www.math.ias.edu/~bhatt/resolutions/index.html",
+                "composite_id": "frontier_deeptech:2",
+                "title": "Resolutions",
+                "dedup_key": shared_dk,
+            },
+        ],
+        surfaced_at_utc=now.isoformat(),
+    )
+    assert store.count_recent_previral_picks(hours=24, now_utc=now + timedelta(minutes=5)) == 1
+
+
 def test_entity_cashtags_avoid_robotics_arm_amperage_and_meta_learning_false_positives() -> None:
     """Robotics 'arm', electrical '18A', 'meta-learning', and satellite 'constellation' must NOT
     emit false $ARM/$INTC/$META/$CEG cashtags, while true semiconductor/company mentions still match."""
@@ -735,7 +933,6 @@ def test_cooldown_never_backfills_already_surfaced_items_and_suppresses_topic_du
         rel=9.4,
     )
 
-    # Cycle 1 surfaces item_1
     picks_1 = select_previral_standalone_picks(
         db_items=[item_1],
         llm_client=None,
@@ -747,7 +944,6 @@ def test_cooldown_never_backfills_already_surfaced_items_and_suppresses_topic_du
     assert len(picks_1) == 1
     assert picks_1[0]["url"] == item_1.url
 
-    # Cycle 2 (30m later) with the same pool MUST return [] rather than backfilling item_1
     picks_2 = select_previral_standalone_picks(
         db_items=[item_1],
         llm_client=None,
@@ -758,7 +954,6 @@ def test_cooldown_never_backfills_already_surfaced_items_and_suppresses_topic_du
     )
     assert picks_2 == []
 
-    # Cycle 3 (1h later): a near-duplicate URL on the exact same already-surfaced topic is also suppressed
     topic_dup = _make_item(
         32,
         bot_name="ai_hardware",
@@ -830,7 +1025,6 @@ def test_evaluated_rejected_items_not_resubmitted_until_convergence_increases(tm
         max_retries=1,
     )
 
-    # Cycle 1: LLM evaluates item_a and rejects it
     picks_1 = select_previral_standalone_picks(
         db_items=[item_a],
         llm_client=llm,
@@ -841,7 +1035,6 @@ def test_evaluated_rejected_items_not_resubmitted_until_convergence_increases(tm
     assert picks_1 == []
     assert llm_calls == 1
 
-    # Cycle 2 (30m later, no new evidence): item_a is skipped with ZERO LLM calls!
     picks_2 = select_previral_standalone_picks(
         db_items=[item_a],
         llm_client=llm,
@@ -852,7 +1045,6 @@ def test_evaluated_rejected_items_not_resubmitted_until_convergence_increases(tm
     assert picks_2 == []
     assert llm_calls == 1
 
-    # Cycle 3 (1h later): independent 2nd source converges on the same topic -> re-eligible and accepted!
     corroborating = _make_item(
         42,
         bot_name="ai_software_stack",
@@ -957,7 +1149,6 @@ def test_rolling_24h_pacing_raises_bar_without_hard_capping_mega_breakouts(tmp_p
     fresh_3h = (now - timedelta(hours=3)).isoformat()
     store = StateStore(str(tmp_path / "pacing_state.db"))
 
-    # Seed 5 previously surfaced distinct picks within the past 12h (overflow = 5 - 3 = 2 -> +8.0 bar bump)
     store.record_previral_picks(
         [
             {
@@ -1010,13 +1201,13 @@ def test_rolling_24h_pacing_raises_bar_without_hard_capping_mega_breakouts(tmp_p
                 "picks": [
                     {
                         "composite_id": "ai_software_stack:51",
-                        "x_virality_score": 75,  # Below paced bar (72 + 8 = 80) -> dropped!
+                        "x_virality_score": 75,
                         "target_cashtags": ["$NVDA"],
                         "virality_drivers": ["24% latency cut"],
                     },
                     {
                         "composite_id": "ai_hardware:52",
-                        "x_virality_score": 94,  # Clears paced bar (80) & blended bar (76) -> passes!
+                        "x_virality_score": 94,
                         "target_cashtags": ["$TSM", "$NVDA"],
                         "virality_drivers": ["50% Rubin packaging yield cliff"],
                     },
