@@ -1372,7 +1372,6 @@ def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_gu
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_2h = (now - timedelta(hours=2)).isoformat()
 
-    # Fix 5a: None / blank fields stay safe and non-empty
     blank_item = BotDBItem(
         bot_name="ai_hardware",
         item_id=90,
@@ -1393,7 +1392,6 @@ def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_gu
     )
     assert _build_semantic_eval_text(blank_item) == "https://example.com/blank-item"
 
-    # Fix 1a & 1b items
     anisotropic_survey = _make_item(
         91,
         bot_name="ai_software_stack",
@@ -1434,7 +1432,8 @@ def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_gu
         n = float(np.linalg.norm(v))
         return v / n if n > 0 else v
 
-    # 4D basis: [pos, proof, pr, survey]
+    # 7D basis: [pos, proof, pr, survey, id_blank, id_survey, id_release]
+    # Orthogonal item axes keep pairwise item dot products < 0.78 while testing exact prototype scores.
     class AnisotropyEmbedder:
         enabled = True
 
@@ -1444,21 +1443,28 @@ def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_gu
             for txt in texts:
                 low = txt.lower()
                 if "historical graph indexing" in low:
-                    # High raw proof_sim (~0.62) due to shared tech cone, but survey_sim (~0.70) dominates!
-                    rows.append(_unit([0.45, 0.62, 0.10, 0.70]))
+                    rows.append(_unit([0.35, 0.58, 0.05, 0.68, 0.0, 0.27, 0.0]))
                 elif "open-weight fp4 compiler" in low:
-                    # Non-PR/non-survey breakthrough with modest raw proof_sim (~0.42) + strong lexical rigor
-                    rows.append(_unit([0.75, 0.42, 0.25, 0.30]))
+                    rows.append(_unit([0.72, 0.42, 0.15, 0.15, 0.0, 0.0, 0.51]))
+                elif "blank-item" in low:
+                    rows.append(_unit([0.10, 0.10, 0.10, 0.10, 0.98, 0.0, 0.0]))
                 elif "experimental silicon tape-out" in low or "reproducible open-source codebase" in low:
-                    rows.append(_unit([0.0, 1.0, 0.0, 0.0]))
+                    rows.append(_unit([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
                 elif "press release" in low or "marketing event" in low or "debt bond" in low:
-                    rows.append(_unit([0.0, 0.0, 1.0, 0.0]))
+                    rows.append(_unit([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]))
                 elif "literature survey" in low or "position paper" in low:
-                    rows.append(_unit([0.0, 0.0, 0.0, 1.0]))
-                elif "silicon fabrication" in low or "novel ai model" in low or "quantum error" in low or "clinical trial" in low or "fusion plasma" in low or "verifiable open-weight" in low:
-                    rows.append(_unit([1.0, 0.0, 0.0, 0.0]))
+                    rows.append(_unit([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]))
+                elif (
+                    "silicon fabrication" in low
+                    or "novel ai model" in low
+                    or "quantum error" in low
+                    or "clinical trial" in low
+                    or "fusion plasma" in low
+                    or "verifiable open-weight" in low
+                ):
+                    rows.append(_unit([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
                 else:
-                    rows.append(_unit([0.3, 0.3, 0.3, 0.3]))
+                    rows.append(_unit([0.10, 0.10, 0.10, 0.10, 0.98, 0.0, 0.0]))
             return np.asarray(rows, dtype=np.float32), "qwen/qwen3-embedding-8b"
 
     picks = select_previral_standalone_picks(
@@ -1475,7 +1481,6 @@ def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_gu
     assert by_url[anisotropic_survey.url]["x_signal_breakdown"]["copy_link_empirical_density"] == 0.0
     assert by_url[lexical_proof_release.url]["x_signal_breakdown"]["copy_link_empirical_density"] >= 8.0
 
-    # Fix 5b: Degenerate (N, 0) matrix safely falls back to lexical scoring (`semantic_breakthrough_margin is None`)
     class ZeroColEmbedder:
         enabled = True
 

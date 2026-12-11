@@ -1234,8 +1234,8 @@ def select_previral_standalone_picks(
         return []
 
     # Compute similarity matrices (convergence, archive novelty, topic cooldown, external wave)
-    fresh_texts = [c.item.match_text() for c in fresh_candidates]
-    archive_texts = [it.match_text() for it in archive_items]
+    fresh_texts = [c.item.match_text() or c.item.url or "untitled" for c in fresh_candidates]
+    archive_texts = [it.match_text() or it.url or "untitled" for it in archive_items]
     surfaced_texts = [r["match_text"] for r in active_surfaced_records]
     fresh_vs_fresh, fresh_vs_arch, fresh_vs_surf, fresh_vs_ext, is_dense = _compute_similarity_blocks(
         fresh_texts=fresh_texts,
