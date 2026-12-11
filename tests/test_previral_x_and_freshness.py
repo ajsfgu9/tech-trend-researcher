@@ -1364,11 +1364,13 @@ def test_dense_semantic_scoring_promotes_paraphrased_breakthrough_and_suppresses
 
 
 def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_guards_empty_or_degenerate_embeddings() -> None:
-    """Regression checks for Fix 1 and Fix 5:
+    """Regression checks for Fixes 1, 3, 4, and 5:
     1) High raw `proof_sim` due to anisotropy on a PR or survey item must NOT award semantic proof points.
     2) Verified lexical proof on a non-PR/non-survey item must NEVER be downgraded by moderate `proof_sim`.
-    3) Blank/None metadata fields never raise TypeError or emit empty strings to `embed_texts()`.
-    4) Degenerate `(N, 0)` matrices safely fall back to sparse/lexical scoring."""
+    3) Negative-margin PR/survey items get 0.0 breakthrough depth (no free `abs_norm` or depth padding).
+    4) Routine surveys mentioning `$NVDA` + trivial metrics (e.g. `2%`) keep X liquidity bridge capped at 2.0.
+    5) Blank/None metadata fields never raise TypeError or emit empty strings to `embed_texts()`,
+       and degenerate `(N, 0)` matrices safely fall back to sparse/lexical scoring."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_2h = (now - timedelta(hours=2)).isoformat()
 
@@ -1396,16 +1398,16 @@ def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_gu
         91,
         bot_name="ai_software_stack",
         url="https://arxiv.org/abs/2612.09101",
-        title="Broad Overview of Historical Graph Indexing Schemes",
+        title="Broad Overview of Historical Graph Indexing Schemes on NVIDIA GPUs",
         source="arXiv / cs.DB",
         source_type="research",
         published_at=fresh_2h,
         created_at=fresh_2h,
         domain="Databases",
-        bottleneck="",
+        bottleneck="Cataloging historical indexing papers across multiple decades of databases",
         tech="Graph indexing overview",
         rel=8.2,
-        why="Summarizes prior work from past workshops.",
+        why="Summarizes prior work from past workshops noting 2% accuracy variance on NVIDIA GPUs.",
         thesis="Educational reading list.",
     )
     lexical_proof_release = _make_item(
@@ -1445,7 +1447,7 @@ def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_gu
                 if "historical graph indexing" in low:
                     rows.append(_unit([0.35, 0.58, 0.05, 0.68, 0.0, 0.27, 0.0]))
                 elif "open-weight fp4 compiler" in low:
-                    rows.append(_unit([0.72, 0.42, 0.15, 0.15, 0.0, 0.0, 0.51]))
+                    rows.append(_unit([0.52, 0.42, 0.20, 0.25, 0.0, 0.0, 0.67]))
                 elif "blank-item" in low:
                     rows.append(_unit([0.10, 0.10, 0.10, 0.10, 0.98, 0.0, 0.0]))
                 elif "experimental silicon tape-out" in low or "reproducible open-source codebase" in low:
@@ -1478,8 +1480,15 @@ def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_gu
     )
     assert all(bool(t and t.strip()) for t in seen_embed_inputs)
     by_url = {p["url"]: p for p in picks}
-    assert by_url[anisotropic_survey.url]["x_signal_breakdown"]["copy_link_empirical_density"] == 0.0
-    assert by_url[lexical_proof_release.url]["x_signal_breakdown"]["copy_link_empirical_density"] >= 8.0
+    # Fix 1, 3, 4 on anisotropic_survey: 0 breakthrough depth, no semantic proof bonus, capped $NVDA bridge
+    survey_bd = by_url[anisotropic_survey.url]["x_signal_breakdown"]
+    assert survey_bd["semantic_breakthrough_depth"] == 0.0
+    assert survey_bd["copy_link_empirical_density"] == 5.5  # Only bare `2%` metric; 0 semantic proof leakage
+    assert survey_bd["x_liquidity_bridge"] == 2.0  # Capped despite NVIDIA + 2% mention
+    # Fix 1 & Qwen-scale margin on lexical_proof_release: full proof + full X liquidity bridge
+    release_bd = by_url[lexical_proof_release.url]["x_signal_breakdown"]
+    assert release_bd["copy_link_empirical_density"] >= 8.0
+    assert release_bd["x_liquidity_bridge"] >= 7.0
 
     class ZeroColEmbedder:
         enabled = True
