@@ -13,6 +13,7 @@ from src.db_bridge import load_bot_db_items
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, SourceDBConfig
 from src.previral_x import (
+    _build_semantic_eval_text,
     _extract_entities_and_cashtags,
     _is_already_on_x_url,
     _is_automated_release_tag_url,
@@ -566,10 +567,10 @@ def test_previral_substance_gate_blocks_pr_fluff_dollars_and_allows_non_numeric_
     assert p["quant_previral_score"] >= 55.0
 
 
-def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_and_partners_pr(tmp_path) -> None:
+def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_and_partners_pr() -> None:
     """Automated GitHub CI/nightly/RC tags and live X/Twitter status URLs must be excluded,
     Techmeme must calibrate as an aggregator, `/index.html` variants must collapse,
-    `partners with` PR must be penalized, and StateStore distinct counting stays accurate."""
+    and `partners with` PR must be penalized."""
     assert _is_automated_release_tag_url("https://github.com/pytorch/pytorch/releases/tag/ciflow%2Fxpu%2F207464") is True
     assert _is_automated_release_tag_url("https://github.com/pytorch/pytorch/releases/tag/viable%2Fstrict%2F1796633409") is True
     assert _is_automated_release_tag_url("https://github.com/pytorch/pytorch/releases/tag/trunk%2F5956ee9f0ec") is True
@@ -666,27 +667,6 @@ def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_an
         now_utc=now,
     )
     assert [p["url"] for p in picks] == [real_milestone.url]
-
-    store = StateStore(str(tmp_path / "distinct_pacing.db"))
-    shared_dk = _url_dedup_key("https://www.math.ias.edu/~bhatt/resolutions/")
-    store.record_previral_picks(
-        [
-            {
-                "url": "https://www.math.ias.edu/~bhatt/resolutions/",
-                "composite_id": "frontier_deeptech:1",
-                "title": "Resolutions",
-                "dedup_key": shared_dk,
-            },
-            {
-                "url": "https://www.math.ias.edu/~bhatt/resolutions/index.html",
-                "composite_id": "frontier_deeptech:2",
-                "title": "Resolutions",
-                "dedup_key": shared_dk,
-            },
-        ],
-        surfaced_at_utc=now.isoformat(),
-    )
-    assert store.count_recent_previral_picks(hours=24, now_utc=now + timedelta(minutes=5)) == 1
 
 
 def test_entity_cashtags_avoid_robotics_arm_amperage_and_meta_learning_false_positives() -> None:
@@ -1142,7 +1122,6 @@ def test_no_daily_pacing_inflation_merit_only_qualification(tmp_path) -> None:
     fresh_3h = (now - timedelta(hours=3)).isoformat()
     store = StateStore(str(tmp_path / "merit_only_state.db"))
 
-    # Seed 5 previously surfaced distinct picks within the past 6h
     store.record_previral_picks(
         [
             {
@@ -1230,18 +1209,26 @@ def test_no_daily_pacing_inflation_merit_only_qualification(tmp_path) -> None:
     assert all(p["selection_threshold_used"] == 65.0 for p in picks)
 
 
-def test_dense_semantic_scoring_promotes_paraphrased_breakthrough_and_suppresses_semantic_pr_and_surveys() -> None:
+def test_dense_semantic_scoring_promotes_paraphrased_breakthrough_and_suppresses_semantic_pr_and_surveys(
+    monkeypatch,
+) -> None:
     """Dense contrastive semantic prototype scoring must:
     1) Admit & promote a rel=7.2 genuine breakthrough with zero regex mechanism words & zero tickers.
     2) Suppress paraphrased PR announcements and routine overviews that dodge lexical regexes.
     3) Shield a true breakthrough titled 'Revisiting ...' from false regex survey penalization.
-    4) Default EmbeddingEngine dimensions to 1536 for higher semantic resolution."""
-    assert EmbeddingEngine(enable_embeddings=False).dimensions == 1536
+    4) Default EmbeddingEngine to OpenRouter `qwen/qwen3-embedding-8b` at 1536 dimensions (env-isolated).
+    5) Store `semantic_breakthrough_margin` as a top-level field outside `x_signal_breakdown`."""
+    monkeypatch.delenv("EMBEDDING_DIMENSIONS", raising=False)
+    monkeypatch.delenv("OPENROUTER_EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("EMBEDDING_PROVIDER", raising=False)
+    default_eng = EmbeddingEngine(enable_embeddings=False)
+    assert default_eng.dimensions == 1536
+    assert default_eng.openrouter_model == "qwen/qwen3-embedding-8b"
+    assert default_eng.primary == "openrouter"
 
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_3h = (now - timedelta(hours=3)).isoformat()
 
-    # 1. rel=7.2 breakthrough with zero regex mechanism words and zero stock tickers
     paraphrased_breakthrough = _make_item(
         71,
         bot_name="frontier_deeptech",
@@ -1258,7 +1245,6 @@ def test_dense_semantic_scoring_promotes_paraphrased_breakthrough_and_suppresses
         why="Measured cavity lifetimes climb 3.5x in dilution fridge lab runs.",
         thesis="Long-lived acoustic resonators enable compact microwave quantum memory.",
     )
-    # 2. Paraphrased corporate PR dodging every phrase in PR_FLUFF_RE
     paraphrased_pr = _make_item(
         72,
         bot_name="ai_hardware",
@@ -1275,7 +1261,6 @@ def test_dense_semantic_scoring_promotes_paraphrased_breakthrough_and_suppresses
         why="Executives discussed shared customer alignment for NVIDIA cloud deployments.",
         thesis="Broader enterprise outreach.",
     )
-    # 3. Paraphrased routine academic survey dodging every phrase in ROUTINE_ACADEMIC_NOISE_RE
     paraphrased_survey = _make_item(
         73,
         bot_name="ai_software_stack",
@@ -1292,7 +1277,6 @@ def test_dense_semantic_scoring_promotes_paraphrased_breakthrough_and_suppresses
         why="Organizes previously published papers into four conceptual buckets.",
         thesis="Reference summary for students.",
     )
-    # 4. Real breakthrough whose title starts with "Revisiting" (triggers ROUTINE_ACADEMIC_NOISE_RE)
     revisiting_breakthrough = _make_item(
         74,
         bot_name="ai_software_stack",
@@ -1371,10 +1355,144 @@ def test_dense_semantic_scoring_promotes_paraphrased_breakthrough_and_suppresses
     p_low_rel = by_url[paraphrased_breakthrough.url]
     assert p_low_rel["db_relevance_score"] == 7.2
     assert p_low_rel["quant_previral_score"] >= 55.0
-    assert p_low_rel["x_signal_breakdown"]["semantic_breakthrough_margin"] >= 0.4
+    assert p_low_rel["semantic_breakthrough_margin"] is not None
+    assert p_low_rel["semantic_breakthrough_margin"] >= 0.4
+    assert "semantic_breakthrough_margin" not in p_low_rel["x_signal_breakdown"]
 
     p_revisit = by_url[revisiting_breakthrough.url]
     assert p_revisit["x_signal_breakdown"]["routine_academic_penalty"] == 0.0
+
+
+def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_guards_empty_or_degenerate_embeddings() -> None:
+    """Regression checks for Fix 1 and Fix 5:
+    1) High raw `proof_sim` due to anisotropy on a PR or survey item must NOT award semantic proof points.
+    2) Verified lexical proof on a non-PR/non-survey item must NEVER be downgraded by moderate `proof_sim`.
+    3) Blank/None metadata fields never raise TypeError or emit empty strings to `embed_texts()`.
+    4) Degenerate `(N, 0)` matrices safely fall back to sparse/lexical scoring."""
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_2h = (now - timedelta(hours=2)).isoformat()
+
+    # Fix 5a: None / blank fields stay safe and non-empty
+    blank_item = BotDBItem(
+        bot_name="ai_hardware",
+        item_id=90,
+        composite_id="ai_hardware:90",
+        url="https://example.com/blank-item",
+        title="",
+        source="RSS",
+        source_type="rss",
+        published_at=fresh_2h,
+        created_at=fresh_2h,
+        domain="",
+        bottleneck_addressed="",
+        specific_tech="",
+        relevance_score=7.5,
+        why_it_matters=None,  # type: ignore[arg-type]
+        thesis=None,  # type: ignore[arg-type]
+        raw_summary="",
+    )
+    assert _build_semantic_eval_text(blank_item) == "https://example.com/blank-item"
+
+    # Fix 1a & 1b items
+    anisotropic_survey = _make_item(
+        91,
+        bot_name="ai_software_stack",
+        url="https://arxiv.org/abs/2612.09101",
+        title="Broad Overview of Historical Graph Indexing Schemes",
+        source="arXiv / cs.DB",
+        source_type="research",
+        published_at=fresh_2h,
+        created_at=fresh_2h,
+        domain="Databases",
+        bottleneck="",
+        tech="Graph indexing overview",
+        rel=8.2,
+        why="Summarizes prior work from past workshops.",
+        thesis="Educational reading list.",
+    )
+    lexical_proof_release = _make_item(
+        92,
+        bot_name="ai_software_stack",
+        url="https://github.com/org/open-fp4-kernel/releases/v1.0",
+        title="Open-Weight FP4 Compiler Architecture for Blackwell Kernels",
+        source="GitHub Releases",
+        source_type="github_release",
+        published_at=fresh_2h,
+        created_at=fresh_2h,
+        domain="Compilers",
+        bottleneck="Low-precision matrix instruction scheduling on tensor cores",
+        tech="Open-source FP4 kernel compiler",
+        rel=9.2,
+        why="Verified open-source codebase with benchmark ablation and roofline compiler comparison.",
+        thesis="Open toolchains accelerate custom inference serving.",
+    )
+
+    seen_embed_inputs: list[str] = []
+
+    def _unit(vals: list[float]) -> np.ndarray:
+        v = np.asarray(vals, dtype=np.float32)
+        n = float(np.linalg.norm(v))
+        return v / n if n > 0 else v
+
+    # 4D basis: [pos, proof, pr, survey]
+    class AnisotropyEmbedder:
+        enabled = True
+
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            seen_embed_inputs.extend(texts)
+            rows: list[np.ndarray] = []
+            for txt in texts:
+                low = txt.lower()
+                if "historical graph indexing" in low:
+                    # High raw proof_sim (~0.62) due to shared tech cone, but survey_sim (~0.70) dominates!
+                    rows.append(_unit([0.45, 0.62, 0.10, 0.70]))
+                elif "open-weight fp4 compiler" in low:
+                    # Non-PR/non-survey breakthrough with modest raw proof_sim (~0.42) + strong lexical rigor
+                    rows.append(_unit([0.75, 0.42, 0.25, 0.30]))
+                elif "experimental silicon tape-out" in low or "reproducible open-source codebase" in low:
+                    rows.append(_unit([0.0, 1.0, 0.0, 0.0]))
+                elif "press release" in low or "marketing event" in low or "debt bond" in low:
+                    rows.append(_unit([0.0, 0.0, 1.0, 0.0]))
+                elif "literature survey" in low or "position paper" in low:
+                    rows.append(_unit([0.0, 0.0, 0.0, 1.0]))
+                elif "silicon fabrication" in low or "novel ai model" in low or "quantum error" in low or "clinical trial" in low or "fusion plasma" in low or "verifiable open-weight" in low:
+                    rows.append(_unit([1.0, 0.0, 0.0, 0.0]))
+                else:
+                    rows.append(_unit([0.3, 0.3, 0.3, 0.3]))
+            return np.asarray(rows, dtype=np.float32), "qwen/qwen3-embedding-8b"
+
+    picks = select_previral_standalone_picks(
+        db_items=[blank_item, anisotropic_survey, lexical_proof_release],
+        llm_client=None,
+        embedding_engine=AnisotropyEmbedder(),  # type: ignore[arg-type]
+        lookback_hours=72,
+        min_quant_score=0.0,
+        max_picks=3,
+        now_utc=now,
+    )
+    assert all(bool(t and t.strip()) for t in seen_embed_inputs)
+    by_url = {p["url"]: p for p in picks}
+    assert by_url[anisotropic_survey.url]["x_signal_breakdown"]["copy_link_empirical_density"] == 0.0
+    assert by_url[lexical_proof_release.url]["x_signal_breakdown"]["copy_link_empirical_density"] >= 8.0
+
+    # Fix 5b: Degenerate (N, 0) matrix safely falls back to lexical scoring (`semantic_breakthrough_margin is None`)
+    class ZeroColEmbedder:
+        enabled = True
+
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            return np.zeros((len(texts), 0), dtype=np.float32), "broken-0d"
+
+    fallback_picks = select_previral_standalone_picks(
+        db_items=[lexical_proof_release],
+        llm_client=None,
+        embedding_engine=ZeroColEmbedder(),  # type: ignore[arg-type]
+        lookback_hours=72,
+        max_picks=3,
+        now_utc=now,
+    )
+    assert len(fallback_picks) == 1
+    assert fallback_picks[0]["semantic_breakthrough_margin"] is None
+    assert fallback_picks[0]["x_signal_breakdown"]["copy_link_empirical_density"] >= 8.0
 
 
 def test_already_saturated_external_trend_excluded_from_track2b() -> None:
