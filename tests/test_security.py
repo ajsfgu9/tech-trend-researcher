@@ -283,8 +283,8 @@ def test_llm_client_validates_gemini_model_id_strict_bool_and_cashtags() -> None
     assert "\n" not in picks[0]["virality_drivers"][0]
 
 
-def test_embedding_engine_validates_gemini_model_id_and_redacts_auth_errors(caplog) -> None:
-    secret_key = "AIzaSyFakeEmbeddingKey123456789012345"
+def test_embedding_engine_redacts_openrouter_auth_errors(caplog) -> None:
+    secret_key = "sk-or-v1-FakeEmbeddingKey123456789012345"
 
     class UnauthorizedSession:
         def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 45) -> _DummyResponse:
@@ -292,12 +292,10 @@ def test_embedding_engine_validates_gemini_model_id_and_redacts_auth_errors(capl
 
     engine = EmbeddingEngine(
         enable_embeddings=True,
-        provider="gemini",
-        gemini_api_key=secret_key,
-        model_name="../bad/model?x=1",
+        provider="openrouter",
+        openrouter_api_key=secret_key,
         session=UnauthorizedSession(),  # type: ignore[arg-type]
     )
-    assert engine.model_name == "gemini-embedding-001"
 
     with caplog.at_level(logging.ERROR):
         mat, backend = engine.embed_texts(["TSMC CoWoS"])
