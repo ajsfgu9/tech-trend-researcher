@@ -21,7 +21,8 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      scoring when embeddings are disabled or unavailable.
    - Empirical Proof & Copy-Link / DM-Share Density (0-16): hard numeric/unit step-change
      extraction (`>=20%`, `>=2x`, `TB/s`, `GW/MW`, `Phase 2/3`, `qubits`, `sub-2nm`) paired
-     with dense semantic empirical/open-artifact proof scoring.
+     with contrastive dense semantic empirical/open-artifact proof scoring (`proof_sim - neg_sim`),
+     suppressing PR/survey anisotropy leakage without downgrading verified lexical rigor.
    - Convex Upstream Domain-Bot Conviction (0-14): smooth convex curve `14 * ((rel - 6.5) / 3.5)^1.35`
      giving `7.0+` items a fair entry path while decisively separating `9.0+` breakthroughs.
    - Dense Multi-Source / Cross-Bot Convergence (0-11) & Corpus Novelty vs. 14-Day Archive (0-10).
@@ -436,6 +437,7 @@ class _FreshCandidate:
     age_hours: float
     quant_score: float = 0.0
     cohort_z_score: float | None = None
+    semantic_breakthrough_margin: float | None = None
     drivers: list[str] = field(default_factory=list)
     cashtags: list[str] = field(default_factory=list)
     entities: list[str] = field(default_factory=list)
@@ -561,10 +563,14 @@ def _build_semantic_eval_text(item: BotDBItem) -> str:
         item.domain,
         item.specific_tech,
         item.bottleneck_addressed,
-        item.why_it_matters[:320],
-        item.thesis[:220],
+        (item.why_it_matters or "")[:320],
+        (item.thesis or "")[:220],
     ]
-    return " ".join(p.strip() for p in parts if p and p.strip())
+    joined = " ".join(p.strip() for p in parts if p and p.strip())
+    if joined:
+        return joined
+    fallback = ((item.raw_summary or "")[:200] or (item.url or "")).strip()
+    return fallback or "untitled"
 
 
 def _compute_semantic_quality_scores(
@@ -593,7 +599,12 @@ def _compute_semantic_quality_scores(
     n_pr = len(SEMANTIC_PR_FLUFF_PROTOTYPES)
 
     dense_mat, _ = embedding_engine.embed_texts(eval_texts + all_protos)
-    if dense_mat is None or dense_mat.shape[0] != n_eval + len(all_protos):
+    if (
+        dense_mat is None
+        or dense_mat.ndim != 2
+        or dense_mat.shape[0] != n_eval + len(all_protos)
+        or dense_mat.shape[1] == 0
+    ):
         return None
 
     item_vecs = dense_mat[:n_eval]
@@ -642,7 +653,12 @@ def _compute_similarity_blocks(
     if embedding_engine is not None and embedding_engine.enabled:
         db_texts = fresh_texts + archive_texts + surfaced_texts
         db_dense, db_backend = embedding_engine.embed_texts(db_texts)
-        if db_dense is not None and db_dense.shape[0] == len(db_texts):
+        if (
+            db_dense is not None
+            and db_dense.ndim == 2
+            and db_dense.shape[0] == len(db_texts)
+            and db_dense.shape[1] > 0
+        ):
             fresh_dense = db_dense[:n_fresh]
             arch_dense = db_dense[n_fresh : n_fresh + n_arch] if n_arch > 0 else None
             surf_dense = db_dense[n_fresh + n_arch :] if n_surf > 0 else None
@@ -675,6 +691,7 @@ def _compute_similarity_blocks(
                     ext_dense_try, ext_backend = embedding_engine.embed_texts(ext_texts)
                     if (
                         ext_dense_try is not None
+                        and ext_dense_try.ndim == 2
                         and ext_backend == db_backend
                         and ext_dense_try.shape[0] == n_ext
                         and ext_dense_try.shape[1] == fresh_dense.shape[1]
@@ -718,7 +735,7 @@ def _score_candidate(
     proto_scores: tuple[float, float, float, float] | None = None,
 ) -> None:
     item = cand.item
-    text = f"{item.title} {item.specific_tech} {item.bottleneck_addressed} {item.why_it_matters} {item.thesis}"
+    text = f"{item.title} {item.specific_tech} {item.bottleneck_addressed} {item.why_it_matters or ''} {item.thesis or ''}"
     low = text.lower()
     drivers: list[str] = []
 
@@ -726,6 +743,7 @@ def _score_candidate(
     proof_sim = 0.0
     pr_sim = 0.0
     survey_sim = 0.0
+    neg_sim = 0.0
     sem_breakthrough_margin = 0.0
     sem_pr_margin = 0.0
     sem_survey_margin = 0.0
@@ -741,8 +759,8 @@ def _score_candidate(
     # Primary path uses dense contrastive semantic prototype projection (`pos_sim - neg_sim`);
     # gracefully falls back to `TECH_MECHANISM_RE` when dense embeddings are unavailable.
     mech_hits = list(dict.fromkeys(m.lower() for m in TECH_MECHANISM_RE.findall(text)))
-    bottleneck_depth = 3.0 if len(item.bottleneck_addressed.strip()) >= 24 else 0.0
-    tech_depth = 1.5 if len(item.specific_tech.strip()) >= 12 else 0.0
+    bottleneck_depth = 3.0 if len((item.bottleneck_addressed or "").strip()) >= 24 else 0.0
+    tech_depth = 1.5 if len((item.specific_tech or "").strip()) >= 12 else 0.0
     if has_proto:
         abs_norm = max(0.0, min(1.0, (pos_sim - 0.35) / 0.40))
         margin_norm = max(0.0, min(1.0, (sem_breakthrough_margin + 0.04) / 0.24))
@@ -764,7 +782,9 @@ def _score_candidate(
 
     # --- 2. Empirical Proof & Copy-Link / DM-Share Density (0-16 pts) ---
     # Hard numeric/unit extraction remains structural (regex excels at `46%` vs `2%`),
-    # while experimental/open-artifact rigor blends dense semantic proof similarity when available.
+    # while dense semantic proof uses contrastive margin (`proof_sim - neg_sim`) so PR fluff
+    # and routine surveys never harvest free anisotropy points, and verified lexical rigor
+    # is never downgraded on non-PR/non-survey items.
     metrics = list(dict.fromkeys(m.strip() for m in QUANT_BENCHMARK_RE.findall(text)))
     rigor_hits = list(dict.fromkeys(m.lower() for m in EMPIRICAL_RIGOR_RE.findall(text)))
     metric_pts = min(9.0, 5.5 + 2.0 * (len(metrics) - 1)) if metrics else 0.0
@@ -775,18 +795,22 @@ def _score_candidate(
     )
     lex_rigor_pts = min(6.0, 2.0 * len(rigor_hits)) if rigor_hits else 0.0
     if has_proto:
-        proof_norm = max(0.0, min(1.0, (proof_sim - 0.38) / 0.36))
-        sem_proof_pts = 6.0 * proof_norm
-        if sem_pr_margin > 0.04:
-            rigor_pts = min(6.0, 0.70 * sem_proof_pts + 0.30 * lex_rigor_pts)
+        proof_margin = proof_sim - neg_sim
+        proof_abs = max(0.0, min(1.0, (proof_sim - 0.35) / 0.40))
+        proof_margin_norm = max(0.0, min(1.0, proof_margin / 0.20))
+        sem_proof_pts = 6.0 * proof_margin_norm * (0.55 + 0.45 * proof_abs)
+        is_neg_dominant = sem_pr_margin > 0.04 or sem_survey_margin > 0.04
+        if is_neg_dominant:
+            rigor_pts = min(2.0, 0.30 * lex_rigor_pts)
         else:
-            rigor_pts = min(6.0, max(sem_proof_pts, 0.65 * sem_proof_pts + 0.35 * lex_rigor_pts))
+            rigor_pts = min(6.0, max(sem_proof_pts, lex_rigor_pts))
         artifact_bonus = (
             2.0
             if (
                 not metrics
+                and not is_neg_dominant
                 and (
-                    (proof_sim >= 0.62 and sem_breakthrough_margin >= 0.06)
+                    (proof_margin >= 0.06 and sem_breakthrough_margin >= 0.06)
                     or (len(rigor_hits) >= 3 and bool(OPEN_ARTIFACT_PROOF_RE.search(text)))
                 )
             )
@@ -936,7 +960,7 @@ def _score_candidate(
                 else 0.0
             )
             # Shield genuine breakthroughs whose title happens to say e.g. "Revisiting ..."
-            lex_survey_pen = 12.0 if (lex_survey_hit and sem_breakthrough_margin < 0.14) else 0.0
+            lex_survey_pen = 12.0 if (lex_survey_hit and sem_breakthrough_margin < 0.08) else 0.0
             survey_penalty = max(sem_survey_pen, lex_survey_pen)
         else:
             survey_penalty = 12.0 if lex_survey_hit else 0.0
@@ -967,6 +991,7 @@ def _score_candidate(
         raw_total = round(raw_total, 1)
 
     cand.quant_score = raw_total
+    cand.semantic_breakthrough_margin = round(sem_breakthrough_margin, 3) if has_proto else None
     cand.drivers = drivers[:5]
     cand.cashtags = cashtags[:5]
     cand.entities = entities[:5]
@@ -985,8 +1010,6 @@ def _score_candidate(
         "pr_fluff_penalty": round(-fluff_penalty, 1),
         "routine_academic_penalty": round(-survey_penalty, 1),
     }
-    if has_proto:
-        cand.breakdown["semantic_breakthrough_margin"] = round(sem_breakthrough_margin, 3)
 
 
 def _deduplicate_fresh_clusters(
@@ -1398,6 +1421,7 @@ def select_previral_standalone_picks(
                         x_signal_breakdown=cand.breakdown,
                         cohort_z_score=cand.cohort_z_score,
                         selection_threshold_used=eff_min_blended,
+                        semantic_breakthrough_margin=cand.semantic_breakthrough_margin,
                     )
                 )
 
@@ -1466,6 +1490,7 @@ def select_previral_standalone_picks(
                     x_signal_breakdown=cand.breakdown,
                     cohort_z_score=cand.cohort_z_score,
                     selection_threshold_used=eff_fallback_quant,
+                    semantic_breakthrough_margin=cand.semantic_breakthrough_margin,
                 )
             )
 
