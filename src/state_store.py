@@ -249,25 +249,6 @@ class StateStore:
             for r in rows
         }
 
-    def count_recent_previral_picks(
-        self,
-        hours: int = 24,
-        now_utc: datetime | None = None,
-    ) -> int:
-        """Count distinct Track 2B artifacts surfaced within the rolling lookback window."""
-        now = now_utc or datetime.now(timezone.utc)
-        cutoff = (now - timedelta(hours=max(1, int(hours)))).isoformat()
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT COUNT(DISTINCT COALESCE(NULLIF(dedup_key, ''), url)) AS cnt
-                FROM previral_history
-                WHERE last_surfaced_at_utc >= ?
-                """,
-                (cutoff,),
-            ).fetchone()
-            return int(row["cnt"] or 0) if row else 0
-
     def record_previral_picks(
         self,
         picks: list[dict[str, Any]],

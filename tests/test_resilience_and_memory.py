@@ -194,7 +194,7 @@ def test_embedding_engine_trips_on_401_and_skips_repeat_calls() -> None:
 
     engine = EmbeddingEngine(
         enable_embeddings=True,
-        gemini_api_key="bad_key",
+        openrouter_api_key="bad_key",
         session=UnauthorizedEmbedSession(),
         auth_cooldown_seconds=3600.0,
     )

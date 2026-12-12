@@ -1,5 +1,5 @@
 """Unit tests for Average-Linkage Agglomerative Clustering, exact artifact cross-platform linking,
-platform-scale fairness, OpenRouter + Gemini dual-provider embeddings, and cluster centroid reuse."""
+platform-scale fairness, OpenRouter embeddings (qwen/qwen3-embedding-8b default), and cluster centroid reuse."""
 
 from __future__ import annotations
 
@@ -261,17 +261,20 @@ def test_openrouter_embedding_provider_ordering_cache_and_dim_retry(tmp_path) ->
     assert len(requests_log) == 2
 
 
-def test_gemini_to_openrouter_embedding_failover_and_centroid_reuse(tmp_path) -> None:
-    """When Gemini hits 429, EmbeddingEngine fails over to OpenRouter cleanly and Track 2A reuses centroids."""
-    calls: list[tuple[str, int]] = []
+def test_openrouter_default_qwen_embedding_centroid_reuse_and_no_gemini_path(tmp_path, monkeypatch) -> None:
+    """EmbeddingEngine defaults strictly to OpenRouter `qwen/qwen3-embedding-8b` (1536d) with zero
+    Gemini embedding calls, reuses cluster centroids in Track 2A, and serves repeat cycles from cache."""
+    monkeypatch.delenv("EMBEDDING_PROVIDER", raising=False)
+    monkeypatch.delenv("OPENROUTER_EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("EMBEDDING_DIMENSIONS", raising=False)
 
-    class FailoverEmbedSession:
+    calls: list[tuple[str, str, int]] = []
+
+    class OpenRouterOnlyEmbedSession:
         def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 45) -> _DummyResponse:
-            if "generativelanguage.googleapis.com" in url:
-                calls.append(("gemini", len(json.get("requests") or [])))
-                return _DummyResponse(429, {"error": {"message": "Quota exceeded"}})
+            assert "generativelanguage.googleapis.com" not in url
             inputs = json.get("input") or []
-            calls.append(("openrouter", len(inputs)))
+            calls.append((url, str(json.get("model") or ""), len(inputs)))
             data = []
             for idx, txt in enumerate(inputs):
                 low = txt.lower()
@@ -279,18 +282,27 @@ def test_gemini_to_openrouter_embedding_failover_and_centroid_reuse(tmp_path) ->
                 data.append({"object": "embedding", "index": idx, "embedding": vec})
             return _DummyResponse(200, {"object": "list", "data": data})
 
-    store = StateStore(str(tmp_path / "failover_embed.db"))
-    engine = EmbeddingEngine(
+    store = StateStore(str(tmp_path / "openrouter_default_embed.db"))
+    default_engine = EmbeddingEngine(
+        state_store=store,
+        enable_embeddings=True,
+        openrouter_api_key="or_paid_key",
+        session=OpenRouterOnlyEmbedSession(),
+    )
+    assert default_engine.primary == "openrouter"
+    assert default_engine.openrouter_model == "qwen/qwen3-embedding-8b"
+    assert default_engine.dimensions == 1536
+
+    # Passing unsupported provider="gemini" must coerce to openrouter (never hit Gemini)
+    coerced_engine = EmbeddingEngine(
         state_store=store,
         enable_embeddings=True,
         provider="gemini",
-        fallback_provider="openrouter",
-        gemini_api_key="gem_free_key",
         openrouter_api_key="or_paid_key",
-        openrouter_model="openai/text-embedding-3-small",
         dimensions=3,
-        session=FailoverEmbedSession(),
+        session=OpenRouterOnlyEmbedSession(),
     )
+    assert coerced_engine.primary == "openrouter"
 
     now_iso = datetime.now(timezone.utc).isoformat()
     signals = [
@@ -344,45 +356,35 @@ def test_gemini_to_openrouter_embedding_failover_and_centroid_reuse(tmp_path) ->
     clusters = detect_external_trends(
         signals=signals,
         state_store=store,
-        embedding_engine=engine,
+        embedding_engine=coerced_engine,
         top_n=10,
     )
     assert len(clusters) == 1
-    assert clusters[0].centroid_backend == "openai/text-embedding-3-small"
+    assert clusters[0].centroid_backend == "qwen/qwen3-embedding-8b"
     assert clusters[0].centroid_embedding is not None
 
     res = match_db_items_to_external_trends(
         external_trends=clusters,
         db_items=db_items,
-        embedding_engine=engine,
+        embedding_engine=coerced_engine,
         llm_client=None,
     )
     assert res["has_viral_db_matches"] == "YES"
-    assert res["similarity_backend"] == "openai/text-embedding-3-small"
-
-    or_calls_cycle_1 = [cnt for prov, cnt in calls if prov == "openrouter"]
-    assert or_calls_cycle_1 == [2, 1]
+    assert res["similarity_backend"] == "qwen/qwen3-embedding-8b"
+    assert [cnt for _, _, cnt in calls] == [2, 1]
+    assert all(model == "qwen/qwen3-embedding-8b" for _, model, _ in calls)
 
     calls.clear()
-    engine_cached = EmbeddingEngine(
-        state_store=store,
-        enable_embeddings=True,
-        provider="openrouter",
-        openrouter_api_key="or_paid_key",
-        openrouter_model="openai/text-embedding-3-small",
-        dimensions=3,
-        session=FailoverEmbedSession(),
-    )
     clusters_2 = detect_external_trends(
         signals=signals,
         state_store=store,
-        embedding_engine=engine_cached,
+        embedding_engine=coerced_engine,
         top_n=10,
     )
     res_2 = match_db_items_to_external_trends(
         external_trends=clusters_2,
         db_items=db_items,
-        embedding_engine=engine_cached,
+        embedding_engine=coerced_engine,
         llm_client=None,
     )
     assert res_2["has_viral_db_matches"] == "YES"

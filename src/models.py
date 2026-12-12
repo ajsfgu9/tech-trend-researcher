@@ -250,6 +250,7 @@ class PreViralPick:
     x_signal_breakdown: dict[str, float] = field(default_factory=dict)
     cohort_z_score: float | None = None
     selection_threshold_used: float | None = None
+    semantic_breakthrough_margin: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

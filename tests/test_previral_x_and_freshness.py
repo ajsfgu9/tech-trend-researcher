@@ -1,4 +1,4 @@
-"""Unit tests for Track 2B strict fail-closed 72h freshness and Silence-by-Default Tech Breakthrough × X Phoenix engine."""
+"""Unit tests for Track 2B strict fail-closed 72h freshness and Silence-by-Default Dense-Semantic Tech Breakthrough × X Phoenix engine."""
 
 from __future__ import annotations
 
@@ -7,10 +7,15 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import numpy as np
+
 from src.db_bridge import load_bot_db_items
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, SourceDBConfig
 from src.previral_x import (
+    SEMANTIC_PROTOTYPE_INSTRUCT,
+    _build_semantic_eval_text,
+    _compute_semantic_margin_scale,
     _extract_entities_and_cashtags,
     _is_already_on_x_url,
     _is_automated_release_tag_url,
@@ -18,6 +23,7 @@ from src.previral_x import (
     _url_dedup_key,
     select_previral_standalone_picks,
 )
+from src.similarity import EmbeddingEngine
 from src.state_store import StateStore
 from src.time_utils import (
     extract_url_date_upper_bound_utc,
@@ -193,7 +199,6 @@ def test_url_date_guards_catch_old_nature_doi_and_stale_digitimes_techmeme() -> 
     now = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
     fresh_iso = (now - timedelta(hours=4)).isoformat()
 
-    # 2024 Nature paper re-surfaced in Dec 2026 -> REJECTED
     assert extract_url_date_upper_bound_utc(
         "https://www.nature.com/articles/s41586-024-07338-8"
     ) == datetime(2024, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
@@ -208,7 +213,6 @@ def test_url_date_guards_catch_old_nature_doi_and_stale_digitimes_techmeme() -> 
     assert ok_nat is False
     assert reason_nat == "url_date_stale"
 
-    # 6-day-old DIGITIMES article stamped with fresh published_at -> REJECTED
     assert extract_url_date_upper_bound_utc(
         "https://www.digitimes.com/news/a20261202VL230/cpo-2027-manufacturing-optics-production.html"
     ) == datetime(2026, 12, 2, 23, 59, 59, tzinfo=timezone.utc)
@@ -223,7 +227,6 @@ def test_url_date_guards_catch_old_nature_doi_and_stale_digitimes_techmeme() -> 
     assert ok_dt is False
     assert reason_dt == "url_date_stale"
 
-    # Fresh DIGITIMES article (Dec 7 on Dec 8) -> ACCEPTED
     ok_dt_fresh, _, _, _ = resolve_item_freshness_utc(
         published_at=fresh_iso,
         created_at=fresh_iso,
@@ -234,7 +237,6 @@ def test_url_date_guards_catch_old_nature_doi_and_stale_digitimes_techmeme() -> 
     )
     assert ok_dt_fresh is True
 
-    # Stale Techmeme URL (Dec 2 on Dec 8) -> REJECTED
     assert extract_url_date_upper_bound_utc("https://www.techmeme.com/261202/p13") == datetime(
         2026, 12, 2, 23, 59, 59, tzinfo=timezone.utc
     )
@@ -567,11 +569,10 @@ def test_previral_substance_gate_blocks_pr_fluff_dollars_and_allows_non_numeric_
     assert p["quant_previral_score"] >= 55.0
 
 
-def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_and_partners_pr(tmp_path) -> None:
+def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_and_partners_pr() -> None:
     """Automated GitHub CI/nightly/RC tags and live X/Twitter status URLs must be excluded,
     Techmeme must calibrate as an aggregator, `/index.html` variants must collapse,
-    `partners with` PR must be penalized, and StateStore pacing must count distinct dedup keys."""
-    # 1. Automated CI / rolling build tags vs real milestone releases
+    and `partners with` PR must be penalized."""
     assert _is_automated_release_tag_url("https://github.com/pytorch/pytorch/releases/tag/ciflow%2Fxpu%2F207464") is True
     assert _is_automated_release_tag_url("https://github.com/pytorch/pytorch/releases/tag/viable%2Fstrict%2F1796633409") is True
     assert _is_automated_release_tag_url("https://github.com/pytorch/pytorch/releases/tag/trunk%2F5956ee9f0ec") is True
@@ -580,7 +581,6 @@ def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_an
     assert _is_automated_release_tag_url("https://github.com/vllm-project/vllm/releases/tag/v0.35.0") is False
     assert _is_automated_release_tag_url("https://github.com/sgl-project/sglang/releases/tag/v0.7") is False
 
-    # 2. Already-on-X URLs & Techmeme aggregator calibration
     assert _is_already_on_x_url("https://twitter.com/ethereumfndn/status/2129579712187949567") is True
     assert _is_already_on_x_url("https://x.com/redp314/status/2130027338125721705") is True
     assert _is_already_on_x_url("https://semiengineering.com/cowos-l") is False
@@ -588,12 +588,10 @@ def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_an
     techmeme_item = _make_item(1, url="https://www.techmeme.com/261208/p17", source="Techmeme")
     assert _score_source_asymmetry(techmeme_item)[0] == 2.5
 
-    # 3. `/index.html` normalization collapses directory vs index.html duplicates
     assert _url_dedup_key("https://www.math.ias.edu/~bhatt/resolutions/") == _url_dedup_key(
         "https://www.math.ias.edu/~bhatt/resolutions/index.html"
     )
 
-    # 4. End-to-end Track 2B filter check
     now = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
     fresh_3h = (now - timedelta(hours=3)).isoformat()
 
@@ -666,33 +664,11 @@ def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_an
         db_items=[ci_tag, llama_build, live_tweet, partners_pr, real_milestone],
         llm_client=None,
         lookback_hours=72,
-        min_relevance=8.0,
+        min_relevance=7.0,
         max_picks=3,
         now_utc=now,
     )
     assert [p["url"] for p in picks] == [real_milestone.url]
-
-    # 5. StateStore.count_recent_previral_picks counts distinct dedup_keys (no double counting)
-    store = StateStore(str(tmp_path / "distinct_pacing.db"))
-    shared_dk = _url_dedup_key("https://www.math.ias.edu/~bhatt/resolutions/")
-    store.record_previral_picks(
-        [
-            {
-                "url": "https://www.math.ias.edu/~bhatt/resolutions/",
-                "composite_id": "frontier_deeptech:1",
-                "title": "Resolutions",
-                "dedup_key": shared_dk,
-            },
-            {
-                "url": "https://www.math.ias.edu/~bhatt/resolutions/index.html",
-                "composite_id": "frontier_deeptech:2",
-                "title": "Resolutions",
-                "dedup_key": shared_dk,
-            },
-        ],
-        surfaced_at_utc=now.isoformat(),
-    )
-    assert store.count_recent_previral_picks(hours=24, now_utc=now + timedelta(minutes=5)) == 1
 
 
 def test_entity_cashtags_avoid_robotics_arm_amperage_and_meta_learning_false_positives() -> None:
@@ -720,7 +696,7 @@ def test_entity_cashtags_avoid_robotics_arm_amperage_and_meta_learning_false_pos
     assert "$NVDA" in tags_real_silicon
 
     _, tags_arm_ctx = _extract_entities_and_cashtags(
-        "custom arm cpu architecture cuts hyperscaler server power by 28%"
+        "custom arm-based cpu architecture cuts hyperscaler server power by 28%"
     )
     assert "$ARM" in tags_arm_ctx
 
@@ -1129,7 +1105,7 @@ def test_cohort_outlier_gate_and_routine_survey_dampener_stop_queue_draining() -
         db_items=routine_items + [true_breakthrough],
         llm_client=None,
         lookback_hours=72,
-        min_relevance=8.0,
+        min_relevance=7.0,
         max_picks=3,
         cohort_z_min=1.0,
         now_utc=now,
@@ -1141,13 +1117,12 @@ def test_cohort_outlier_gate_and_routine_survey_dampener_stop_queue_draining() -
     assert picks[0]["x_signal_breakdown"]["routine_academic_penalty"] == 0.0
 
 
-def test_rolling_24h_pacing_raises_bar_without_hard_capping_mega_breakouts(tmp_path) -> None:
-    """After 5 items were already surfaced in the last 24h (target=3), pacing smoothly raises
-    the LLM/blended conviction bar (+8 pts): a mediocre 75-pt item is rejected while a 94-pt
-    historic world-media shockwave still passes cleanly with zero hard daily ban."""
+def test_no_daily_pacing_inflation_merit_only_qualification(tmp_path) -> None:
+    """With Stage 8 daily pacing removed, prior 24h picks must NEVER artificially raise the
+    LLM/blended conviction bars — every genuine breakthrough is judged purely on merit."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_3h = (now - timedelta(hours=3)).isoformat()
-    store = StateStore(str(tmp_path / "pacing_state.db"))
+    store = StateStore(str(tmp_path / "merit_only_state.db"))
 
     store.record_previral_picks(
         [
@@ -1164,10 +1139,10 @@ def test_rolling_24h_pacing_raises_bar_without_hard_capping_mega_breakouts(tmp_p
         surfaced_at_utc=(now - timedelta(hours=6)).isoformat(),
     )
 
-    borderline = _make_item(
+    solid_kernel = _make_item(
         51,
         bot_name="ai_software_stack",
-        url="https://github.com/org/borderline-kernel/releases/v1",
+        url="https://github.com/org/triton-fp8-kernel/releases/v1.0",
         title="Triton FP8 Attention Kernel Cuts Latency 24% on NVIDIA H200",
         source="GitHub Releases",
         source_type="github_release",
@@ -1195,13 +1170,13 @@ def test_rolling_24h_pacing_raises_bar_without_hard_capping_mega_breakouts(tmp_p
         why="Finite-element and wafer-lot ablation show a 50% yield cliff capping $NVDA/$TSM shipments.",
     )
 
-    class PacingTestSession:
+    class MeritSession:
         def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
             payload = {
                 "picks": [
                     {
                         "composite_id": "ai_software_stack:51",
-                        "x_virality_score": 75,
+                        "x_virality_score": 76,
                         "target_cashtags": ["$NVDA"],
                         "virality_drivers": ["24% latency cut"],
                     },
@@ -1218,23 +1193,322 @@ def test_rolling_24h_pacing_raises_bar_without_hard_capping_mega_breakouts(tmp_p
     llm = DualLLMClient(
         provider="openrouter",
         openrouter_api_key="test_key",
-        session=PacingTestSession(),
+        session=MeritSession(),
         max_retries=1,
     )
 
     picks = select_previral_standalone_picks(
-        db_items=[borderline, mega_shockwave],
+        db_items=[solid_kernel, mega_shockwave],
         llm_client=llm,
         state_store=store,
-        daily_pacing_target=3,
         min_llm_score=72.0,
-        min_blended_score=68.0,
+        min_blended_score=65.0,
         now_utc=now,
     )
 
-    assert len(picks) == 1
-    assert picks[0]["composite_id"] == "ai_hardware:52"
-    assert picks[0]["selection_threshold_used"] == 76.0
+    assert len(picks) == 2
+    assert [p["composite_id"] for p in picks] == ["ai_hardware:52", "ai_software_stack:51"]
+    assert all(p["selection_threshold_used"] == 65.0 for p in picks)
+
+
+def test_dense_semantic_scoring_promotes_paraphrased_breakthrough_and_suppresses_semantic_pr_and_surveys(
+    monkeypatch,
+) -> None:
+    """Dense contrastive semantic prototype scoring must:
+    1) Admit & promote a rel=7.2 genuine breakthrough with zero regex mechanism words & zero tickers.
+    2) Suppress paraphrased PR announcements and routine overviews that dodge lexical regexes.
+    3) Shield a true breakthrough titled 'Revisiting ...' from false regex survey penalization.
+    4) Default EmbeddingEngine to OpenRouter `qwen/qwen3-embedding-8b` at 1536 dimensions (env-isolated).
+    5) Store `semantic_breakthrough_margin` as a top-level field outside `x_signal_breakdown`."""
+    monkeypatch.delenv("EMBEDDING_DIMENSIONS", raising=False)
+    monkeypatch.delenv("OPENROUTER_EMBEDDING_MODEL", raising=False)
+    monkeypatch.delenv("EMBEDDING_PROVIDER", raising=False)
+    default_eng = EmbeddingEngine(enable_embeddings=False)
+    assert default_eng.dimensions == 1536
+    assert default_eng.openrouter_model == "qwen/qwen3-embedding-8b"
+    assert default_eng.primary == "openrouter"
+
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_3h = (now - timedelta(hours=3)).isoformat()
+
+    paraphrased_breakthrough = _make_item(
+        71,
+        bot_name="frontier_deeptech",
+        url="https://arxiv.org/abs/2612.07101",
+        title="Niobium-Titanium Resonant Cavity Extends Acoustic Phonon Storage 3.5x",
+        source="arXiv / physics.app-ph",
+        source_type="research",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        domain="Acoustic Transducers",
+        bottleneck="Acoustic phonon energy dissipation inside superconducting resonators",
+        tech="Niobium-titanium acoustic cavity",
+        rel=7.2,
+        why="Measured cavity lifetimes climb 3.5x in dilution fridge lab runs.",
+        thesis="Long-lived acoustic resonators enable compact microwave quantum memory.",
+    )
+    paraphrased_pr = _make_item(
+        72,
+        bot_name="ai_hardware",
+        url="https://techblog.example.com/acme-ecosystem-initiative",
+        title="Acme Corp Unveils Multi-Year Enterprise Ecosystem Initiative With Global Leaders",
+        source="Enterprise Tech Wire",
+        source_type="rss",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        domain="Enterprise Strategy",
+        bottleneck="",
+        tech="Ecosystem program",
+        rel=8.5,
+        why="Executives discussed shared customer alignment for NVIDIA cloud deployments.",
+        thesis="Broader enterprise outreach.",
+    )
+    paraphrased_survey = _make_item(
+        73,
+        bot_name="ai_software_stack",
+        url="https://arxiv.org/abs/2612.07103",
+        title="Mapping Five Years of Prior Methods in Graph Coloring Heuristics",
+        source="arXiv / cs.DS",
+        source_type="research",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        domain="Graph Algorithms",
+        bottleneck="Cataloging historical heuristic families",
+        tech="Historical graph catalog",
+        rel=8.3,
+        why="Organizes previously published papers into four conceptual buckets.",
+        thesis="Reference summary for students.",
+    )
+    revisiting_breakthrough = _make_item(
+        74,
+        bot_name="ai_software_stack",
+        url="https://arxiv.org/abs/2612.07104",
+        title="Revisiting Attention: Hardware-Native Linear Recurrence Cuts Memory 4x",
+        source="arXiv / cs.LG",
+        source_type="research",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        domain="Model Architectures",
+        bottleneck="Quadratic KV-cache memory growth at million-token context",
+        tech="Hardware-native linear recurrence kernel",
+        rel=8.6,
+        why="End-to-end GPU runs show 4x lower activation memory with identical perplexity.",
+        thesis="Linear recurrence unlocks single-node million-token serving.",
+    )
+
+    def _unit(vals: list[float]) -> np.ndarray:
+        v = np.asarray(vals, dtype=np.float32)
+        n = float(np.linalg.norm(v))
+        return v / n if n > 0 else v
+
+    # 6D orthogonal prototype axes: [bt_physics, bt_ai, proof_1, proof_2, pr_fluff, survey]
+    class FakeContrastiveEmbedder:
+        enabled = True
+
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            rows: list[np.ndarray] = []
+            for txt in texts:
+                low = txt.lower()
+                if "niobium-titanium" in low or "acoustic phonon" in low:
+                    rows.append(_unit([0.74, 0.0, 0.65, 0.0, 0.15, 0.10]))
+                elif "revisiting attention" in low or "linear recurrence" in low:
+                    rows.append(_unit([0.0, 0.75, 0.0, 0.64, 0.10, 0.15]))
+                elif "acme corp" in low or "ecosystem initiative" in low:
+                    rows.append(_unit([0.22, 0.10, 0.10, 0.05, 0.85, 0.20]))
+                elif "five years of prior methods" in low or "graph coloring" in low:
+                    rows.append(_unit([0.10, 0.22, 0.10, 0.10, 0.15, 0.85]))
+                elif "quantum error correction" in low or "silicon fabrication" in low or "clinical trial" in low or "fusion plasma" in low:
+                    rows.append(_unit([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+                elif "novel ai model architecture" in low or "verifiable open-weight" in low:
+                    rows.append(_unit([0.0, 1.0, 0.0, 0.0, 0.0, 0.0]))
+                elif "experimental silicon tape-out" in low:
+                    rows.append(_unit([0.0, 0.0, 1.0, 0.0, 0.0, 0.0]))
+                elif "reproducible open-source codebase" in low:
+                    rows.append(_unit([0.0, 0.0, 0.0, 1.0, 0.0, 0.0]))
+                elif "press release" in low or "marketing event" in low or "debt bond" in low:
+                    rows.append(_unit([0.0, 0.0, 0.0, 0.0, 1.0, 0.0]))
+                elif "literature survey" in low or "position paper" in low:
+                    rows.append(_unit([0.0, 0.0, 0.0, 0.0, 0.0, 1.0]))
+                else:
+                    rows.append(_unit([0.3, 0.3, 0.3, 0.3, 0.3, 0.3]))
+            return np.asarray(rows, dtype=np.float32), "fake-contrastive-1536"
+
+    picks = select_previral_standalone_picks(
+        db_items=[
+            paraphrased_breakthrough,
+            paraphrased_pr,
+            paraphrased_survey,
+            revisiting_breakthrough,
+        ],
+        llm_client=None,
+        embedding_engine=FakeContrastiveEmbedder(),  # type: ignore[arg-type]
+        lookback_hours=72,
+        max_picks=3,
+        now_utc=now,
+    )
+
+    picked_urls = {p["url"] for p in picks}
+    assert paraphrased_breakthrough.url in picked_urls
+    assert revisiting_breakthrough.url in picked_urls
+    assert paraphrased_pr.url not in picked_urls
+    assert paraphrased_survey.url not in picked_urls
+
+    by_url = {p["url"]: p for p in picks}
+    p_low_rel = by_url[paraphrased_breakthrough.url]
+    assert p_low_rel["db_relevance_score"] == 7.2
+    assert p_low_rel["quant_previral_score"] >= 55.0
+    assert p_low_rel["semantic_breakthrough_margin"] is not None
+    assert p_low_rel["semantic_breakthrough_margin"] >= 0.4
+    assert "semantic_breakthrough_margin" not in p_low_rel["x_signal_breakdown"]
+
+    p_revisit = by_url[revisiting_breakthrough.url]
+    assert p_revisit["x_signal_breakdown"]["routine_academic_penalty"] == 0.0
+
+
+def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_guards_empty_or_degenerate_embeddings() -> None:
+    """Regression checks for Fixes 1, 3, 4, and 5:
+    1) High raw `proof_sim` due to anisotropy on a PR or survey item must NOT award semantic proof points.
+    2) Verified lexical proof on a non-PR/non-survey item must NEVER be downgraded by moderate `proof_sim`.
+    3) Negative-margin PR/survey items get 0.0 breakthrough depth (no free `abs_norm` or depth padding).
+    4) Routine surveys mentioning `$NVDA` + trivial metrics (e.g. `2%`) keep X liquidity bridge capped at 2.0.
+    5) Blank/None metadata fields never raise TypeError or emit empty strings to `embed_texts()`,
+       and degenerate `(N, 0)` matrices safely fall back to sparse/lexical scoring."""
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_2h = (now - timedelta(hours=2)).isoformat()
+
+    blank_item = BotDBItem(
+        bot_name="ai_hardware",
+        item_id=90,
+        composite_id="ai_hardware:90",
+        url="https://example.com/blank-item",
+        title="",
+        source="RSS",
+        source_type="rss",
+        published_at=fresh_2h,
+        created_at=fresh_2h,
+        domain="",
+        bottleneck_addressed="",
+        specific_tech="",
+        relevance_score=7.5,
+        why_it_matters=None,  # type: ignore[arg-type]
+        thesis=None,  # type: ignore[arg-type]
+        raw_summary="",
+    )
+    assert _build_semantic_eval_text(blank_item) == "https://example.com/blank-item"
+
+    anisotropic_survey = _make_item(
+        91,
+        bot_name="ai_software_stack",
+        url="https://arxiv.org/abs/2612.09101",
+        title="Broad Overview of Historical Graph Indexing Schemes on NVIDIA GPUs",
+        source="arXiv / cs.DB",
+        source_type="research",
+        published_at=fresh_2h,
+        created_at=fresh_2h,
+        domain="Databases",
+        bottleneck="Cataloging historical indexing papers across multiple decades of databases",
+        tech="Graph indexing overview",
+        rel=8.2,
+        why="Summarizes prior work from past workshops noting 2% accuracy variance on NVIDIA GPUs.",
+        thesis="Educational reading list.",
+    )
+    lexical_proof_release = _make_item(
+        92,
+        bot_name="ai_software_stack",
+        url="https://github.com/org/open-fp4-kernel/releases/v1.0",
+        title="Open-Weight FP4 Compiler Architecture for Blackwell Kernels",
+        source="GitHub Releases",
+        source_type="github_release",
+        published_at=fresh_2h,
+        created_at=fresh_2h,
+        domain="Compilers",
+        bottleneck="Low-precision matrix instruction scheduling on tensor cores",
+        tech="Open-source FP4 kernel compiler",
+        rel=9.2,
+        why="Verified open-source codebase with benchmark ablation and roofline compiler comparison.",
+        thesis="Open toolchains accelerate custom inference serving.",
+    )
+
+    seen_embed_inputs: list[str] = []
+
+    def _unit(vals: list[float]) -> np.ndarray:
+        v = np.asarray(vals, dtype=np.float32)
+        n = float(np.linalg.norm(v))
+        return v / n if n > 0 else v
+
+    # 7D basis: [pos, proof, pr, survey, id_blank, id_survey, id_release]
+    # Orthogonal item axes keep pairwise item dot products < 0.78 while testing exact prototype scores.
+    class AnisotropyEmbedder:
+        enabled = True
+
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            seen_embed_inputs.extend(texts)
+            rows: list[np.ndarray] = []
+            for txt in texts:
+                low = txt.lower()
+                if "historical graph indexing" in low:
+                    rows.append(_unit([0.35, 0.58, 0.05, 0.68, 0.0, 0.27, 0.0]))
+                elif "open-weight fp4 compiler" in low:
+                    rows.append(_unit([0.52, 0.42, 0.20, 0.25, 0.0, 0.0, 0.67]))
+                elif "blank-item" in low:
+                    rows.append(_unit([0.10, 0.10, 0.10, 0.10, 0.98, 0.0, 0.0]))
+                elif "experimental silicon tape-out" in low or "reproducible open-source codebase" in low:
+                    rows.append(_unit([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+                elif "press release" in low or "marketing event" in low or "debt bond" in low:
+                    rows.append(_unit([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]))
+                elif "literature survey" in low or "position paper" in low:
+                    rows.append(_unit([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]))
+                elif (
+                    "silicon fabrication" in low
+                    or "novel ai model" in low
+                    or "quantum error" in low
+                    or "clinical trial" in low
+                    or "fusion plasma" in low
+                    or "verifiable open-weight" in low
+                ):
+                    rows.append(_unit([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+                else:
+                    rows.append(_unit([0.10, 0.10, 0.10, 0.10, 0.98, 0.0, 0.0]))
+            return np.asarray(rows, dtype=np.float32), "qwen/qwen3-embedding-8b"
+
+    picks = select_previral_standalone_picks(
+        db_items=[blank_item, anisotropic_survey, lexical_proof_release],
+        llm_client=None,
+        embedding_engine=AnisotropyEmbedder(),  # type: ignore[arg-type]
+        lookback_hours=72,
+        min_quant_score=0.0,
+        max_picks=3,
+        now_utc=now,
+    )
+    assert all(bool(t and t.strip()) for t in seen_embed_inputs)
+    by_url = {p["url"]: p for p in picks}
+    # Fix 1, 3, 4 on anisotropic_survey: 0 breakthrough depth, no semantic proof bonus, capped $NVDA bridge
+    survey_bd = by_url[anisotropic_survey.url]["x_signal_breakdown"]
+    assert survey_bd["semantic_breakthrough_depth"] == 0.0
+    assert survey_bd["copy_link_empirical_density"] == 5.5  # Only bare `2%` metric; 0 semantic proof leakage
+    assert survey_bd["x_liquidity_bridge"] == 2.0  # Capped despite NVIDIA + 2% mention
+    # Fix 1 & Qwen-scale margin on lexical_proof_release: full proof + full X liquidity bridge
+    release_bd = by_url[lexical_proof_release.url]["x_signal_breakdown"]
+    assert release_bd["copy_link_empirical_density"] >= 8.0
+    assert release_bd["x_liquidity_bridge"] >= 7.0
+
+    class ZeroColEmbedder:
+        enabled = True
+
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            return np.zeros((len(texts), 0), dtype=np.float32), "broken-0d"
+
+    fallback_picks = select_previral_standalone_picks(
+        db_items=[lexical_proof_release],
+        llm_client=None,
+        embedding_engine=ZeroColEmbedder(),  # type: ignore[arg-type]
+        lookback_hours=72,
+        max_picks=3,
+        now_utc=now,
+    )
+    assert len(fallback_picks) == 1
+    assert fallback_picks[0]["semantic_breakthrough_margin"] is None
+    assert fallback_picks[0]["x_signal_breakdown"]["copy_link_empirical_density"] >= 8.0
 
 
 def test_already_saturated_external_trend_excluded_from_track2b() -> None:
@@ -1290,3 +1564,110 @@ def test_already_saturated_external_trend_excluded_from_track2b() -> None:
         now_utc=now,
     )
     assert picks == []
+
+
+def test_smooth_semantic_transitions_instruct_prefix_and_adaptive_margin_scale() -> None:
+    """Verify:
+    1) Static prototypes use Qwen3-Embedding's asymmetric `Instruct:/Query:` prefix while articles stay raw.
+    2) Crossing `margin = 0.00` (+0.01 -> -0.01) tapers smoothly instead of zeroing verified lexical depth.
+    3) Crossing `margin = -0.06` (-0.059 -> -0.060) changes smoothly (< 1.5 pts, no -13 pt cliff).
+    4) Cohort-adaptive `_compute_semantic_margin_scale` stays bounded in [0.10, 0.22] and defaults to 0.15."""
+    # 1. Adaptive margin scale bounds
+    assert _compute_semantic_margin_scale(None) == 0.15
+    assert _compute_semantic_margin_scale([(0.55, 0.50, 0.40, 0.45)] * 4) == 0.15
+    # Flat noise pool (>= 8 items with MAD = 0) floors at 0.10
+    assert _compute_semantic_margin_scale([(0.55, 0.50, 0.50, 0.50)] * 10) == 0.10
+    # Tight realistic Qwen pool (margins spread across [-0.06 .. +0.10], MAD ~ 0.04) adapts cleanly inside (0.10, 0.15)
+    tight_rows = [
+        (0.55, 0.50, 0.20, 0.55 - m)
+        for m in (-0.06, -0.04, -0.02, 0.0, 0.02, 0.04, 0.06, 0.08, 0.10)
+    ]
+    tight_scale = _compute_semantic_margin_scale(tight_rows)
+    assert 0.10 <= tight_scale <= 0.15
+    # Wide spread pool caps at 0.22
+    wide_rows = [
+        (0.55, 0.50, 0.10, max(0.0, 0.55 - m))
+        for m in (-0.40, -0.30, -0.20, -0.10, 0.0, 0.10, 0.20, 0.30, 0.40)
+    ]
+    assert _compute_semantic_margin_scale(wide_rows) == 0.22
+
+    # 2. Smooth transitions + asymmetric Instruct prefix check
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_3h = (now - timedelta(hours=3)).isoformat()
+
+    dry_breakthrough = _make_item(
+        801,
+        bot_name="ai_hardware",
+        url="https://arxiv.org/abs/2612.02101",
+        title="CoWoS-L Interposer Warpage Cuts NVIDIA Blackwell Packaging Yield 24%",
+        source="arXiv / cs.AR",
+        source_type="research",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        bottleneck="3.5x reticle CoWoS-L thermomechanical warpage packaging yield ceiling",
+        tech="TSMC CoWoS-L interposer",
+        rel=9.0,
+        why="Measured silicon test vehicles show 24% yield impact on NVIDIA packaging lines.",
+    )
+
+    def _run_with_survey_sim(survey_sim: float) -> tuple[dict[str, Any], list[str]]:
+        captured_inputs: list[str] = []
+
+        class ControlledEmbedder:
+            enabled = True
+
+            def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+                captured_inputs.extend(texts)
+                rows: list[np.ndarray] = []
+                # 5D basis: [pos, proof, pr, survey, residual]
+                # Construct exact dot products: pos_sim=0.55, proof_sim=0.45, pr_sim=0.20, survey_sim=survey_sim
+                rem_sq = max(0.0, 1.0 - (0.55 ** 2 + 0.45 ** 2 + 0.20 ** 2 + survey_sim ** 2))
+                item_vec = np.asarray(
+                    [0.55, 0.45, 0.20, survey_sim, float(np.sqrt(rem_sq))],
+                    dtype=np.float32,
+                )
+                for txt in texts:
+                    low = txt.lower()
+                    if txt.startswith(SEMANTIC_PROTOTYPE_INSTRUCT):
+                        if "experimental silicon tape-out" in low or "reproducible open-source codebase" in low:
+                            rows.append(np.asarray([0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+                        elif "press release" in low or "marketing event" in low or "debt bond" in low:
+                            rows.append(np.asarray([0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float32))
+                        elif "literature survey" in low or "position paper" in low:
+                            rows.append(np.asarray([0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32))
+                        else:
+                            rows.append(np.asarray([1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32))
+                    else:
+                        rows.append(item_vec)
+                return np.asarray(rows, dtype=np.float32), "qwen/qwen3-embedding-8b"
+
+        picks = select_previral_standalone_picks(
+            db_items=[dry_breakthrough],
+            llm_client=None,
+            embedding_engine=ControlledEmbedder(),  # type: ignore[arg-type]
+            lookback_hours=72,
+            min_quant_score=0.0,
+            max_picks=3,
+            now_utc=now,
+        )
+        assert len(picks) == 1
+        return picks[0], captured_inputs
+
+    p_pos01, seen_inputs = _run_with_survey_sim(0.54)   # margin = +0.01
+    p_neg01, _ = _run_with_survey_sim(0.56)             # margin = -0.01
+    p_neg059, _ = _run_with_survey_sim(0.609)           # margin = -0.059
+    p_neg060, _ = _run_with_survey_sim(0.610)           # margin = -0.060
+
+    # Verify asymmetric Instruct prefix: 13 prototypes prefixed, candidate articles raw
+    prefixed = [t for t in seen_inputs if t.startswith(SEMANTIC_PROTOTYPE_INSTRUCT)]
+    raw_articles = [t for t in seen_inputs if "cowos-l interposer warpage" in t.lower()]
+    assert len(prefixed) == 13
+    assert raw_articles and all(not t.startswith(SEMANTIC_PROTOTYPE_INSTRUCT) for t in raw_articles)
+
+    # Crossing margin = 0.00 (+0.01 -> -0.01): dry breakthrough retains lexical/depth credit smoothly
+    assert p_neg01["x_signal_breakdown"]["semantic_breakthrough_depth"] > 3.0
+    assert abs(p_pos01["quant_previral_score"] - p_neg01["quant_previral_score"]) < 3.0
+
+    # Crossing margin = -0.06 (-0.059 -> -0.060): smooth delta (< 1.5 pts), NOT the old -13.1 pt cliff
+    assert abs(p_neg059["quant_previral_score"] - p_neg060["quant_previral_score"]) < 1.5
+    assert p_pos01["quant_previral_score"] > p_neg01["quant_previral_score"] > p_neg059["quant_previral_score"] >= p_neg060["quant_previral_score"]
