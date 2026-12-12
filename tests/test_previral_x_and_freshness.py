@@ -13,7 +13,9 @@ from src.db_bridge import load_bot_db_items
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, SourceDBConfig
 from src.previral_x import (
+    SEMANTIC_PROTOTYPE_INSTRUCT,
     _build_semantic_eval_text,
+    _compute_semantic_margin_scale,
     _extract_entities_and_cashtags,
     _is_already_on_x_url,
     _is_automated_release_tag_url,
@@ -1562,3 +1564,110 @@ def test_already_saturated_external_trend_excluded_from_track2b() -> None:
         now_utc=now,
     )
     assert picks == []
+
+
+def test_smooth_semantic_transitions_instruct_prefix_and_adaptive_margin_scale() -> None:
+    """Verify:
+    1) Static prototypes use Qwen3-Embedding's asymmetric `Instruct:/Query:` prefix while articles stay raw.
+    2) Crossing `margin = 0.00` (+0.01 -> -0.01) tapers smoothly instead of zeroing verified lexical depth.
+    3) Crossing `margin = -0.06` (-0.059 -> -0.060) changes smoothly (< 1.5 pts, no -13 pt cliff).
+    4) Cohort-adaptive `_compute_semantic_margin_scale` stays bounded in [0.10, 0.22] and defaults to 0.15."""
+    # 1. Adaptive margin scale bounds
+    assert _compute_semantic_margin_scale(None) == 0.15
+    assert _compute_semantic_margin_scale([(0.55, 0.50, 0.40, 0.45)] * 4) == 0.15
+    # Flat noise pool (>= 8 items with MAD = 0) floors at 0.10
+    assert _compute_semantic_margin_scale([(0.55, 0.50, 0.50, 0.50)] * 10) == 0.10
+    # Tight realistic Qwen pool (margins spread across [-0.06 .. +0.10], MAD ~ 0.04) adapts cleanly inside (0.10, 0.15)
+    tight_rows = [
+        (0.55, 0.50, 0.20, 0.55 - m)
+        for m in (-0.06, -0.04, -0.02, 0.0, 0.02, 0.04, 0.06, 0.08, 0.10)
+    ]
+    tight_scale = _compute_semantic_margin_scale(tight_rows)
+    assert 0.10 <= tight_scale <= 0.15
+    # Wide spread pool caps at 0.22
+    wide_rows = [
+        (0.55, 0.50, 0.10, max(0.0, 0.55 - m))
+        for m in (-0.40, -0.30, -0.20, -0.10, 0.0, 0.10, 0.20, 0.30, 0.40)
+    ]
+    assert _compute_semantic_margin_scale(wide_rows) == 0.22
+
+    # 2. Smooth transitions + asymmetric Instruct prefix check
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_3h = (now - timedelta(hours=3)).isoformat()
+
+    dry_breakthrough = _make_item(
+        801,
+        bot_name="ai_hardware",
+        url="https://arxiv.org/abs/2612.02101",
+        title="CoWoS-L Interposer Warpage Cuts NVIDIA Blackwell Packaging Yield 24%",
+        source="arXiv / cs.AR",
+        source_type="research",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        bottleneck="3.5x reticle CoWoS-L thermomechanical warpage packaging yield ceiling",
+        tech="TSMC CoWoS-L interposer",
+        rel=9.0,
+        why="Measured silicon test vehicles show 24% yield impact on NVIDIA packaging lines.",
+    )
+
+    def _run_with_survey_sim(survey_sim: float) -> tuple[dict[str, Any], list[str]]:
+        captured_inputs: list[str] = []
+
+        class ControlledEmbedder:
+            enabled = True
+
+            def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+                captured_inputs.extend(texts)
+                rows: list[np.ndarray] = []
+                # 5D basis: [pos, proof, pr, survey, residual]
+                # Construct exact dot products: pos_sim=0.55, proof_sim=0.45, pr_sim=0.20, survey_sim=survey_sim
+                rem_sq = max(0.0, 1.0 - (0.55 ** 2 + 0.45 ** 2 + 0.20 ** 2 + survey_sim ** 2))
+                item_vec = np.asarray(
+                    [0.55, 0.45, 0.20, survey_sim, float(np.sqrt(rem_sq))],
+                    dtype=np.float32,
+                )
+                for txt in texts:
+                    low = txt.lower()
+                    if txt.startswith(SEMANTIC_PROTOTYPE_INSTRUCT):
+                        if "experimental silicon tape-out" in low or "reproducible open-source codebase" in low:
+                            rows.append(np.asarray([0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+                        elif "press release" in low or "marketing event" in low or "debt bond" in low:
+                            rows.append(np.asarray([0.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float32))
+                        elif "literature survey" in low or "position paper" in low:
+                            rows.append(np.asarray([0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32))
+                        else:
+                            rows.append(np.asarray([1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32))
+                    else:
+                        rows.append(item_vec)
+                return np.asarray(rows, dtype=np.float32), "qwen/qwen3-embedding-8b"
+
+        picks = select_previral_standalone_picks(
+            db_items=[dry_breakthrough],
+            llm_client=None,
+            embedding_engine=ControlledEmbedder(),  # type: ignore[arg-type]
+            lookback_hours=72,
+            min_quant_score=0.0,
+            max_picks=3,
+            now_utc=now,
+        )
+        assert len(picks) == 1
+        return picks[0], captured_inputs
+
+    p_pos01, seen_inputs = _run_with_survey_sim(0.54)   # margin = +0.01
+    p_neg01, _ = _run_with_survey_sim(0.56)             # margin = -0.01
+    p_neg059, _ = _run_with_survey_sim(0.609)           # margin = -0.059
+    p_neg060, _ = _run_with_survey_sim(0.610)           # margin = -0.060
+
+    # Verify asymmetric Instruct prefix: 13 prototypes prefixed, candidate articles raw
+    prefixed = [t for t in seen_inputs if t.startswith(SEMANTIC_PROTOTYPE_INSTRUCT)]
+    raw_articles = [t for t in seen_inputs if "cowos-l interposer warpage" in t.lower()]
+    assert len(prefixed) == 13
+    assert raw_articles and all(not t.startswith(SEMANTIC_PROTOTYPE_INSTRUCT) for t in raw_articles)
+
+    # Crossing margin = 0.00 (+0.01 -> -0.01): dry breakthrough retains lexical/depth credit smoothly
+    assert p_neg01["x_signal_breakdown"]["semantic_breakthrough_depth"] > 3.0
+    assert abs(p_pos01["quant_previral_score"] - p_neg01["quant_previral_score"]) < 3.0
+
+    # Crossing margin = -0.06 (-0.059 -> -0.060): smooth delta (< 1.5 pts), NOT the old -13.1 pt cliff
+    assert abs(p_neg059["quant_previral_score"] - p_neg060["quant_previral_score"]) < 1.5
+    assert p_pos01["quant_previral_score"] > p_neg01["quant_previral_score"] > p_neg059["quant_previral_score"] >= p_neg060["quant_previral_score"]
