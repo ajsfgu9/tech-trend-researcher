@@ -14,29 +14,29 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
    - Admits upstream items with `relevance_score >= 7.0` (`PREVIRAL_MIN_RELEVANCE=7.0`).
 
 2. Dense-Semantic-First Breakthrough × Dec 2026 X Phoenix Quantitative Score (0-100 pts):
-   - Semantic Breakthrough & Technical Depth (0-20): projects each fresh candidate onto
-     cached dense contrastive prototype banks (6 multi-vertical breakthrough anchors vs.
-     PR-fluff and routine-survey negative anchors) gated strictly on positive contrastive
-     margin (`pos_sim - max(pr_sim, survey_sim) > 0`) blended smoothly with X debate/trade-off
-     polarity, while gracefully falling back to sparse/lexical scoring when embeddings are
-     disabled or unavailable.
+   - Semantic Breakthrough & Technical Depth (0-20): projects each fresh candidate (raw
+     document text) onto cached, instruction-prefixed (`Instruct:/Query:`) dense contrastive
+     prototype banks (6 multi-vertical breakthrough anchors vs. PR-fluff and routine-survey
+     negative anchors). Uses a bounded cohort-adaptive margin scale (`[0.10, 0.22]`) and
+     continuous smooth ramps across the uncertainty zone around `margin = 0`—awarding zero
+     free semantic bonus on negative margins while letting verified lexical/bottleneck depth
+     taper smoothly instead of dropping off a cliff, with graceful sparse/lexical fallback.
    - Empirical Proof & Copy-Link / DM-Share Density (0-16): hard numeric/unit step-change
      extraction (`>=20%`, `>=2x`, `TB/s`, `GW/MW`, `Phase 2/3`, `qubits`, `sub-2nm`) paired
      with contrastive dense semantic empirical/open-artifact proof scoring (`proof_sim - neg_sim`),
-     suppressing PR/survey anisotropy leakage without downgrading verified lexical rigor.
+     suppressing PR/survey anisotropy leakage smoothly without downgrading verified lexical rigor.
    - Convex Upstream Domain-Bot Conviction (0-14): smooth convex curve `14 * ((rel - 6.5) / 3.5)^1.35`
      giving `7.0+` items a fair entry path while decisively separating `9.0+` breakthroughs.
    - Dense Multi-Source / Cross-Bot Convergence (0-11) & Corpus Novelty vs. 14-Day Archive (0-10).
    - Primary Research & Specialist Source Asymmetry (0-9).
-   - Substance-Gated & Context-Aware X Liquidity Bridge (0-9): unlocked by either dense
-     semantic breakthrough margin or hard technical proof, capped at 2.0 for corporate PR
-     or routine academic surveys, and guarded against robotics "arm", electrical "18A",
+   - Substance-Gated & Context-Aware X Liquidity Bridge (0-9): unlocked smoothly via continuous
+     `substance_confidence` (no binary cliff at `-0.06`), capped at `2.0` for corporate PR
+     or clear routine surveys, and guarded against robotics "arm", electrical "18A",
      "meta-learning", and satellite "constellation" false positives.
    - X-Aligned Freshness Decay (0-11, H = 24h) + Macro Wave Adjacency (+4 / -4) +
      External-Saturation Disqualification (drops stories already viral in Output 1) +
-     Hybrid Semantic & Lexical PR-Fluff Guard (up to -22) + Hybrid Semantic & Lexical
-     Routine Academic/Survey Dampener (-12 unless converged or refuted by dense
-     breakthrough margin).
+     Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22) + Routine Academic/Survey
+     Dampener (-12 unless converged or refuted by dense breakthrough margin).
 
 3. Fixed-Reference 72h Statistical Outlier Gate + No-Backfill Cooldown & Rejection Memory:
    - Computes robust cohort median + MAD z-scores across the FULL deduplicated 72h pool
@@ -182,6 +182,15 @@ FLAGSHIP_PRIVATE_ENTITIES: tuple[str, ...] = (
     "figure ai",
     "unitree",
     "crispr",
+)
+
+# Qwen3-Embedding asymmetric query instruction applied strictly to the 13 static prototypes
+# (candidate DB articles remain raw documents, matching Qwen3-Embedding's official format with
+# zero extra per-article token overhead).
+SEMANTIC_PROTOTYPE_INSTRUCT = (
+    "Instruct: Given a technical editorial category description, retrieve news and research "
+    "articles that belong to this specific editorial category rather than merely sharing a topic.\n"
+    "Query: "
 )
 
 # Static contrastive dense semantic prototype banks (embedded once and cached permanently in SQLite).
@@ -428,6 +437,9 @@ FRESHNESS_HALF_LIFE_HOURS = 24.0
 COHORT_OUTLIER_MIN_POOL = 8
 COHORT_FLOOR_CAP = 68.0
 REEVAL_QUANT_JUMP_DELTA = 8.0
+DEFAULT_SEMANTIC_MARGIN_SCALE = 0.15
+MIN_SEMANTIC_MARGIN_SCALE = 0.10
+MAX_SEMANTIC_MARGIN_SCALE = 0.22
 
 
 @dataclass
@@ -465,6 +477,13 @@ def _median(values: list[float]) -> float:
     if n % 2 == 1:
         return float(ordered[mid])
     return 0.5 * (float(ordered[mid - 1]) + float(ordered[mid]))
+
+
+def _ramp(val: float, lo: float, hi: float) -> float:
+    """Continuous clamped linear ramp mapping `lo -> 0.0` and `hi -> 1.0`."""
+    if hi <= lo:
+        return 1.0 if val >= hi else 0.0
+    return max(0.0, min(1.0, (val - lo) / (hi - lo)))
 
 
 def _url_dedup_key(url: str) -> str:
@@ -578,22 +597,24 @@ def _compute_semantic_quality_scores(
     fresh_candidates: list[_FreshCandidate],
     embedding_engine: EmbeddingEngine | None,
 ) -> list[tuple[float, float, float, float]] | None:
-    """Project fresh items onto cached dense prototype banks in one vector-pure call.
+    """Project fresh items onto cached, instruction-prefixed dense prototype banks in one call.
 
+    Candidate articles are embedded as raw document texts while the 13 static prototypes carry
+    Qwen3-Embedding's asymmetric `Instruct:/Query:` framing (cached permanently in SQLite).
     Returns per-candidate `(pos_sim, proof_sim, pr_sim, survey_sim)` tuples when dense
     embeddings are active, or `None` when embeddings are disabled/unavailable.
-    Prototype anchor embeddings are cached permanently in SQLite `embedding_cache`.
     """
     if not fresh_candidates or embedding_engine is None or not embedding_engine.enabled:
         return None
 
     eval_texts = [_build_semantic_eval_text(c.item) for c in fresh_candidates]
-    all_protos = (
+    raw_protos = (
         list(SEMANTIC_BREAKTHROUGH_PROTOTYPES)
         + list(SEMANTIC_EMPIRICAL_PROOF_PROTOTYPES)
         + list(SEMANTIC_PR_FLUFF_PROTOTYPES)
         + list(SEMANTIC_ROUTINE_SURVEY_PROTOTYPES)
     )
+    all_protos = [f"{SEMANTIC_PROTOTYPE_INSTRUCT}{p}" for p in raw_protos]
     n_eval = len(eval_texts)
     n_pos = len(SEMANTIC_BREAKTHROUGH_PROTOTYPES)
     n_proof = len(SEMANTIC_EMPIRICAL_PROOF_PROTOTYPES)
@@ -631,6 +652,28 @@ def _compute_semantic_quality_scores(
             )
         )
     return results
+
+
+def _compute_semantic_margin_scale(
+    proto_score_rows: list[tuple[float, float, float, float]] | None,
+) -> float:
+    """Compute a bounded, cohort-adaptive full-credit margin scale in [0.10, 0.22].
+
+    When >= 8 fresh candidates exist, adapts the full-credit denominator to `2 * 1.4826 * MAD`
+    of the pool's contrastive margins so tight real-world embedding spaces are neither starved
+    by an oversized divisor nor hyper-amplified on flat noise pools (0.10 floor). Always keeps
+    the class boundary anchored at margin = 0.0 (never shifts by batch median).
+    """
+    if not proto_score_rows or len(proto_score_rows) < COHORT_OUTLIER_MIN_POOL:
+        return DEFAULT_SEMANTIC_MARGIN_SCALE
+    margins = [pos - max(pr, surv) for pos, _, pr, surv in proto_score_rows]
+    med_m = _median(margins)
+    mad_m = _median([abs(m - med_m) for m in margins])
+    robust_sigma = 1.4826 * mad_m
+    return round(
+        max(MIN_SEMANTIC_MARGIN_SCALE, min(MAX_SEMANTIC_MARGIN_SCALE, 2.0 * robust_sigma)),
+        4,
+    )
 
 
 def _compute_similarity_blocks(
@@ -734,11 +777,25 @@ def _score_candidate(
     external_trends: list[ExternalTrendCluster] | None,
     is_dense: bool,
     proto_scores: tuple[float, float, float, float] | None = None,
+    margin_scale: float = DEFAULT_SEMANTIC_MARGIN_SCALE,
 ) -> None:
     item = cand.item
     text = f"{item.title} {item.specific_tech} {item.bottleneck_addressed} {item.why_it_matters or ''} {item.thesis or ''}"
     low = text.lower()
     drivers: list[str] = []
+
+    # Precompute independent multi-source / cross-bot convergence so survey gating stays consistent
+    conv_thresh = 0.68 if is_dense else 0.30
+    distinct_sources = {item.source.lower() or item.bot_name}
+    distinct_bots = {item.bot_name}
+    for j, other in enumerate(all_fresh):
+        if j == idx:
+            continue
+        if float(fresh_vs_fresh[idx, j]) >= conv_thresh:
+            distinct_sources.add(other.item.source.lower() or other.item.bot_name)
+            distinct_bots.add(other.item.bot_name)
+    cand.convergence_count = len(distinct_sources)
+    cand.convergence_bots = len(distinct_bots)
 
     pos_sim = 0.0
     proof_sim = 0.0
@@ -748,6 +805,10 @@ def _score_candidate(
     sem_breakthrough_margin = 0.0
     sem_pr_margin = 0.0
     sem_survey_margin = 0.0
+    pr_neg_conf = 0.0
+    survey_neg_conf = 0.0
+    sem_neg_conf = 0.0
+    eff_margin_scale = max(MIN_SEMANTIC_MARGIN_SCALE, float(margin_scale))
     has_proto = proto_scores is not None
     if proto_scores is not None:
         pos_sim, proof_sim, pr_sim, survey_sim = proto_scores
@@ -755,12 +816,15 @@ def _score_candidate(
         sem_breakthrough_margin = pos_sim - neg_sim
         sem_pr_margin = pr_sim - pos_sim
         sem_survey_margin = survey_sim - pos_sim
-    is_neg_dominant = has_proto and (sem_pr_margin > 0.04 or sem_survey_margin > 0.04)
+        pr_neg_conf = _ramp(sem_pr_margin, 0.03, 0.14)
+        survey_neg_conf = _ramp(sem_survey_margin, 0.03, 0.14) if cand.convergence_count < 2 else 0.0
+        sem_neg_conf = max(pr_neg_conf, survey_neg_conf)
 
     # --- 1. Semantic Breakthrough & X Debate Depth (0-20 pts) ---
-    # Strictly gated on positive contrastive margin (`pos_sim - neg_sim > 0`) so PR fluff and
-    # routine surveys earn 0.0 breakthrough points, while genuine breakthroughs smoothly blend
-    # dense semantic depth with X reply/quote-tweet debate polarity.
+    # Pure semantic bonus requires positive contrastive margin (`margin > 0`), while verified
+    # lexical/bottleneck depth tapers smoothly across the uncertainty band `[-0.10, +0.04]`
+    # instead of dropping off a cliff at `0.0` (dry breakthroughs survive to LLM review, while
+    # clear PR/surveys at `margin <= -0.10` or `sem_neg_conf == 1.0` still score 0.0).
     mech_hits = list(dict.fromkeys(m.lower() for m in TECH_MECHANISM_RE.findall(text)))
     bottleneck_depth = 3.0 if len((item.bottleneck_addressed or "").strip()) >= 24 else 0.0
     tech_depth = 1.5 if len((item.specific_tech or "").strip()) >= 12 else 0.0
@@ -770,20 +834,16 @@ def _score_candidate(
         else 0.0
     )
     if has_proto:
-        if sem_breakthrough_margin <= 0.0 or is_neg_dominant:
-            mech_pts = 0.0
-        else:
-            abs_norm = max(0.0, min(1.0, (pos_sim - 0.30) / 0.40))
-            margin_norm = max(0.0, min(1.0, sem_breakthrough_margin / 0.18))
-            sem_pts = 16.0 * margin_norm * (0.55 + 0.45 * abs_norm)
-            lex_scale = min(1.0, sem_breakthrough_margin / 0.08)
-            depth_scale = min(1.0, sem_breakthrough_margin / 0.06)
-            combined_mech = max(sem_pts, 0.55 * sem_pts + 0.45 * (lex_mech_pts * lex_scale))
-            mech_pts = min(20.0, combined_mech + (bottleneck_depth + tech_depth) * depth_scale)
-            if sem_breakthrough_margin >= 0.08 and pos_sim >= 0.42:
-                drivers.append(f"Semantic breakthrough (+{sem_breakthrough_margin:.2f} margin)")
-            elif mech_hits:
-                drivers.append(f"Mechanism/debate: {', '.join(mech_hits[:2])}")
+        abs_norm = _ramp(pos_sim, 0.30, 0.70)
+        margin_norm = _ramp(sem_breakthrough_margin, 0.0, eff_margin_scale)
+        sem_pts = 16.0 * margin_norm * (0.55 + 0.45 * abs_norm) * (1.0 - sem_neg_conf)
+        retention = _ramp(sem_breakthrough_margin, -0.10, 0.04) * (1.0 - sem_neg_conf)
+        combined_mech = max(sem_pts, 0.55 * sem_pts + 0.45 * (lex_mech_pts * retention))
+        mech_pts = min(20.0, combined_mech + (bottleneck_depth + tech_depth) * retention)
+        if sem_breakthrough_margin >= 0.06 and pos_sim >= 0.42:
+            drivers.append(f"Semantic breakthrough (+{sem_breakthrough_margin:.2f} margin)")
+        elif mech_hits and retention > 0.2:
+            drivers.append(f"Mechanism/debate: {', '.join(mech_hits[:2])}")
     else:
         mech_pts = min(20.0, lex_mech_pts + bottleneck_depth + tech_depth)
         if mech_hits:
@@ -791,9 +851,9 @@ def _score_candidate(
 
     # --- 2. Empirical Proof & Copy-Link / DM-Share Density (0-16 pts) ---
     # Hard numeric/unit extraction remains structural (regex excels at `46%` vs `2%`),
-    # while dense semantic proof uses contrastive margin (`proof_sim - neg_sim`) so PR fluff
-    # and routine surveys never harvest free anisotropy points, and verified lexical rigor
-    # is never downgraded on non-PR/non-survey items.
+    # while dense semantic proof uses contrastive margin (`proof_sim - neg_sim`) and smooth
+    # negative dampening so PR/surveys never harvest anisotropy points and verified lexical
+    # rigor is never downgraded on non-PR/non-survey items.
     metrics = list(dict.fromkeys(m.strip() for m in QUANT_BENCHMARK_RE.findall(text)))
     rigor_hits = list(dict.fromkeys(m.lower() for m in EMPIRICAL_RIGOR_RE.findall(text)))
     metric_pts = min(9.0, 5.5 + 2.0 * (len(metrics) - 1)) if metrics else 0.0
@@ -805,25 +865,16 @@ def _score_candidate(
     lex_rigor_pts = min(6.0, 2.0 * len(rigor_hits)) if rigor_hits else 0.0
     if has_proto:
         proof_margin = proof_sim - neg_sim
-        proof_abs = max(0.0, min(1.0, (proof_sim - 0.35) / 0.40))
-        proof_margin_norm = max(0.0, min(1.0, proof_margin / 0.20))
-        sem_proof_pts = 6.0 * proof_margin_norm * (0.55 + 0.45 * proof_abs)
-        if is_neg_dominant:
-            rigor_pts = min(2.0, 0.30 * lex_rigor_pts)
-        else:
-            rigor_pts = min(6.0, max(sem_proof_pts, lex_rigor_pts))
-        artifact_bonus = (
-            2.0
-            if (
-                not metrics
-                and not is_neg_dominant
-                and (
-                    (proof_margin >= 0.06 and sem_breakthrough_margin >= 0.06)
-                    or (len(rigor_hits) >= 3 and bool(OPEN_ARTIFACT_PROOF_RE.search(text)))
-                )
-            )
-            else 0.0
+        proof_abs = _ramp(proof_sim, 0.35, 0.75)
+        proof_margin_norm = _ramp(proof_margin, 0.0, max(0.14, eff_margin_scale))
+        sem_proof_pts = 6.0 * proof_margin_norm * (0.55 + 0.45 * proof_abs) * (1.0 - sem_neg_conf)
+        lex_rigor_eff = lex_rigor_pts * (1.0 - 0.70 * sem_neg_conf)
+        rigor_pts = min(6.0, max(sem_proof_pts, lex_rigor_eff))
+        has_open_artifact = (not metrics) and (
+            (proof_margin >= 0.05 and sem_breakthrough_margin >= 0.05)
+            or (len(rigor_hits) >= 3 and bool(OPEN_ARTIFACT_PROOF_RE.search(text)))
         )
+        artifact_bonus = round(2.0 * (1.0 - sem_neg_conf), 2) if has_open_artifact else 0.0
     else:
         rigor_pts = lex_rigor_pts
         artifact_bonus = (
@@ -841,18 +892,6 @@ def _score_candidate(
     db_conv_pts = round(14.0 * (rel_norm ** 1.35), 2)
 
     # --- 4. Independent Multi-Source / Cross-Bot Convergence (0-11 pts) ---
-    conv_thresh = 0.68 if is_dense else 0.30
-    distinct_sources = {item.source.lower() or item.bot_name}
-    distinct_bots = {item.bot_name}
-    for j, other in enumerate(all_fresh):
-        if j == idx:
-            continue
-        if float(fresh_vs_fresh[idx, j]) >= conv_thresh:
-            distinct_sources.add(other.item.source.lower() or other.item.bot_name)
-            distinct_bots.add(other.item.bot_name)
-    cand.convergence_count = len(distinct_sources)
-    cand.convergence_bots = len(distinct_bots)
-
     if cand.convergence_bots >= 2 or cand.convergence_count >= 3:
         conv_pts = 11.0
         drivers.append(f"{cand.convergence_count}-source convergence (<72h)")
@@ -882,42 +921,42 @@ def _score_candidate(
         drivers.append(asym_label)
 
     # --- 7. Substance-Gated & Context-Aware X Liquidity / Ecosystem Bridge (0-9 pts) ---
+    # Continuous `substance_confidence` eliminates the abrupt -13pt cliff at `-0.06` while
+    # keeping hard caps on explicit PR fluff, zero-evidence items, and clear PR/surveys.
     fluff_hits = PR_FLUFF_RE.findall(text)
     entities, cashtags = _extract_entities_and_cashtags(low)
     has_engineering_metric = any(not m.lstrip().startswith("$") for m in metrics)
     survey_text = f"{item.title} {item.specific_tech}"
     lex_survey_hit = bool(ROUTINE_ACADEMIC_NOISE_RE.search(survey_text))
-    has_semantic_substance = has_proto and sem_breakthrough_margin >= 0.08 and pos_sim >= 0.42
-    is_semantic_pr = has_proto and sem_pr_margin >= 0.06
-    is_semantic_survey = has_proto and cand.convergence_count < 2 and sem_survey_margin >= 0.06
-    is_lex_survey = (
-        cand.convergence_count < 2
-        and lex_survey_hit
-        and (not has_proto or sem_breakthrough_margin < 0.08)
+    lex_survey_weight = (
+        1.0 - _ramp(sem_breakthrough_margin, 0.02, 0.08) if has_proto else 1.0
     )
-    has_tech_substance = (
-        (not fluff_hits)
-        and (not is_semantic_pr)
-        and (not is_semantic_survey)
-        and (not is_lex_survey)
-        and bool(
-            has_semantic_substance
-            or has_engineering_metric
-            or mech_hits
-            or len(rigor_hits) >= 2
-            or (bool(metrics) and bool(rigor_hits))
-        )
+    lex_survey_active = (
+        lex_survey_weight if (cand.convergence_count < 2 and lex_survey_hit) else 0.0
     )
+    has_semantic_substance = has_proto and sem_breakthrough_margin >= 0.06 and pos_sim >= 0.42
+    has_core_evidence = bool(
+        has_semantic_substance
+        or has_engineering_metric
+        or mech_hits
+        or len(rigor_hits) >= 2
+        or (bool(metrics) and bool(rigor_hits))
+    )
+    if fluff_hits or not has_core_evidence:
+        substance_confidence = 0.0
+    else:
+        substance_confidence = round(max(0.0, 1.0 - max(sem_neg_conf, lex_survey_active)), 3)
+
     bridge_pts = 0.0
     if cashtags:
         raw_bridge = min(9.0, 7.0 + 1.0 * (len(cashtags) - 1))
-        bridge_pts = raw_bridge if has_tech_substance else 2.0
-        if has_tech_substance:
+        bridge_pts = round(2.0 + (raw_bridge - 2.0) * substance_confidence, 2)
+        if substance_confidence >= 0.5:
             drivers.append(f"X liquidity: {' '.join(cashtags[:3])}")
     elif entities:
         raw_bridge = min(7.5, 5.5 + 1.0 * (len(entities) - 1))
-        bridge_pts = raw_bridge if has_tech_substance else 1.5
-        if has_tech_substance:
+        bridge_pts = round(1.5 + (raw_bridge - 1.5) * substance_confidence, 2)
+        if substance_confidence >= 0.5:
             drivers.append(f"Flagship ecosystem: {', '.join(e.upper() for e in entities[:2])}")
 
     # --- 8. X-Aligned Freshness Decay (0-11 pts, H = 24h for X's 48h For-You cutoff) ---
@@ -960,30 +999,19 @@ def _score_candidate(
                 cand.adjacent_trend_label = best_trend.label[:90]
                 drivers.append("Adjacent to active external wave")
 
-    # --- 10. Hybrid Semantic + Lexical PR-Fluff Guard (up to -22) & Survey Dampener (-12) ---
+    # --- 10. Smooth Hybrid Semantic + Lexical PR-Fluff Guard (up to -22) & Survey Dampener (-12) ---
     lex_fluff_pen = min(22.0, 14.0 * len(fluff_hits)) if fluff_hits else 0.0
-    sem_fluff_pen = (
-        min(18.0, round(100.0 * (sem_pr_margin - 0.04), 2))
-        if (has_proto and sem_pr_margin > 0.04)
-        else 0.0
-    )
-    fluff_penalty = min(22.0, max(lex_fluff_pen, sem_fluff_pen))
-    if not has_tech_substance:
-        fluff_penalty = min(22.0, fluff_penalty + 8.0)
+    sem_fluff_pen = round(18.0 * _ramp(sem_pr_margin, 0.03, 0.21), 2) if has_proto else 0.0
+    no_substance_surcharge = round(8.0 * (1.0 - substance_confidence), 2)
+    fluff_penalty = min(22.0, max(lex_fluff_pen, sem_fluff_pen) + no_substance_surcharge)
 
     survey_penalty = 0.0
     if cand.convergence_count < 2:
-        if has_proto:
-            sem_survey_pen = (
-                min(12.0, round(75.0 * (sem_survey_margin - 0.04), 2))
-                if sem_survey_margin > 0.04
-                else 0.0
-            )
-            # Shield genuine breakthroughs whose title happens to say e.g. "Revisiting ..."
-            lex_survey_pen = 12.0 if (lex_survey_hit and sem_breakthrough_margin < 0.08) else 0.0
-            survey_penalty = max(sem_survey_pen, lex_survey_pen)
-        else:
-            survey_penalty = 12.0 if lex_survey_hit else 0.0
+        sem_survey_pen = (
+            round(12.0 * _ramp(sem_survey_margin, 0.03, 0.19), 2) if has_proto else 0.0
+        )
+        lex_survey_pen = round(12.0 * lex_survey_active, 2)
+        survey_penalty = max(sem_survey_pen, lex_survey_pen)
 
     raw_total = max(
         0.0,
@@ -1270,6 +1298,7 @@ def select_previral_standalone_picks(
         fresh_candidates=fresh_candidates,
         embedding_engine=embedding_engine,
     )
+    margin_scale = _compute_semantic_margin_scale(proto_score_rows)
 
     orig_indices = {c.item.composite_id: i for i, c in enumerate(fresh_candidates)}
     for idx, cand in enumerate(fresh_candidates):
@@ -1283,6 +1312,7 @@ def select_previral_standalone_picks(
             external_trends=external_trends,
             is_dense=is_dense,
             proto_scores=proto_score_rows[idx] if proto_score_rows is not None else None,
+            margin_scale=margin_scale,
         )
 
     # Topic-level cooldown suppression against recently surfaced picks (unless convergence grew)
@@ -1359,6 +1389,7 @@ def select_previral_standalone_picks(
             "age_hours": c.age_hours,
             "quant_previral_score": c.quant_score,
             "cohort_z_score": c.cohort_z_score,
+            "semantic_breakthrough_margin": c.semantic_breakthrough_margin,
             "convergence_count": c.convergence_count,
             "corpus_novelty_pct": int(round(c.corpus_novelty * 100)),
             "target_cashtags": c.cashtags,
