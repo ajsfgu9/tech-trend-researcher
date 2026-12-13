@@ -1,4 +1,5 @@
 """External trend detection using dependence-discounted Empirical-Bayes Noisy-OR confidence,
+3-layer causal propagation scoring (L1 Artifact -> L2 Builder/Social -> L3 Media Consensus),
 platform-normalized velocity, exact artifact linking (canonical URL / arXiv ID), and
 Average-Linkage Agglomerative Clustering (UPGMA).
 
@@ -6,15 +7,17 @@ Key guarantees:
 - Operates STRICTLY on external signals (never on upstream bot DB rows).
 - Computes real age-normalized engagement rates, within-platform percentile ranks,
   median-normalized intensity and acceleration (so lower-volume specialist platforms
-  like HF Daily Papers and Lobste.rs compete fairly against HN/GitHub), and real
-  snapshot-to-snapshot engagement deltas from `StateStore`.
+  like HF Daily Papers, HF Trending Models, Mastodon, and Lobste.rs compete fairly
+  against HN/GitHub), and real snapshot-to-snapshot engagement deltas from `StateStore`.
 - Collapses same-platform duplicate artifacts/titles before computing platform sample
   sizes, medians, and Empirical-Bayes priors so reposts cannot skew platform baselines.
 - Links external signals that reference the exact same canonical URL or arXiv paper ID
-  (across `arxiv.org` and `huggingface.co/papers`) at similarity `1.0` before UPGMA
-  clustering so cross-platform corroboration is never missed due to paraphrased titles.
+  (across `arxiv.org` and `huggingface.co/papers`, and case-insensitively on `github.com`
+  / `huggingface.co`) at similarity `1.0` before UPGMA clustering so cross-platform
+  corroboration is never missed due to paraphrased titles.
 - Applies dependence-discounted Empirical-Bayes Noisy-OR evidence confidence:
-      C = 1 - prod((1 - c_i) ** w_i),   N_eff = sum(w_i),   P_eff = sum_p max_{i in p} w_i
+      C = 1 - prod((1 - c_i) ** w_i),   N_eff = sum(w_i),
+      P_eff = sum_p max_{i in p} w_i,   L_eff = sum_L max_{i in L} w_i
   where `w_i` accounts for correlated/non-independent evidence BEFORE aggregation:
   - Same-platform duplicate URLs, arXiv variants (`/abs/` vs `/pdf/`), identical titles,
     or near-verbatim syndicated reposts collapse at `w_i = 0.0` (only strongest copy counts).
@@ -24,6 +27,9 @@ Key guarantees:
     discount (`w_i = 0.35 / k`).
   - Distinct stories from the same single-publisher domain receive `w_i = 0.50 / k`.
   - Genuinely independent reports retain full `w_i = 1.0`.
+- Rewards cross-layer causal propagation (`L1` Artifact Ignition -> `L2` Builder/Social
+  -> `L3` Media Consensus) smoothly via `L_eff` and tags each cluster with `causal_layers`
+  and `propagation_stage`.
 - Computes z-scores ONLY when `StateStore` has >= 10 real historical snapshots
   for that platform (no fabricated history arrays).
 - Clusters related signals via order-independent Average-Linkage Agglomerative
@@ -45,7 +51,7 @@ from urllib.parse import urlsplit
 import numpy as np
 
 from src.external_collectors import canonicalize_url
-from src.models import ExternalSignal, ExternalTrendCluster
+from src.models import ExternalSignal, ExternalTrendCluster, get_platform_causal_layer
 from src.similarity import (
     EmbeddingEngine,
     compute_tfidf_sparse,
@@ -75,14 +81,22 @@ _MULTI_TENANT_HOSTS = frozenset(
         "reddit.com",
         "old.reddit.com",
         "bsky.app",
+        "bsky.social",
         "x.com",
         "twitter.com",
         "medium.com",
         "substack.com",
         "youtube.com",
         "youtu.be",
+        "techmeme.com",
+        "hachyderm.io",
+        "sigmoid.social",
+        "fosstodon.org",
+        "mastodon.social",
     }
 )
+
+_CASE_INSENSITIVE_PATH_HOSTS = frozenset({"github.com", "huggingface.co"})
 
 
 def _parse_iso(ts: str) -> datetime:
@@ -115,7 +129,7 @@ def _extract_arxiv_id(url: str) -> str:
 
 def _artifact_key(url: str) -> str:
     """Canonical underlying artifact key collapsing arXiv URL variants, http/https/www mirrors,
-    and trailing `/index.html` pages."""
+    trailing `/index.html` pages, and case variants on GitHub/Hugging Face paths."""
     aid = _extract_arxiv_id(url)
     if aid:
         return f"arxiv:{aid}"
@@ -128,6 +142,8 @@ def _artifact_key(url: str) -> str:
         return ""
     raw_path = _INDEX_SUFFIX_RE.sub("", parsed.path or "")
     path = raw_path.rstrip("/") or "/"
+    if host in _CASE_INSENSITIVE_PATH_HOSTS:
+        path = path.lower()
     query = f"?{parsed.query}" if parsed.query else ""
     return f"url:{host}{path}{query}"
 
@@ -152,6 +168,22 @@ def _publisher_origin_key(url: str) -> str:
         parts = [p for p in parsed.path.split("/") if p]
         return f"github.com/{parts[0].lower()}" if parts else ""
     return host
+
+
+def _classify_propagation_stage(layers: list[str]) -> str:
+    """Classify a cluster's lifecycle stage from its active causal layers (`L1`/`L2`/`L3`)."""
+    lset = set(layers)
+    if len(lset) >= 3 or ("L1" in lset and "L3" in lset):
+        return "full_propagation"
+    if "L1" in lset and "L2" in lset:
+        return "builder_wave"
+    if "L2" in lset and "L3" in lset:
+        return "narrative_wave"
+    if "L1" in lset:
+        return "artifact_spark"
+    if "L3" in lset:
+        return "media_consensus"
+    return "builder_debate"
 
 
 def _deduplicate_platform_signals(
@@ -229,12 +261,13 @@ def _compute_cluster_evidence_confidence(
     signal_credibility: dict[str, float],
     raw_sim_matrix: np.ndarray,
     is_dense: bool,
-) -> tuple[float, float, float]:
+) -> tuple[float, float, float, float]:
     """Compute dependence-discounted Noisy-OR confidence C, effective sample size N_eff,
-    and effective cross-platform count P_eff.
+    effective cross-platform count P_eff, and effective causal layer count L_eff.
 
     Formulation:
-        C = 1 - prod((1 - c_i) ** w_i),    N_eff = sum(w_i),    P_eff = sum_p max_{i in p} w_i
+        C = 1 - prod((1 - c_i) ** w_i),   N_eff = sum(w_i),
+        P_eff = sum_p max_{i in p} w_i,   L_eff = sum_L max_{i in L} w_i
     Signals are ordered descending by credibility `c_i` so the strongest observation of any
     duplicated, syndicated, or cross-posted artifact anchors at `w = 1.0`:
     - Same-platform exact artifact, identical normalized title, or near-verbatim text duplicate
@@ -247,7 +280,7 @@ def _compute_cluster_evidence_confidence(
     - Truly independent evidence: `w_i = 1.0`.
     """
     if not member_indices:
-        return 0.0, 0.0, 0.0
+        return 0.0, 0.0, 0.0, 0.0
 
     ordered_indices = sorted(
         member_indices,
@@ -267,6 +300,7 @@ def _compute_cluster_evidence_confidence(
     title_counts: Counter[str] = Counter()
     origin_counts: Counter[str] = Counter()
     platform_max_weight: dict[str, float] = {}
+    layer_max_weight: dict[str, float] = {}
 
     miss_prob = 1.0
     eff_evidence_count = 0.0
@@ -275,6 +309,7 @@ def _compute_cluster_evidence_confidence(
         sig = signals[idx]
         c_i = max(0.0, min(0.99, float(signal_credibility.get(sig.signal_id, 0.5))))
         plat = (sig.platform or "").strip().lower()
+        layer = get_platform_causal_layer(plat)
         art = _artifact_key(sig.url)
         tkey = _normalize_title_key(sig.title)
         orig = _publisher_origin_key(sig.url)
@@ -314,6 +349,8 @@ def _compute_cluster_evidence_confidence(
             eff_evidence_count += w_i
             if w_i > platform_max_weight.get(plat, 0.0):
                 platform_max_weight[plat] = w_i
+            if w_i > layer_max_weight.get(layer, 0.0):
+                layer_max_weight[layer] = w_i
             counted_indices.append(idx)
             if art:
                 seen_platform_artifacts.add((plat, art))
@@ -326,7 +363,8 @@ def _compute_cluster_evidence_confidence(
 
     evidence_conf = max(0.0, min(1.0, 1.0 - miss_prob))
     eff_platform_count = max(1.0, sum(platform_max_weight.values())) if eff_evidence_count > 0.0 else 0.0
-    return evidence_conf, eff_evidence_count, eff_platform_count
+    eff_layer_count = max(1.0, sum(layer_max_weight.values())) if eff_evidence_count > 0.0 else 0.0
+    return evidence_conf, eff_evidence_count, eff_platform_count, eff_layer_count
 
 
 def _agglomerative_average_linkage(
@@ -436,7 +474,8 @@ def detect_external_trends(
     top_n: int | None = 12,
 ) -> list[ExternalTrendCluster]:
     """Enrich external signals with platform-normalized velocity & dependence-discounted
-    Empirical-Bayes confidence, link exact artifacts, cluster via UPGMA, and rank."""
+    Empirical-Bayes confidence, link exact artifacts, cluster via UPGMA, score cross-layer
+    causal propagation (L1/L2/L3), and rank."""
     if not signals:
         return []
 
@@ -514,7 +553,7 @@ def detect_external_trends(
     clusters: list[ExternalTrendCluster] = []
     for members in cluster_indices:
         member_sigs = [signals[i] for i in members]
-        # Rank cluster members by platform-normalized standing so a #1 HF paper or Lobste.rs
+        # Rank cluster members by platform-normalized standing so a #1 HF model/paper or Lobste.rs
         # thread leads the cluster rather than being overwritten by a mediocre HN thread.
         member_sigs.sort(
             key=lambda s: (
@@ -527,6 +566,8 @@ def detect_external_trends(
         )
         lead = member_sigs[0]
         platforms = sorted({s.platform for s in member_sigs})
+        causal_layers = sorted({get_platform_causal_layer(p) for p in platforms})
+        prop_stage = _classify_propagation_stage(causal_layers)
 
         total_eng = sum(s.engagement_total for s in member_sigs)
         max_rate = max(s.engagement_rate_per_hour for s in member_sigs)
@@ -536,8 +577,13 @@ def detect_external_trends(
         avg_z = (sum(z_scores) / len(z_scores)) if z_scores else None
 
         # Dependence-discounted Noisy-OR evidence confidence, effective sample size (N_eff),
-        # and effective independent platform breadth (P_eff).
-        evidence_conf, eff_evidence_count, eff_platform_count = _compute_cluster_evidence_confidence(
+        # effective independent platform breadth (P_eff), and causal layer breadth (L_eff).
+        (
+            evidence_conf,
+            eff_evidence_count,
+            eff_platform_count,
+            eff_layer_count,
+        ) = _compute_cluster_evidence_confidence(
             member_indices=members,
             signals=signals,
             signal_credibility=signal_credibility,
@@ -556,9 +602,9 @@ def detect_external_trends(
             reverse=True,
         )[:8]
 
-        # Transparent, scale-invariant, dependence-calibrated 0-100 ranking score:
+        # Transparent, scale-invariant, dependence- & propagation-calibrated 0-100 ranking score:
         # 1. Platform-normalized engagement velocity (percentile rank + median-normalized intensity)
-        # 2. Dependence-discounted cross-platform corroboration bonus (uses P_eff, not raw platform count)
+        # 2. Dependence-discounted cross-platform + cross-layer propagation bonus (P_eff + L_eff)
         # 3. Effective independent evidence volume bonus (uses N_eff, not raw duplicate count)
         # 4. Median-normalized snapshot acceleration + historical baseline z-score bonus
         # 5. Dependence-discounted Empirical-Bayes shrinkage: raw_score * (0.25 + 0.75 * C)
@@ -575,7 +621,11 @@ def detect_external_trends(
                 best_vel_pts = pts
         velocity_pts = min(45.0, best_vel_pts)
 
-        platform_pts = min(25.0, 12.5 * max(0.0, eff_platform_count - 1.0))
+        platform_pts = min(
+            25.0,
+            10.0 * max(0.0, eff_platform_count - 1.0)
+            + 6.0 * max(0.0, eff_layer_count - 1.0),
+        )
         volume_pts = min(15.0, 5.0 * math.log1p(max(1.0, eff_evidence_count)))
 
         accel_pts = 0.0
@@ -596,7 +646,7 @@ def detect_external_trends(
         # Compute L2-normalized centroid from member dense vectors for zero-cost Track 2A reuse
         centroid_vec: list[float] | None = None
         centroid_backend = ""
-        if dense_mat is not None and dense_mat.shape[0] == len(signals):
+        if is_dense and dense_mat is not None:
             mean_vec = np.mean(dense_mat[members], axis=0).astype(np.float32)
             norm = float(np.linalg.norm(mean_vec))
             if norm > 0.0:
@@ -618,6 +668,8 @@ def detect_external_trends(
                 has_historical_baseline=bool(z_scores),
                 evidence_confidence=round(evidence_conf, 3),
                 effective_evidence_count=round(eff_evidence_count, 2),
+                causal_layers=causal_layers,
+                propagation_stage=prop_stage,
                 trend_score=trend_score,
                 top_terms=top_terms,
                 similarity_backend=backend,
@@ -630,6 +682,7 @@ def detect_external_trends(
         key=lambda c: (
             c.trend_score,
             c.evidence_confidence,
+            len(c.causal_layers),
             len(c.platforms),
             max((platform_pct.get(s.signal_id, 0.5) for s in c.signals), default=0.0),
             c.avg_velocity_z if c.avg_velocity_z is not None else -1e9,

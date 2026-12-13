@@ -78,6 +78,8 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
     else:
         for idx, tr in enumerate(out1[:8], start=1):
             platforms = ", ".join(tr.get("platforms", []))
+            layers = "+".join(tr.get("causal_layers") or [])
+            layer_part = f" | <code>{_esc(layers)}</code>" if layers else ""
             analysis = tr.get("llm_analysis") or {}
             summary = _truncate(str(analysis.get("summary") or ""), 120)
             lead_url = ""
@@ -100,7 +102,7 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
             )
             lines.append(
                 f"<b>{idx:02d}. {title_html}</b>\n"
-                f"• Score: <code>{tr.get('trend_score', 0):.1f}</code>{conf_part} | "
+                f"• Score: <code>{tr.get('trend_score', 0):.1f}</code>{conf_part}{layer_part} | "
                 f"Rate: <code>{tr.get('max_engagement_rate_per_hour', 0):.1f}/hr</code>{z_part} | "
                 f"<code>{_esc(platforms)}</code> ({tr.get('signal_count', 0)})"
             )
