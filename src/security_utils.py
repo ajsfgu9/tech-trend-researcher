@@ -45,6 +45,7 @@ _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SUBREDDIT_RE = re.compile(r"^[A-Za-z0-9_]{2,24}$")
 _CASHTAG_RE = re.compile(r"^\$[A-Z0-9][A-Z0-9._-]{0,9}$")
+_TICKER_SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.-]{0,9}$")
 _DOMAIN_HOST_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
@@ -190,6 +191,14 @@ def validate_subreddit_name(raw_name: str | None) -> str | None:
     """Validate a subreddit name strictly against `[A-Za-z0-9_]{2,24}` to block URL path injection."""
     cleaned = str(raw_name or "").strip().removeprefix("r/").removeprefix("/r/").strip()
     if not cleaned or not _SUBREDDIT_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def validate_ticker_symbol(raw_symbol: str | None) -> str | None:
+    """Validate an equity ticker symbol strictly against `[A-Z0-9][A-Z0-9.-]{0,9}`."""
+    cleaned = str(raw_symbol or "").strip().upper().lstrip("$")
+    if not cleaned or ".." in cleaned or not _TICKER_SYMBOL_RE.fullmatch(cleaned):
         return None
     return cleaned
 

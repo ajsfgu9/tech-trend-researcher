@@ -135,7 +135,6 @@ def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors() -> N
     assert any("FP4-Roofline-Explorer" in t for t in titles)
     assert not any("LowTraction-GGUF" in t for t in titles)
     assert all(s.platform == "hf_trending_models" for s in sigs)
-    # Confirm explicit expand[]=trendingScore parameter is sent to Hugging Face Hub API
     assert ("expand[]", "trendingScore") in seen_params[0][1]
 
 
@@ -203,7 +202,6 @@ def test_github_core_releases_filters_ci_tags_prereleases_and_stops_on_rate_limi
     assert len(sigs) == 1
     assert sigs[0].platform == "github_releases"
     assert "v0.36.0" in sigs[0].title
-    # Invalid slug skipped; loop stopped immediately after 403 rate limit (never hit pytorch)
     assert len(called_urls) == 2
     assert not any("pytorch" in u for u in called_urls)
 
@@ -306,8 +304,8 @@ def test_mastodon_trending_links_aggregates_instances_and_rejects_ssrf_hosts() -
     assert len(sigs) == 1
     assert sigs[0].platform == "mastodon"
     assert sigs[0].url == "https://arxiv.org/abs/2612.22222"
-    assert sigs[0].score == 28.0  # 14 + 14 aggregated across both instances
-    assert sigs[0].shares == 38.0  # 19 + 19 aggregated
+    assert sigs[0].score == 28.0
+    assert sigs[0].shares == 38.0
 
 
 def test_techmeme_clusters_extracts_lead_url_reaction_count_and_blocks_xxe() -> None:
@@ -335,7 +333,7 @@ def test_techmeme_clusters_extracts_lead_url_reaction_count_and_blocks_xxe() -> 
     assert len(sigs) == 1
     assert sigs[0].platform == "techmeme"
     assert sigs[0].url == "https://semiengineering.com/cowos-l-warpage"
-    assert sigs[0].shares == 2.0  # TrendForce + ServeTheHome (ignoring techmeme.com internal link)
+    assert sigs[0].shares == 2.0
 
     class XXESession:
         def get(self, url: str, timeout: int = 15) -> _DummyResponse:
@@ -367,7 +365,6 @@ def test_causal_layer_propagation_scoring_case_insensitive_artifacts_and_telegra
     now_iso = now.isoformat()
     pub_iso = (now - timedelta(hours=2)).isoformat()
 
-    # Same-layer (L2 + L2)
     same_layer = detect_external_trends(
         signals=[
             ExternalSignal(
@@ -386,7 +383,6 @@ def test_causal_layer_propagation_scoring_case_insensitive_artifacts_and_telegra
         top_n=5,
     )[0]
 
-    # Cross-layer (L1 + L2)
     cross_layer = detect_external_trends(
         signals=[
             ExternalSignal(
@@ -406,7 +402,6 @@ def test_causal_layer_propagation_scoring_case_insensitive_artifacts_and_telegra
         top_n=5,
     )[0]
 
-    # Full 3-layer propagation (L1 + L2 + L3)
     full_prop = detect_external_trends(
         signals=[
             ExternalSignal(
@@ -441,7 +436,6 @@ def test_causal_layer_propagation_scoring_case_insensitive_artifacts_and_telegra
     assert full_prop.propagation_stage == "full_propagation"
     assert full_prop.trend_score > cross_layer.trend_score > same_layer.trend_score
 
-    # Verify Telegram HTML renders the compact layer badge cleanly
     rendered = format_telegram_report_html(
         {
             "generated_at_utc": now_iso,
@@ -482,7 +476,6 @@ def test_track2a_origin_accounting_for_phase1_platforms_and_retired_reddit_defau
     assert _infer_db_origin_platform(gh_rel_item) == "github_releases"
     assert _infer_db_origin_platform(hf_model_item) == "hf_trending_models"
 
-    # Single-platform github_releases echo is tagged self_echo rather than cross_source
     gh_cluster = ExternalTrendCluster(
         cluster_id="ext_gh_rel",
         label="vllm-project/vllm release v0.36.0",
@@ -511,7 +504,6 @@ def test_track2a_origin_accounting_for_phase1_platforms_and_retired_reddit_defau
     assert res["matched_count"] == 1
     assert res["matched_database_items"][0]["corroboration_type"] == "self_echo"
 
-    # Reddit collector stays disabled by default even if legacy env keys exist
     for flag in (
         "ENABLE_HF_TRENDING_MODELS_COLLECTOR",
         "ENABLE_HF_PAPERS_COLLECTOR",
@@ -522,6 +514,8 @@ def test_track2a_origin_accounting_for_phase1_platforms_and_retired_reddit_defau
         "ENABLE_BLUESKY_PUBLIC_COLLECTOR",
         "ENABLE_MASTODON_COLLECTOR",
         "ENABLE_TECHMEME_COLLECTOR",
+        "ENABLE_MARKET_ANOMALY_COLLECTOR",
+        "ENABLE_POLYMARKET_COLLECTOR",
     ):
         monkeypatch.setenv(flag, "false")
     monkeypatch.delenv("ENABLE_REDDIT_COLLECTOR", raising=False)

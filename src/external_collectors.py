@@ -1,4 +1,4 @@
-"""Strictly external live developer, research, social, and media trend collectors.
+"""Strictly external live developer, research, social, media, and market trend collectors.
 
 3-Layer Causal Propagation Architecture (Zero Circular Leakage, $0 Core Stack):
 - L1 (Artifact Ignition):
@@ -12,16 +12,11 @@
   * Bluesky Public AppView Feeds (`public.api.bsky.app`, zero-auth curated AI/tech/science feeds,
     plus optional authenticated PDS search when credentials are configured)
   * Mastodon Tech Instances (`hachyderm.io`, `sigmoid.social`, `fosstodon.org` `/api/v1/trends/links`)
-- L3 (Media & Consensus):
+- L3 (Media, Market & Real-Money Shocks):
   * Techmeme Frontpage Clusters (`techmeme.com/feed.xml` with clustered coverage reaction counts)
+  * Bellwether Market Ticker Anomalies (`src/market_catalysts.py` via Yahoo Finance public v8 chart JSON)
+  * Polymarket Tech/AI Odds Shocks (`src/market_catalysts.py` via public Gamma API)
   * Optional X API v2 (`X_BEARER_TOKEN`) and retired Reddit OAuth (disabled by default)
-
-Design guarantees:
-- Never mixes upstream bot SQLite items into external trend discovery.
-- Every collector queries time-bounded, velocity-relevant live endpoints.
-- Non-200 HTTP errors are logged explicitly and surfaced in `CollectorStatus` (with secrets redacted).
-- Validates URL schemes, instance hosts, GitHub slugs, and AT-URIs before issuing requests.
-- Filters automated GitHub CI/nightly/RC tags and non-technical HN monthly job/hiring meta-threads.
 """
 
 from __future__ import annotations
@@ -41,7 +36,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 
 from src.http_client import build_http_session
-from src.models import CollectorStatus, ExternalSignal
+from src.models import CollectorStatus, ExternalSignal, MarketCatalyst
 from src.security_utils import (
     is_safe_http_url,
     redact_secrets,
@@ -62,9 +57,6 @@ TRACKING_PARAMS = {
 _UNSAFE_URL_SCHEMES = frozenset({"javascript", "data", "vbscript", "file", "blob"})
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
-# Single-term domain queries for Algolia HN `search_by_date` (Algolia HN query
-# does not support boolean OR syntax, so each query is a concise single term).
-# Covers AI hardware/packaging/memory/photonics, AI software/kernels, and frontier deep-tech.
 DEFAULT_HN_DOMAIN_QUERIES: tuple[str, ...] = (
     "nvidia",
     "tsmc",
@@ -80,8 +72,6 @@ DEFAULT_HN_DOMAIN_QUERIES: tuple[str, ...] = (
     "biotech",
 )
 
-# Flagship open-source AI, kernel, compiler, serving, and quantum infrastructure repos
-# tracked for milestone releases (prevents `created:>14d` novelty-only bias).
 DEFAULT_GITHUB_CORE_REPOS: tuple[str, ...] = (
     "vllm-project/vllm",
     "sgl-project/sglang",
@@ -97,28 +87,23 @@ DEFAULT_GITHUB_CORE_REPOS: tuple[str, ...] = (
     "ROCm/ROCm",
 )
 
-# Public Mastodon tech/ML/systems instances exposing `/api/v1/trends/links` with zero auth
 DEFAULT_MASTODON_INSTANCES: tuple[str, ...] = (
     "hachyderm.io",
     "sigmoid.social",
     "fosstodon.org",
 )
 
-# Default search terms used to auto-discover live Bluesky public feeds on `public.api.bsky.app`
-# when `BLUESKY_PUBLIC_FEEDS` is left blank.
 DEFAULT_BLUESKY_FEED_QUERIES: tuple[str, ...] = (
     "ai",
     "tech",
     "science",
 )
 
-# Strictly excludes recurring non-technical HN job/hiring meta-threads without banning Show HN.
 _HN_HIRING_META_RE = re.compile(
     r"^(?:ask\s+hn\s*[:\-–—]?\s*(?:who\s+is\s+hiring|who\s+wants\s+to\s+be\s+hired|freelancer\??)|.+\bis\s+hiring\s*\()",
     re.IGNORECASE,
 )
 
-# Excludes automated CI/nightly/commit-counter/RC tags on GitHub Core Releases
 _AUTO_RELEASE_TAG_RE = re.compile(
     r"^(?:"
     r"(?:ciflow|viable|trunk|nightly|canary|snapshot|dev|ci|auto|test)(?:[/._-]|$)"
@@ -131,8 +116,6 @@ _AUTO_RELEASE_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Identifies routine repackaged quant mirrors on HF Trending Models so low-traction mirrors
-# don't crowd out original open-weight model drops (high-traction quants still pass).
 _HF_QUANT_MIRROR_RE = re.compile(
     r"(?:^|/)(?:bartowski|unsloth|lmstudio-community|mradermacher|thebloke)/|(?:-|_)(?:gguf|awq|exl2|gptq|mlx)(?:$|[-_])",
     re.IGNORECASE,
@@ -220,13 +203,6 @@ def _make_signal_id(platform: str, canonical_url: str) -> str:
 
 
 def _extract_bluesky_post_url(post: dict[str, Any]) -> tuple[str, str]:
-    """Return `(canonical_url, embed_title)` for a Bluesky post.
-
-    Prefers an embedded external article/paper/repo URL when present so exact artifact
-    linking merges Bluesky posts with HN, HF Papers, GitHub, Mastodon, and Techmeme;
-    falls back to a safe `https://bsky.app/profile/{handle}/post/{rkey}` web permalink
-    (never emitting raw `at://` URIs that fail HTTP link validation).
-    """
     embed = post.get("embed") if isinstance(post.get("embed"), dict) else {}
     ext = embed.get("external") if isinstance(embed.get("external"), dict) else None
     if ext is None and isinstance(embed.get("media"), dict):
@@ -337,7 +313,6 @@ def collect_hacker_news(
         log.warning("HN Algolia collector exception: %s", safe_exc)
         return [], CollectorStatus("hacker_news", True, "error", 0, safe_exc)
 
-    # Domain-targeted single-term queries capture emerging vertical stories before frontpage saturation
     clean_queries = [q.strip() for q in (domain_queries or []) if q and q.strip()]
     for term in clean_queries:
         try:
@@ -366,7 +341,6 @@ def collect_hacker_news(
     general_signals.sort(key=vel_key, reverse=True)
     domain_signals.sort(key=vel_key, reverse=True)
 
-    # Reserve slots for domain-targeted stories so general HN frontpage items cannot crowd them out
     if domain_signals:
         domain_budget = min(len(domain_signals), max(10, max_items // 2))
         general_budget = max(0, max_items - domain_budget)
@@ -403,7 +377,6 @@ def collect_github_velocity(
     if github_token:
         headers["Authorization"] = f"Bearer {github_token}"
 
-    # Each query stays strictly within GitHub Search API's 5-operator boolean limit
     queries = (
         f"created:>{created_after} stars:>={min_stars} (llm OR inference OR cuda OR triton OR kernel OR agent)",
         f"created:>{created_after} stars:>={min_stars} (semiconductor OR riscv OR robotics OR quantum OR biotech OR photonics)",
@@ -488,12 +461,7 @@ def collect_github_core_releases(
     max_items: int = 25,
     github_token: str = "",
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Fetch recent milestone releases from flagship AI/compute/systems/quantum repos (Layer L1).
-
-    Fixes `created:>14d` novelty-only bias by surfacing major releases on established
-    infrastructure (vLLM, SGLang, PyTorch, Triton, TensorRT-LLM, etc.) while filtering
-    drafts, prereleases, and automated CI/nightly/commit-counter tags.
-    """
+    """Fetch recent milestone releases from flagship AI/compute/systems/quantum repos (Layer L1)."""
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     cutoff = now - timedelta(days=max(1, int(lookback_days)))
@@ -617,18 +585,13 @@ def collect_hf_trending_models(
     min_trending_score: float = 1.0,
     min_likes: int = 5,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Fetch live trending open-weight models (and optionally Spaces) from Hugging Face Hub API (Layer L1).
-
-    Uses the public unauthenticated `/api/models?sort=trendingScore` JSON endpoint with explicit
-    `expand[]` fields so open-weight drops & benchmark demos are captured hours before HN pickup.
-    """
+    """Fetch live trending open-weight models (and optionally Spaces) from Hugging Face Hub API (Layer L1)."""
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     signals: list[ExternalSignal] = []
     seen_urls: set[str] = set()
     errors: list[str] = []
 
-    # 1. Trending Models
     try:
         fetch_limit = min(100, max(20, int(max_models) * 2))
         params: list[tuple[str, str]] = [
@@ -664,7 +627,6 @@ def collect_hf_trending_models(
                 downloads = float(entry.get("downloads") or 0.0)
                 if trending_score < min_trending_score and likes < min_likes:
                     continue
-                # Suppress low-traction repackaged GGUF/quant mirrors while preserving viral quant waves
                 if _HF_QUANT_MIRROR_RE.search(repo_id) and trending_score < 10.0 and likes < 40.0:
                     continue
 
@@ -733,7 +695,6 @@ def collect_hf_trending_models(
         log.warning("HF Trending Models collector exception: %s", safe_exc)
         errors.append(safe_exc)
 
-    # 2. Optional Trending Spaces (live demos/benchmarks)
     if include_spaces and max_spaces > 0:
         try:
             sp_params: list[tuple[str, str]] = [
@@ -939,13 +900,7 @@ def collect_bluesky_public_feeds(
     min_engagement: float = 10.0,
     max_items: int = 30,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Zero-auth Bluesky public AppView collector (`public.api.bsky.app`, Layer L2).
-
-    Reads configured `BLUESKY_PUBLIC_FEEDS` AT-URIs or auto-discovers top public AI/tech/science
-    feeds via `app.bsky.unspecced.getPopularFeedGenerators`, then fetches posts via
-    `app.bsky.feed.getFeed`. Extracts embedded external article/paper/repo URLs when present so
-    exact artifact linking joins Bluesky with HN, HF Papers, GitHub, Mastodon, and Techmeme.
-    """
+    """Zero-auth Bluesky public AppView collector (`public.api.bsky.app`, Layer L2)."""
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     cutoff = now - timedelta(hours=max(1, int(lookback_hours)))
@@ -1173,11 +1128,7 @@ def collect_mastodon_trending_links(
     min_accounts: int = 3,
     max_items: int = 30,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Fetch trending external links across curated tech/AI Mastodon instances (zero auth, Layer L2).
-
-    Queries `/api/v1/trends/links` on validated public instances (default: `hachyderm.io`,
-    `sigmoid.social`, `fosstodon.org`) and aggregates cross-instance share counts for identical URLs.
-    """
+    """Fetch trending external links across curated tech/AI Mastodon instances (zero auth, Layer L2)."""
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     cutoff = now - timedelta(hours=max(1, int(lookback_hours)))
@@ -1307,12 +1258,7 @@ def collect_techmeme_clusters(
     lookback_hours: int = 48,
     max_items: int = 30,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Fetch live Techmeme frontpage story clusters via public RSS XML (zero auth, Layer L3).
-
-    Techmeme's clustered link count inside each RSS item description is a reliable $0 proxy
-    for real-time tech-media & Tech Twitter consensus velocity. Extracts the lead external
-    article URL so exact artifact linking joins Techmeme with HN, Bluesky, and Mastodon.
-    """
+    """Fetch live Techmeme frontpage story clusters via public RSS XML (zero auth, Layer L3)."""
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     cutoff = now - timedelta(hours=max(1, int(lookback_hours)))
@@ -1559,15 +1505,20 @@ def collect_x_api_v2(
 def collect_all_external_signals(
     lookback_hours: int = 48,
     session: requests.Session | None = None,
+    catalysts_out: list[MarketCatalyst] | None = None,
 ) -> tuple[list[ExternalSignal], list[CollectorStatus]]:
-    """Run all enabled external trend collectors (L1/L2/L3) and return deduplicated signals + status."""
+    """Run all enabled external trend collectors (L1/L2/L3) and return deduplicated signals + status.
+
+    When `catalysts_out` is provided, appends structured L3 `MarketCatalyst` objects collected
+    during the same HTTP pass so Track 2A reverse entity retrieval needs zero extra API calls.
+    """
     http = session or build_http_session()
     all_signals: list[ExternalSignal] = []
     statuses: list[CollectorStatus] = []
 
     github_token = os.getenv("GITHUB_TOKEN", "").strip()
 
-    # --- Layer L1: Artifact Ignition (HF Trending Models/Spaces, HF Papers, GitHub Velocity & Core Releases) ---
+    # --- Layer L1: Artifact Ignition ---
     if _env_bool("ENABLE_HF_TRENDING_MODELS_COLLECTOR", True):
         sigs, st = collect_hf_trending_models(
             session=http,
@@ -1624,7 +1575,7 @@ def collect_all_external_signals(
     else:
         statuses.append(CollectorStatus("github_releases", False, "disabled"))
 
-    # --- Layer L2: Builder & Curated Social (HN, Lobste.rs, Bluesky Public/Auth, Mastodon) ---
+    # --- Layer L2: Builder & Curated Social ---
     if _env_bool("ENABLE_HN_COLLECTOR", True):
         raw_hn_domain = os.getenv("HN_DOMAIN_QUERIES")
         if raw_hn_domain is None:
@@ -1708,7 +1659,7 @@ def collect_all_external_signals(
     else:
         statuses.append(CollectorStatus("mastodon", False, "disabled"))
 
-    # --- Layer L3: Media & Consensus (Techmeme public RSS; optional X API v2; retired Reddit OAuth) ---
+    # --- Layer L3: Media, Market & Real-Money Shocks ---
     if _env_bool("ENABLE_TECHMEME_COLLECTOR", True):
         sigs, st = collect_techmeme_clusters(
             session=http,
@@ -1719,6 +1670,50 @@ def collect_all_external_signals(
         statuses.append(st)
     else:
         statuses.append(CollectorStatus("techmeme", False, "disabled"))
+
+    # Lazy import avoids circular dependency with `src/market_catalysts.py`
+    from src.market_catalysts import (
+        DEFAULT_MARKET_TICKERS,
+        collect_market_ticker_anomalies,
+        collect_polymarket_shocks,
+    )
+
+    if _env_bool("ENABLE_MARKET_ANOMALY_COLLECTOR", True):
+        raw_tickers = os.getenv("MARKET_TICKERS")
+        ticker_list = (
+            [t.strip() for t in raw_tickers.split(",") if t.strip()]
+            if raw_tickers is not None
+            else list(DEFAULT_MARKET_TICKERS)
+        )
+        sigs, cats, st = collect_market_ticker_anomalies(
+            session=http,
+            tickers=ticker_list,
+            min_pct_move=float(os.getenv("MARKET_MIN_PCT_MOVE", "3.5")),
+            min_return_z=float(os.getenv("MARKET_MIN_RETURN_Z", "1.8")),
+            min_rel_volume=float(os.getenv("MARKET_MIN_REL_VOLUME", "1.6")),
+            max_bar_age_hours=float(os.getenv("MARKET_MAX_BAR_AGE_HOURS", "36.0")),
+            max_items=int(os.getenv("MARKET_MAX_ITEMS", "12")),
+        )
+        all_signals.extend(sigs)
+        if catalysts_out is not None:
+            catalysts_out.extend(cats)
+        statuses.append(st)
+    else:
+        statuses.append(CollectorStatus("market_anomaly", False, "disabled"))
+
+    if _env_bool("ENABLE_POLYMARKET_COLLECTOR", True):
+        sigs, cats, st = collect_polymarket_shocks(
+            session=http,
+            min_prob_shift=float(os.getenv("POLYMARKET_MIN_PROB_SHIFT", "0.08")),
+            min_volume_24h=float(os.getenv("POLYMARKET_MIN_VOLUME_24H", "15000")),
+            max_items=int(os.getenv("POLYMARKET_MAX_ITEMS", "12")),
+        )
+        all_signals.extend(sigs)
+        if catalysts_out is not None:
+            catalysts_out.extend(cats)
+        statuses.append(st)
+    else:
+        statuses.append(CollectorStatus("polymarket", False, "disabled"))
 
     # Reddit self-service API retired: opt-in only via ENABLE_REDDIT_COLLECTOR=true
     if _env_bool("ENABLE_REDDIT_COLLECTOR", False):

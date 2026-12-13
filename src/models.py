@@ -8,7 +8,7 @@ from typing import Any
 # Causal propagation layer mapping for Output 1 external platforms:
 # - L1 (Artifact Ignition): freshly shipped models, infra releases, new repos, and research papers
 # - L2 (Builder & Curated Social): engineer/researcher discussions on HN, Lobste.rs, Bluesky, Mastodon
-# - L3 (Media & Consensus): Techmeme frontpage clusters and optional mainstream social feeds
+# - L3 (Media, Market & Real-Money Shocks): Techmeme clusters, ticker anomalies, Polymarket odds shocks
 PLATFORM_CAUSAL_LAYER: dict[str, str] = {
     "hf_trending_models": "L1",
     "hf_daily_papers": "L1",
@@ -19,6 +19,8 @@ PLATFORM_CAUSAL_LAYER: dict[str, str] = {
     "bluesky": "L2",
     "mastodon": "L2",
     "techmeme": "L3",
+    "market_anomaly": "L3",
+    "polymarket": "L3",
     "x_twitter": "L3",
     "reddit": "L3",
 }
@@ -87,7 +89,7 @@ class BotDBItem:
 
 @dataclass
 class ExternalSignal:
-    """Single item collected strictly from an external live developer/social platform."""
+    """Single item collected strictly from an external live developer/social/market platform."""
 
     signal_id: str
     platform: str
@@ -210,6 +212,92 @@ class ExternalTrendCluster:
                 for s in self.signals[:8]
             ],
         }
+
+
+@dataclass
+class MarketCatalyst:
+    """Layer L3 real-money market anomaly (bellwether ticker move or Polymarket odds shock)."""
+
+    catalyst_id: str
+    catalyst_type: str  # ticker_anomaly | polymarket_shock
+    platform: str  # market_anomaly | polymarket
+    label: str
+    url: str
+    observed_at_utc: str
+    ticker: str = ""
+    company_name: str = ""
+    entity_aliases: list[str] = field(default_factory=list)
+    domain_keywords: list[str] = field(default_factory=list)
+    pct_change: float | None = None
+    return_z_score: float | None = None
+    rel_volume: float | None = None
+    prob_now: float | None = None
+    prob_delta_24h: float | None = None
+    volume_24h_usd: float | None = None
+    catalyst_strength: float = 0.0
+    summary: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class CatalystContextMatch:
+    """Reverse entity-retrieved bot DB record providing technical context for an L3 market catalyst."""
+
+    catalyst_id: str
+    catalyst_type: str
+    catalyst_label: str
+    catalyst_url: str
+    catalyst_metric: str
+    catalyst_strength: float
+    bot_name: str
+    db_item_id: int
+    composite_id: str
+    title: str
+    url: str
+    source: str
+    domain: str
+    published_at: str
+    published_age_hours: float | None
+    db_relevance_score: float
+    specific_tech: str
+    bottleneck_addressed: str
+    why_it_matters: str
+    matched_entities: list[str]
+    semantic_similarity: float
+    context_score: float
+    llm_verified: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class SpecialistConvergenceCluster:
+    """Isolated cross-bot specialist convergence cluster (>=2 independent venues within 48h)."""
+
+    cluster_id: str
+    label: str
+    convergence_score: float
+    independent_publishers: int
+    publishers: list[str]
+    bots: list[str]
+    item_count: int
+    max_relevance_score: float
+    avg_relevance_score: float
+    newest_age_hours: float
+    already_in_output1: bool
+    matched_external_trend: str
+    lead_url: str
+    lead_bot_name: str
+    lead_item_id: int
+    lead_why_it_matters: str
+    top_terms: list[str] = field(default_factory=list)
+    items: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
