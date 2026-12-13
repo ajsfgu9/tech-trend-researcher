@@ -1,0 +1,484 @@
+"""Regression tests for Phase 2: Market/Polymarket Catalyst Triggers, Entity-Catalyst Reverse
+Retrieval, and Isolated Cross-Bot Specialist Convergence Radar."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from src.llm_client import DualLLMClient
+from src.market_catalysts import (
+    collect_market_ticker_anomalies,
+    collect_polymarket_shocks,
+    retrieve_catalyst_db_context,
+)
+from src.models import (
+    BotDBItem,
+    ExternalSignal,
+    ExternalTrendCluster,
+    MarketCatalyst,
+    SourceDBConfig,
+    get_platform_causal_layer,
+)
+from src.researcher import run_pipeline
+from src.security_utils import validate_ticker_symbol
+from src.similarity import EmbeddingEngine
+from src.specialist_convergence import detect_specialist_convergence
+from src.telegram_notifier import format_telegram_report_html
+
+
+class _DummyResponse:
+    def __init__(self, status_code: int = 200, payload: Any = None, text: str = "") -> None:
+        self.status_code = status_code
+        self.ok = 200 <= status_code < 300
+        self._payload = payload
+        self.text = text or (json.dumps(payload) if payload is not None else "")
+
+    def json(self) -> Any:
+        return self._payload
+
+
+def test_ticker_validator_and_market_anomaly_collector_filters_normal_and_stale_bars() -> None:
+    assert validate_ticker_symbol("$nvda") == "NVDA"
+    assert validate_ticker_symbol("2330.TW") == "2330.TW"
+    assert validate_ticker_symbol("BRK-B") == "BRK-B"
+    assert validate_ticker_symbol("../etc/passwd") is None
+    assert validate_ticker_symbol("NVDA?foo=1") is None
+    assert validate_ticker_symbol("http://evil.com") is None
+    assert get_platform_causal_layer("market_anomaly") == "L3"
+    assert get_platform_causal_layer("polymarket") == "L3"
+
+    now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
+    called_urls: list[str] = []
+
+    class FakeYahooSession:
+        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 10) -> _DummyResponse:
+            called_urls.append(url)
+            base_ts = [int((now - timedelta(days=22 - i)).timestamp()) for i in range(20)]
+            base_closes = [100.0 + (1.0 if i % 2 == 0 else -0.8) for i in range(20)]
+            base_vols = [10_000_000] * 20
+            if url.endswith("/ASML"):
+                ts = base_ts + [int((now - timedelta(hours=2)).timestamp())]
+                closes = base_closes + [base_closes[-1] * 0.938]  # -6.2% drop
+                vols = base_vols + [28_000_000]  # 2.8x vol
+            elif url.endswith("/NVDA"):
+                ts = base_ts + [int((now - timedelta(hours=2)).timestamp())]
+                closes = base_closes + [base_closes[-1] * 1.008]  # +0.8% normal
+                vols = base_vols + [10_500_000]
+            elif url.endswith("/TSM"):
+                ts = base_ts + [int((now - timedelta(hours=60)).timestamp())]  # Stale weekend bar
+                closes = base_closes + [base_closes[-1] * 1.07]
+                vols = base_vols + [25_000_000]
+            elif url.endswith("/MU"):
+                return _DummyResponse(429, text="Too Many Requests")
+            else:
+                return _DummyResponse(200, {"chart": {"result": []}})
+            return _DummyResponse(
+                200,
+                {
+                    "chart": {
+                        "result": [
+                            {
+                                "timestamp": ts,
+                                "indicators": {"quote": [{"close": closes, "volume": vols}]},
+                            }
+                        ]
+                    }
+                },
+            )
+
+    sigs, cats, st = collect_market_ticker_anomalies(
+        FakeYahooSession(),  # type: ignore[arg-type]
+        tickers=["ASML", "NVDA", "TSM", "../evil", "MU", "AMD"],
+        now_utc=now,
+    )
+    assert st.status == "ok"
+    assert len(sigs) == 1 and len(cats) == 1
+    assert cats[0].ticker == "ASML"
+    assert cats[0].pct_change is not None and cats[0].pct_change < -6.0
+    assert cats[0].rel_volume is not None and cats[0].rel_volume >= 2.7
+    assert sigs[0].platform == "market_anomaly"
+    # Rate-limit short-circuit on MU prevents calling AMD
+    assert not any(u.endswith("/AMD") for u in called_urls)
+
+
+def test_polymarket_shocks_keeps_tech_repricing_and_excludes_crypto_sports_and_small_moves() -> None:
+    now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
+
+    class FakePolySession:
+        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 15) -> _DummyResponse:
+            return _DummyResponse(
+                200,
+                [
+                    {
+                        "question": "Will DeepSeek release DeepSeek V4.2 open weights before January 2027?",
+                        "slug": "deepseek-v42-before-jan-2027",
+                        "description": "Resolves Yes if DeepSeek publishes open weights.",
+                        "outcomePrices": '["0.72", "0.28"]',
+                        "oneDayPriceChange": 0.19,
+                        "volume24hr": 85000.0,
+                    },
+                    {
+                        "question": "Will Bitcoin reach $150,000 before January 2027?",
+                        "slug": "btc-150k",
+                        "outcomePrices": '["0.45", "0.55"]',
+                        "oneDayPriceChange": 0.22,
+                        "volume24hr": 500000.0,
+                    },
+                    {
+                        "question": "Will OpenAI release GPT-6 in Q1 2027?",
+                        "slug": "openai-gpt6-q1",
+                        "outcomePrices": ["0.31", "0.69"],
+                        "oneDayPriceChange": 0.02,
+                        "volume24hr": 120000.0,
+                    },
+                    {
+                        "question": "Will NVIDIA ship Rubin GPU before July 2027?",
+                        "slug": "nvidia-rubin-low-vol",
+                        "outcomePrices": '["0.60", "0.40"]',
+                        "oneDayPriceChange": 0.15,
+                        "volume24hr": 2000.0,  # Below $15k liquidity floor
+                    },
+                ],
+            )
+
+    sigs, cats, st = collect_polymarket_shocks(FakePolySession(), now_utc=now)  # type: ignore[arg-type]
+    assert st.status == "ok"
+    assert len(sigs) == 1 and len(cats) == 1
+    assert cats[0].platform == "polymarket"
+    assert "DeepSeek" in cats[0].label
+    assert cats[0].prob_now == 0.72
+    assert cats[0].prob_delta_24h == 0.19
+    assert "deepseek" in cats[0].entity_aliases
+
+
+def test_entity_catalyst_reverse_retrieval_respects_context_guards_exclusions_and_llm_gate() -> None:
+    now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
+    fresh_6h = (now - timedelta(hours=6)).isoformat()
+
+    catalysts = [
+        MarketCatalyst(
+            catalyst_id="cat_asml",
+            catalyst_type="ticker_anomaly",
+            platform="market_anomaly",
+            label="$ASML (ASML) drops -6.2% (z=-3.1σ, 2.8x vol)",
+            url="https://finance.yahoo.com/quote/ASML?anomaly=20261214",
+            observed_at_utc=now.isoformat(),
+            ticker="ASML",
+            company_name="ASML",
+            entity_aliases=["asml", "high-na", "euv"],
+            domain_keywords=["lithography", "pellicle"],
+            pct_change=-6.2,
+            return_z_score=-3.1,
+            rel_volume=2.8,
+            catalyst_strength=88.0,
+            summary="ASML drops -6.2% on 2.8x volume.",
+        ),
+        MarketCatalyst(
+            catalyst_id="cat_arm",
+            catalyst_type="ticker_anomaly",
+            platform="market_anomaly",
+            label="$ARM (Arm Holdings) drops -5.4% (z=-2.5σ, 2.2x vol)",
+            url="https://finance.yahoo.com/quote/ARM?anomaly=20261214",
+            observed_at_utc=now.isoformat(),
+            ticker="ARM",
+            company_name="Arm Holdings",
+            entity_aliases=["arm holdings", "arm neoverse", "arm64"],
+            domain_keywords=["cpu", "silicon"],
+            pct_change=-5.4,
+            return_z_score=-2.5,
+            rel_volume=2.2,
+            catalyst_strength=80.0,
+            summary="ARM drops -5.4%.",
+        ),
+        MarketCatalyst(
+            catalyst_id="cat_poly_ds",
+            catalyst_type="polymarket_shock",
+            platform="polymarket",
+            label="Polymarket (72%, +19pp/24h, $85k vol): Will DeepSeek release V4.2?",
+            url="https://polymarket.com/event/deepseek-v42",
+            observed_at_utc=now.isoformat(),
+            entity_aliases=["deepseek"],
+            domain_keywords=["deepseek", "v4.2", "open", "weights"],
+            prob_now=0.72,
+            prob_delta_24h=0.19,
+            volume_24h_usd=85000.0,
+            catalyst_strength=85.0,
+            summary="DeepSeek V4.2 Polymarket odds surged +19pp.",
+        ),
+    ]
+
+    db_items = [
+        BotDBItem(
+            "ai_hardware", 1, "ai_hardware:1", "https://semiengineering.com/asml-high-na-pellicle",
+            "ASML High-NA EUV Pellicle Transmission Drops 14% at 0.55 NA",
+            "Semiconductor Engineering", "specialist_rss", fresh_6h, "Lithography",
+            "High-NA EUV pellicle transmission", "ASML EXE:5000 High-NA EUV",
+            9.4, "Caps 1.4nm foundry wafer throughput.", "Thesis.", "", fresh_6h,
+        ),
+        BotDBItem(
+            "frontier_deeptech", 2, "frontier_deeptech:2", "https://arxiv.org/abs/2612.99001",
+            "Bimanual Robotic Arm Manipulation With Meta-Learning Policy",
+            "arXiv / cs.RO", "research", fresh_6h, "Robotics",
+            "Robotic arm dexterity", "Bimanual robotic arm",
+            9.2, "Improves humanoid grasping.", "Thesis.", "", fresh_6h,
+        ),
+        BotDBItem(
+            "ai_software_stack", 3, "ai_software_stack:3", "https://github.com/deepseek-ai/DeepSeek-V4",
+            "DeepSeek V4.2 Open-Weight Sparse MoE Architecture Benchmarks",
+            "GitHub", "rss", fresh_6h, "Models",
+            "Sparse MoE FP8 decode efficiency", "DeepSeek V4.2",
+            9.3, "Cuts decode cost 40%.", "Thesis.", "", fresh_6h,
+        ),
+        BotDBItem(
+            "ai_hardware", 4, "ai_hardware:4", "https://already-in-track2a.example.com/asml-dup",
+            "ASML High-NA EUV Already Matched In Track 2A",
+            "TrendForce", "specialist_rss", fresh_6h, "Lithography",
+            "High-NA EUV", "ASML High-NA", 9.5, "Already surfaced.", "Thesis.", "", fresh_6h,
+        ),
+    ]
+
+    matches = retrieve_catalyst_db_context(
+        catalysts=catalysts,
+        db_items=db_items,
+        exclude_urls={"https://already-in-track2a.example.com/asml-dup"},
+        now_utc=now,
+    )
+    ids = {m["db_item_id"] for m in matches}
+    assert ids == {1, 3}
+    assert 2 not in ids  # Robotic arm must NOT match $ARM
+    assert 4 not in ids  # Already-matched Track 2A URL excluded
+
+    # LLM rejection gate drops false-positive catalyst context cleanly
+    class RejectDeepSeekSession:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+            prompt = json["messages"][1]["content"]
+            accept = "asml" in prompt.lower()
+            return _DummyResponse(
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    '{"is_true_match": true, "match_type": "direct", "rationale": "Direct ASML link."}'
+                                    if accept
+                                    else '{"is_true_match": false, "match_type": "none", "rationale": "Unrelated."}'
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+
+    llm = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=RejectDeepSeekSession(),  # type: ignore[arg-type]
+        max_retries=1,
+    )
+    llm_matches = retrieve_catalyst_db_context(
+        catalysts=catalysts,
+        db_items=db_items,
+        exclude_urls={"https://already-in-track2a.example.com/asml-dup"},
+        llm_client=llm,
+        now_utc=now,
+    )
+    assert [m["db_item_id"] for m in llm_matches] == [1]
+    assert llm_matches[0]["llm_verified"] is True
+
+
+def test_specialist_convergence_detects_independent_multi_venue_waves_and_rejects_echoes() -> None:
+    now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
+    fresh_6h = (now - timedelta(hours=6)).isoformat()
+
+    items = [
+        # True 2-publisher cross-bot convergence on HBM4 hybrid bonding yield cliff
+        BotDBItem(
+            "ai_hardware", 10, "ai_hardware:10", "https://semiengineering.com/hbm4-hybrid-bonding-yield",
+            "HBM4 16-Hi Hybrid Bonding Micro-Bump Warpage Cuts Yield 22%",
+            "Semiconductor Engineering", "specialist_rss", fresh_6h, "Memory",
+            "HBM4 16-Hi hybrid bonding warpage yield ceiling", "HBM4 16-Hi hybrid bonding",
+            9.5, "Caps 2027 HBM4 memory stack output.", "Thesis.", "", fresh_6h,
+        ),
+        BotDBItem(
+            "ai_software_stack", 11, "ai_software_stack:11", "https://trendforce.com/hbm4-hybrid-bonding-warpage",
+            "HBM4 16-Hi Hybrid Bonding Warpage Yield Constraints Delay Accelerator Memory Supply",
+            "TrendForce", "specialist_rss", fresh_6h, "Memory Supply",
+            "HBM4 16-Hi hybrid bonding warpage yield ceiling", "HBM4 16-Hi hybrid bonding",
+            9.1, "Tightens AI GPU HBM4 memory bandwidth availability.", "Thesis.", "", fresh_6h,
+        ),
+        # Trap #1: Exact same arXiv paper (/abs vs /pdf) ingested by TWO bots -> MUST NOT FIRE
+        BotDBItem(
+            "ai_hardware", 20, "ai_hardware:20", "https://arxiv.org/abs/2612.55555",
+            "Cryogenic Superconducting Josephson Junction Flux Noise Study",
+            "arXiv / quant-ph", "research", fresh_6h, "Quantum",
+            "Flux noise coherence", "Josephson junction", 9.0, "Coherence limit.", "Thesis.", "", fresh_6h,
+        ),
+        BotDBItem(
+            "frontier_deeptech", 21, "frontier_deeptech:21", "https://arxiv.org/pdf/2612.55555",
+            "Cryogenic Superconducting Josephson Junction Flux Noise Study",
+            "arXiv / cond-mat", "research", fresh_6h, "Quantum",
+            "Flux noise coherence", "Josephson junction", 8.9, "Coherence limit.", "Thesis.", "", fresh_6h,
+        ),
+        # Trap #2: Two articles from the SAME publisher domain (digitimes.com) -> MUST NOT FIRE
+        BotDBItem(
+            "ai_hardware", 30, "ai_hardware:30", "https://www.digitimes.com/news/a20261214VL001/glass-a.html",
+            "TGV Glass Core Substrate Cracking Analysis Part 1",
+            "DIGITIMES", "specialist_rss", fresh_6h, "Packaging",
+            "TGV glass substrate cracking", "TGV glass substrate", 8.8, "Yield risk.", "Thesis.", "", fresh_6h,
+        ),
+        BotDBItem(
+            "ai_hardware", 31, "ai_hardware:31", "https://www.digitimes.com/news/a20261214VL002/glass-b.html",
+            "TGV Glass Core Substrate Cracking Supply Update Part 2",
+            "DIGITIMES", "specialist_rss", fresh_6h, "Packaging",
+            "TGV glass substrate cracking", "TGV glass substrate", 8.7, "Supply delay.", "Thesis.", "", fresh_6h,
+        ),
+    ]
+
+    clusters = detect_specialist_convergence(
+        db_items=items,
+        external_trends=[],
+        embedding_engine=None,
+        now_utc=now,
+    )
+    assert len(clusters) == 1
+    c0 = clusters[0]
+    assert c0["independent_publishers"] == 2
+    assert set(c0["publishers"]) == {"semiengineering.com", "trendforce.com"}
+    assert set(c0["bots"]) == {"ai_hardware", "ai_software_stack"}
+    assert c0["already_in_output1"] is False
+    assert c0["convergence_score"] >= 60.0
+
+    # When Output 1 already covers HBM4 hybrid bonding warpage, tag `already_in_output1=True`
+    ext_hbm4 = ExternalTrendCluster(
+        cluster_id="ext_hbm4",
+        label="HBM4 16-Hi Hybrid Bonding Warpage Yield Ceiling",
+        signals=[
+            ExternalSignal(
+                "hn_hbm4", "hacker_news", "HN", "https://news.ycombinator.com/item?id=888",
+                "HBM4 16-Hi Hybrid Bonding Warpage Yield Ceiling", "HBM4 hybrid bonding warpage",
+                fresh_6h, now.isoformat(), score=220.0, comments=80.0, age_hours=3.0,
+            )
+        ],
+        platforms=["hacker_news"],
+        trend_score=84.0,
+        top_terms=["hbm4", "hybrid", "bonding", "warpage", "yield"],
+    )
+    confirmed = detect_specialist_convergence(
+        db_items=items,
+        external_trends=[ext_hbm4],
+        embedding_engine=None,
+        now_utc=now,
+    )
+    assert len(confirmed) == 1
+    assert confirmed[0]["already_in_output1"] is True
+
+
+def test_phase2_end_to_end_pipeline_zero_circular_leakage_and_telegram_rendering(tmp_path) -> None:
+    """When Output 1 is empty, Specialist Convergence (2C) and Catalyst Context still surface
+    cleanly without ever leaking DB records into Output 1 or Track 2A."""
+    now = datetime.now(timezone.utc)
+    fresh_4h = (now - timedelta(hours=4)).isoformat()
+
+    def _mk_db(path: str, rows: list[tuple[Any, ...]]) -> None:
+        conn = sqlite3.connect(path)
+        conn.execute(
+            """
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT UNIQUE, title TEXT, source TEXT, source_type TEXT,
+                published_at TEXT, category TEXT, hardware_domain TEXT,
+                bottleneck_addressed TEXT, specific_tech TEXT, relevance_score REAL,
+                why_it_matters TEXT, ai_revolution_thesis TEXT, raw_summary TEXT, created_at TEXT
+            )
+            """
+        )
+        conn.executemany(
+            """
+            INSERT INTO items (
+                url, title, source, source_type, published_at, category, hardware_domain,
+                bottleneck_addressed, specific_tech, relevance_score, why_it_matters,
+                ai_revolution_thesis, raw_summary, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+    hw_db = str(tmp_path / "hw.db")
+    dt_db = str(tmp_path / "dt.db")
+    _mk_db(
+        hw_db,
+        [
+            (
+                "https://semiengineering.com/asml-high-na-pellicle-2026",
+                "ASML High-NA EUV Pellicle Transmission Drops 14% at 0.55 NA Pitch",
+                "Semiconductor Engineering", "specialist_rss", fresh_4h, "lithography", "Lithography",
+                "High-NA EUV pellicle transmission loss", "ASML High-NA EUV pellicle", 9.5,
+                "Limits 1.4nm wafer throughput.", "Thesis.", "Summary.", fresh_4h,
+            )
+        ],
+    )
+    _mk_db(
+        dt_db,
+        [
+            (
+                "https://trendforce.com/asml-high-na-pellicle-yield",
+                "ASML High-NA EUV Pellicle Transmission Loss Pressures 0.55 NA Foundry Yields",
+                "TrendForce", "specialist_rss", fresh_4h, "lithography", "Lithography",
+                "High-NA EUV pellicle transmission loss", "ASML High-NA EUV pellicle", 9.1,
+                "Slows High-NA foundry deployment.", "Thesis.", "Summary.", fresh_4h,
+            )
+        ],
+    )
+
+    asml_cat = MarketCatalyst(
+        catalyst_id="cat_asml_e2e",
+        catalyst_type="ticker_anomaly",
+        platform="market_anomaly",
+        label="$ASML (ASML) drops -6.2% (z=-3.1σ, 2.8x vol)",
+        url="https://finance.yahoo.com/quote/ASML?anomaly=20261214",
+        observed_at_utc=now.isoformat(),
+        ticker="ASML",
+        company_name="ASML",
+        entity_aliases=["asml", "high-na", "euv"],
+        domain_keywords=["lithography", "pellicle"],
+        pct_change=-6.2,
+        return_z_score=-3.1,
+        rel_volume=2.8,
+        catalyst_strength=88.0,
+        summary="ASML drops -6.2% on 2.8x volume.",
+    )
+
+    payload, md = run_pipeline(
+        db_configs=[SourceDBConfig("ai_hardware", hw_db), SourceDBConfig("frontier_deeptech", dt_db)],
+        state_db_path=str(tmp_path / "state.db"),
+        output_json_path=str(tmp_path / "report.json"),
+        dashboard_md_path=str(tmp_path / "dash.md"),
+        llm_client=DualLLMClient(provider="none"),
+        embedding_engine=EmbeddingEngine(enable_embeddings=False),
+        external_signals_override=[],
+        market_catalysts_override=[asml_cat],
+        trigger_reason="test_phase2",
+    )
+
+    # Zero circular leakage: Output 1 and Track 2A remain strictly empty
+    assert payload["output_1_external_trends"] == []
+    out2 = payload["output_2_database_viral_matches"]
+    assert out2["has_viral_db_matches"] == "NO"
+    assert out2["matched_count"] == 0
+
+    # Phase 2 Catalyst Context and Specialist Convergence both populated cleanly
+    assert out2["catalyst_context_count"] >= 1
+    assert out2["specialist_convergence_count"] == 1
+    assert "Output 2A-Catalyst" in md
+    assert "Output 2C: Independent Specialist Convergence Radar" in md
+
+    html_msg = format_telegram_report_html(payload, trigger_reason="test_phase2")
+    assert "MARKET / POLYMARKET CATALYST CONTEXT" in html_msg
+    assert "PART 2C: SPECIALIST CONVERGENCE" in html_msg
+    assert "EARLY" in html_msg
