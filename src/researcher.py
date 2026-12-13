@@ -85,18 +85,19 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     else:
         lines.extend(
             [
-                "| Rank | Trend Score | Conf | Rate (/hr) | Velocity z | Platforms | Signals | Topic |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| Rank | Trend Score | Conf | Layers | Rate (/hr) | Velocity z | Platforms | Signals | Topic |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for rank, tr in enumerate(out1, start=1):
             z_str = f"{tr['avg_velocity_z']:+.2f}" if tr.get("avg_velocity_z") is not None else "n/a"
             conf_val = tr.get("evidence_confidence")
             conf_str = f"{conf_val:.2f}" if isinstance(conf_val, (int, float)) else "-"
+            layers_str = escape_markdown_cell("+".join(tr.get("causal_layers") or []) or "-")
             plats = escape_markdown_cell(", ".join(tr.get("platforms", [])))
             topic = escape_markdown_cell(tr.get("label", ""), max_len=85)
             lines.append(
-                f"| **{rank:02d}** | **{tr['trend_score']:.1f}** | `{conf_str}` | {tr['max_engagement_rate_per_hour']:.1f} | "
+                f"| **{rank:02d}** | **{tr['trend_score']:.1f}** | `{conf_str}` | `{layers_str}` | {tr['max_engagement_rate_per_hour']:.1f} | "
                 f"`{z_str}` | `{plats}` | {tr['signal_count']} | {topic} |"
             )
 
