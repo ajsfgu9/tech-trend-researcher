@@ -1,31 +1,56 @@
-"""Strictly external live developer, research, and social trend collectors.
+"""Strictly external live developer, research, social, and media trend collectors.
+
+3-Layer Causal Propagation Architecture (Zero Circular Leakage, $0 Core Stack):
+- L1 (Artifact Ignition):
+  * Hugging Face Trending Models & Spaces (`/api/models`, `/api/spaces` sorted by `trendingScore`)
+  * Hugging Face Daily Papers (`/api/daily_papers`)
+  * GitHub Core Infrastructure Releases (`/repos/{owner}/{repo}/releases` — milestone drops, no CI tags)
+  * GitHub Velocity (`search/repositories` for newly created breakout repos)
+- L2 (Builder & Curated Social):
+  * Hacker News (Algolia `search_by_date` general + 12 technical domain queries)
+  * Lobste.rs (`/hottest.json`)
+  * Bluesky Public AppView Feeds (`public.api.bsky.app`, zero-auth curated AI/tech/science feeds,
+    plus optional authenticated PDS search when credentials are configured)
+  * Mastodon Tech Instances (`hachyderm.io`, `sigmoid.social`, `fosstodon.org` `/api/v1/trends/links`)
+- L3 (Media & Consensus):
+  * Techmeme Frontpage Clusters (`techmeme.com/feed.xml` with clustered coverage reaction counts)
+  * Optional X API v2 (`X_BEARER_TOKEN`) and retired Reddit OAuth (disabled by default)
 
 Design guarantees:
 - Never mixes upstream bot SQLite items into external trend discovery.
 - Every collector queries time-bounded, velocity-relevant live endpoints.
 - Non-200 HTTP errors are logged explicitly and surfaced in `CollectorStatus` (with secrets redacted).
-- Authenticated social APIs (Bluesky PDS, Reddit OAuth, X API v2) run ONLY when
-  valid credentials are configured and are always labeled with their real platform.
-- Validates URL schemes, strips embedded credentials/control characters, and validates
-  subreddit identifiers before issuing requests.
-- Filters only non-technical HN monthly job/hiring meta-threads (never bans Show HN
-  or technical discussions).
+- Validates URL schemes, instance hosts, GitHub slugs, and AT-URIs before issuing requests.
+- Filters automated GitHub CI/nightly/RC tags and non-technical HN monthly job/hiring meta-threads.
 """
 
 from __future__ import annotations
 
 import hashlib
+import html
 import logging
+import math
 import os
 import re
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
 from src.http_client import build_http_session
 from src.models import CollectorStatus, ExternalSignal
-from src.security_utils import redact_secrets, validate_subreddit_name
+from src.security_utils import (
+    is_safe_http_url,
+    redact_secrets,
+    validate_bluesky_feed_uri,
+    validate_github_repo_slug,
+    validate_mastodon_instance,
+    validate_subreddit_name,
+)
+from src.time_utils import parse_timestamp_utc
 
 log = logging.getLogger(__name__)
 
@@ -55,11 +80,93 @@ DEFAULT_HN_DOMAIN_QUERIES: tuple[str, ...] = (
     "biotech",
 )
 
+# Flagship open-source AI, kernel, compiler, serving, and quantum infrastructure repos
+# tracked for milestone releases (prevents `created:>14d` novelty-only bias).
+DEFAULT_GITHUB_CORE_REPOS: tuple[str, ...] = (
+    "vllm-project/vllm",
+    "sgl-project/sglang",
+    "ggml-org/llama.cpp",
+    "pytorch/pytorch",
+    "triton-lang/triton",
+    "NVIDIA/TensorRT-LLM",
+    "huggingface/transformers",
+    "ollama/ollama",
+    "Qiskit/qiskit",
+    "tinygrad/tinygrad",
+    "jax-ml/jax",
+    "ROCm/ROCm",
+)
+
+# Public Mastodon tech/ML/systems instances exposing `/api/v1/trends/links` with zero auth
+DEFAULT_MASTODON_INSTANCES: tuple[str, ...] = (
+    "hachyderm.io",
+    "sigmoid.social",
+    "fosstodon.org",
+)
+
+# Default search terms used to auto-discover live Bluesky public feeds on `public.api.bsky.app`
+# when `BLUESKY_PUBLIC_FEEDS` is left blank.
+DEFAULT_BLUESKY_FEED_QUERIES: tuple[str, ...] = (
+    "ai",
+    "tech",
+    "science",
+)
+
 # Strictly excludes recurring non-technical HN job/hiring meta-threads without banning Show HN.
 _HN_HIRING_META_RE = re.compile(
     r"^(?:ask\s+hn\s*[:\-–—]?\s*(?:who\s+is\s+hiring|who\s+wants\s+to\s+be\s+hired|freelancer\??)|.+\bis\s+hiring\s*\()",
     re.IGNORECASE,
 )
+
+# Excludes automated CI/nightly/commit-counter/RC tags on GitHub Core Releases
+_AUTO_RELEASE_TAG_RE = re.compile(
+    r"^(?:"
+    r"(?:ciflow|viable|trunk|nightly|canary|snapshot|dev|ci|auto|test)(?:[/._-]|$)"
+    r"|[br]\d{4,}$"
+    r"|(?:nightly|weekly|daily|build|dev)[._-]?\d{6,8}"
+    r"|20\d{2}[._-]?\d{2}[._-]?\d{2}(?:[._-]|$)"
+    r")"
+    r"|(?:^|[._-])(?:rc|alpha|beta|pre)[._-]?\d+(?:$|[._-])"
+    r"|\d+(?:rc|alpha|beta)\d+$",
+    re.IGNORECASE,
+)
+
+# Identifies routine repackaged quant mirrors on HF Trending Models so low-traction mirrors
+# don't crowd out original open-weight model drops (high-traction quants still pass).
+_HF_QUANT_MIRROR_RE = re.compile(
+    r"(?:^|/)(?:bartowski|unsloth|lmstudio-community|mradermacher|thebloke)/|(?:-|_)(?:gguf|awq|exl2|gptq|mlx)(?:$|[-_])",
+    re.IGNORECASE,
+)
+
+_BSKY_MEDIA_ONLY_HOSTS = frozenset(
+    {"bsky.app", "bsky.social", "tenor.com", "media.tenor.com", "giphy.com", "media.giphy.com"}
+)
+
+_TECHMEME_INTERNAL_HOSTS = frozenset(
+    {"techmeme.com", "mediagazer.com", "memeorandum.com", "wesmart.com"}
+)
+
+_MARKDOWN_NOISE_RE = re.compile(r"[#*`>\[\]]+|https?://\S+")
+_MAX_XML_BYTES = 2_000_000
+
+
+class _AnchorExtractor(HTMLParser):
+    """Minimal stdlib HTML anchor & plain-text extractor for RSS descriptions (e.g. Techmeme)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.hrefs: list[str] = []
+        self.text_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "a":
+            for k, v in attrs:
+                if k.lower() == "href" and v:
+                    self.hrefs.append(v.strip())
+
+    def handle_data(self, data: str) -> None:
+        if data:
+            self.text_parts.append(data)
 
 
 def canonicalize_url(url: str) -> str:
@@ -102,17 +209,50 @@ def _env_bool(name: str, default: bool) -> bool:
 def _parse_dt_utc(ts: str | int | float | None, fallback: datetime) -> datetime:
     if ts is None or ts == "":
         return fallback
-    if isinstance(ts, (int, float)):
-        return datetime.fromtimestamp(float(ts), tz=timezone.utc)
-    try:
-        dt = datetime.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return fallback
+    parsed = parse_timestamp_utc(ts)
+    if parsed is not None:
+        return parsed
+    return fallback
 
 
 def _make_signal_id(platform: str, canonical_url: str) -> str:
     return hashlib.sha1(f"{platform}:{canonical_url}".encode("utf-8")).hexdigest()[:16]
+
+
+def _extract_bluesky_post_url(post: dict[str, Any]) -> tuple[str, str]:
+    """Return `(canonical_url, embed_title)` for a Bluesky post.
+
+    Prefers an embedded external article/paper/repo URL when present so exact artifact
+    linking merges Bluesky posts with HN, HF Papers, GitHub, Mastodon, and Techmeme;
+    falls back to a safe `https://bsky.app/profile/{handle}/post/{rkey}` web permalink
+    (never emitting raw `at://` URIs that fail HTTP link validation).
+    """
+    embed = post.get("embed") if isinstance(post.get("embed"), dict) else {}
+    ext = embed.get("external") if isinstance(embed.get("external"), dict) else None
+    if ext is None and isinstance(embed.get("media"), dict):
+        media = embed["media"]
+        if isinstance(media.get("external"), dict):
+            ext = media["external"]
+
+    if ext is not None:
+        ext_uri = canonicalize_url(str(ext.get("uri") or ""))
+        if ext_uri and is_safe_http_url(ext_uri):
+            host = urlsplit(ext_uri).netloc.lower().removeprefix("www.")
+            if host and host not in _BSKY_MEDIA_ONLY_HOSTS:
+                ext_title = str(ext.get("title") or "").strip()
+                return ext_uri, ext_title
+
+    at_uri = str(post.get("uri") or "").strip()
+    author = post.get("author") if isinstance(post.get("author"), dict) else {}
+    handle = str(author.get("handle") or "").strip()
+    if at_uri.startswith("at://"):
+        parts = at_uri[5:].split("/")
+        if len(parts) >= 3 and parts[1] == "app.bsky.feed.post" and parts[2]:
+            actor = handle or parts[0]
+            web_url = canonicalize_url(f"https://bsky.app/profile/{actor}/post/{parts[2]}")
+            if web_url and is_safe_http_url(web_url):
+                return web_url, ""
+    return "", ""
 
 
 def _parse_hn_hits(
@@ -341,6 +481,334 @@ def collect_github_velocity(
     return signals, CollectorStatus("github", True, status, len(signals), "; ".join(errors[:2]))
 
 
+def collect_github_core_releases(
+    session: requests.Session,
+    repos: list[str] | None = None,
+    lookback_days: int = 7,
+    max_items: int = 25,
+    github_token: str = "",
+) -> tuple[list[ExternalSignal], CollectorStatus]:
+    """Fetch recent milestone releases from flagship AI/compute/systems/quantum repos (Layer L1).
+
+    Fixes `created:>14d` novelty-only bias by surfacing major releases on established
+    infrastructure (vLLM, SGLang, PyTorch, Triton, TensorRT-LLM, etc.) while filtering
+    drafts, prereleases, and automated CI/nightly/commit-counter tags.
+    """
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    cutoff = now - timedelta(days=max(1, int(lookback_days)))
+
+    raw_repos = list(repos) if repos is not None else list(DEFAULT_GITHUB_CORE_REPOS)
+    valid_repos: list[str] = []
+    seen_slugs: set[str] = set()
+    for raw_r in raw_repos:
+        slug = validate_github_repo_slug(raw_r)
+        if not slug:
+            log.warning("Skipping invalid GitHub repo slug: %r", str(raw_r)[:64])
+            continue
+        low = slug.lower()
+        if low not in seen_slugs:
+            seen_slugs.add(low)
+            valid_repos.append(slug)
+
+    if not valid_repos:
+        return [], CollectorStatus("github_releases", False, "disabled", 0, "No valid repos configured")
+
+    headers = {"Accept": "application/vnd.github+json"}
+    if github_token:
+        headers["Authorization"] = f"Bearer {github_token}"
+
+    signals: list[ExternalSignal] = []
+    seen_urls: set[str] = set()
+    errors: list[str] = []
+
+    for slug in valid_repos:
+        try:
+            resp = session.get(
+                f"https://api.github.com/repos/{slug}/releases",
+                params={"per_page": 5},
+                headers=headers,
+                timeout=12,
+            )
+            if resp.status_code in (403, 429):
+                msg = redact_secrets(
+                    f"HTTP {resp.status_code} rate-limited on {slug}",
+                    extra_secrets=(github_token,),
+                )
+                log.warning("GitHub Core Releases rate-limited: %s", msg)
+                errors.append(msg)
+                break
+            if resp.status_code != 200:
+                msg = redact_secrets(
+                    f"{slug} HTTP {resp.status_code}: {resp.text[:100]}",
+                    extra_secrets=(github_token,),
+                )
+                log.warning("GitHub Core Releases failed for %s: %s", slug, msg)
+                errors.append(msg)
+                continue
+
+            payload = resp.json()
+            releases = payload if isinstance(payload, list) else []
+            repo_short = slug.split("/", 1)[1]
+
+            for rel in releases:
+                if not isinstance(rel, dict):
+                    continue
+                if rel.get("draft") or rel.get("prerelease"):
+                    continue
+                tag = str(rel.get("tag_name") or "").strip()
+                if not tag or _AUTO_RELEASE_TAG_RE.search(tag):
+                    continue
+                pub_dt = _parse_dt_utc(rel.get("published_at") or rel.get("created_at"), now)
+                if pub_dt < cutoff:
+                    continue
+                raw_url = str(rel.get("html_url") or f"https://github.com/{slug}/releases/tag/{tag}").strip()
+                url = canonicalize_url(raw_url)
+                if not url or not is_safe_http_url(url) or url in seen_urls:
+                    continue
+                seen_urls.add(url)
+
+                rel_name = str(rel.get("name") or tag).strip()
+                if repo_short.lower() not in rel_name.lower():
+                    title = f"{slug} release {rel_name}"
+                else:
+                    title = f"{slug}: {rel_name}"
+                body_raw = str(rel.get("body") or "")
+                body_clean = " ".join(_MARKDOWN_NOISE_RE.sub(" ", body_raw).split())[:800]
+
+                reactions_obj = rel.get("reactions") if isinstance(rel.get("reactions"), dict) else {}
+                reactions = float(reactions_obj.get("total_count") or 0.0)
+                age_h = max(1.0, (now - pub_dt).total_seconds() / 3600.0)
+                score = round(10.0 + reactions * 4.0, 2)
+
+                signals.append(
+                    ExternalSignal(
+                        signal_id=_make_signal_id("github_releases", url),
+                        platform="github_releases",
+                        source_name="GitHub Core Releases",
+                        url=url,
+                        title=title[:220],
+                        summary=body_clean,
+                        published_at_utc=pub_dt.isoformat(),
+                        fetched_at_utc=now_iso,
+                        score=score,
+                        comments=reactions,
+                        shares=0.0,
+                        tags=[repo_short.lower(), "release", tag.lower()][:6],
+                        age_hours=age_h,
+                    )
+                )
+        except Exception as exc:
+            safe_exc = redact_secrets(repr(exc), extra_secrets=(github_token,))
+            log.warning("GitHub Core Releases exception for %s: %s", slug, safe_exc)
+            errors.append(safe_exc)
+
+    signals.sort(key=lambda s: (s.score + 2.0 * s.comments) / s.age_hours, reverse=True)
+    signals = signals[:max_items]
+    status = "ok" if signals or not errors else "error"
+    return signals, CollectorStatus("github_releases", True, status, len(signals), "; ".join(errors[:2]))
+
+
+def collect_hf_trending_models(
+    session: requests.Session,
+    max_models: int = 30,
+    include_spaces: bool = True,
+    max_spaces: int = 12,
+    min_trending_score: float = 1.0,
+    min_likes: int = 5,
+) -> tuple[list[ExternalSignal], CollectorStatus]:
+    """Fetch live trending open-weight models (and optionally Spaces) from Hugging Face Hub API (Layer L1).
+
+    Uses the public unauthenticated `/api/models?sort=trendingScore` JSON endpoint with explicit
+    `expand[]` fields so open-weight drops & benchmark demos are captured hours before HN pickup.
+    """
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    signals: list[ExternalSignal] = []
+    seen_urls: set[str] = set()
+    errors: list[str] = []
+
+    # 1. Trending Models
+    try:
+        fetch_limit = min(100, max(20, int(max_models) * 2))
+        params: list[tuple[str, str]] = [
+            ("sort", "trendingScore"),
+            ("direction", "-1"),
+            ("limit", str(fetch_limit)),
+            ("expand[]", "trendingScore"),
+            ("expand[]", "likes"),
+            ("expand[]", "downloads"),
+            ("expand[]", "tags"),
+            ("expand[]", "pipeline_tag"),
+            ("expand[]", "library_name"),
+            ("expand[]", "lastModified"),
+            ("expand[]", "createdAt"),
+        ]
+        resp = session.get("https://huggingface.co/api/models", params=params, timeout=15)
+        if resp.status_code != 200:
+            msg = redact_secrets(f"models HTTP {resp.status_code}: {resp.text[:140]}")
+            log.warning("HF Trending Models collector failed: %s", msg)
+            errors.append(msg)
+        else:
+            payload = resp.json()
+            entries = payload if isinstance(payload, list) else []
+            model_signals: list[ExternalSignal] = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                repo_id = str(entry.get("id") or entry.get("modelId") or "").strip()
+                if not repo_id or "/" not in repo_id:
+                    continue
+                trending_score = float(entry.get("trendingScore") or 0.0)
+                likes = float(entry.get("likes") or 0.0)
+                downloads = float(entry.get("downloads") or 0.0)
+                if trending_score < min_trending_score and likes < min_likes:
+                    continue
+                # Suppress low-traction repackaged GGUF/quant mirrors while preserving viral quant waves
+                if _HF_QUANT_MIRROR_RE.search(repo_id) and trending_score < 10.0 and likes < 40.0:
+                    continue
+
+                url = canonicalize_url(f"https://huggingface.co/{repo_id}")
+                if not url or not is_safe_http_url(url) or url in seen_urls:
+                    continue
+                seen_urls.add(url)
+
+                pipeline_tag = str(entry.get("pipeline_tag") or "").strip()
+                library_name = str(entry.get("library_name") or "").strip()
+                raw_tags = [
+                    str(t).strip()
+                    for t in (entry.get("tags") or [])
+                    if isinstance(t, str)
+                    and t.strip()
+                    and not t.startswith(("region:", "arxiv:", "license:", "base_model:", "dataset:", "doi:"))
+                    and len(t.strip()) >= 2
+                ]
+                tags = list(dict.fromkeys([t for t in (pipeline_tag, library_name) if t] + raw_tags))[:8]
+                arxiv_tags = [
+                    str(t).split(":", 1)[1].strip()
+                    for t in (entry.get("tags") or [])
+                    if isinstance(t, str) and t.lower().startswith("arxiv:")
+                ]
+
+                pub_dt = _parse_dt_utc(entry.get("lastModified") or entry.get("createdAt"), now)
+                age_h = min(168.0, max(1.0, (now - pub_dt).total_seconds() / 3600.0))
+
+                task_label = f" ({pipeline_tag})" if pipeline_tag else ""
+                title = f"HF Model {repo_id}{task_label}"
+                summary_parts = [
+                    f"Open-weight model {repo_id}",
+                    f"task={pipeline_tag}" if pipeline_tag else "",
+                    f"library={library_name}" if library_name else "",
+                    f"trending={trending_score:.1f}",
+                    f"likes={int(likes)}",
+                    f"downloads_30d={int(downloads)}",
+                    f"arxiv:{arxiv_tags[0]}" if arxiv_tags else "",
+                    f"tags: {', '.join(tags[:6])}" if tags else "",
+                ]
+                summary = "; ".join(p for p in summary_parts if p)[:1000]
+                score = round(max(trending_score * 5.0, likes), 2)
+                shares = round(min(500.0, math.log1p(max(0.0, downloads)) * 10.0), 2)
+
+                model_signals.append(
+                    ExternalSignal(
+                        signal_id=_make_signal_id("hf_trending_models", url),
+                        platform="hf_trending_models",
+                        source_name="Hugging Face Trending Models",
+                        url=url,
+                        title=title[:220],
+                        summary=summary,
+                        published_at_utc=pub_dt.isoformat(),
+                        fetched_at_utc=now_iso,
+                        score=score,
+                        comments=0.0,
+                        shares=shares,
+                        tags=tags,
+                        age_hours=age_h,
+                    )
+                )
+            model_signals.sort(key=lambda s: (s.score + 1.5 * s.shares) / s.age_hours, reverse=True)
+            signals.extend(model_signals[:max_models])
+    except Exception as exc:
+        safe_exc = redact_secrets(repr(exc))
+        log.warning("HF Trending Models collector exception: %s", safe_exc)
+        errors.append(safe_exc)
+
+    # 2. Optional Trending Spaces (live demos/benchmarks)
+    if include_spaces and max_spaces > 0:
+        try:
+            sp_params: list[tuple[str, str]] = [
+                ("sort", "trendingScore"),
+                ("direction", "-1"),
+                ("limit", str(min(40, max(10, int(max_spaces) * 2)))),
+                ("expand[]", "trendingScore"),
+                ("expand[]", "likes"),
+                ("expand[]", "tags"),
+                ("expand[]", "sdk"),
+                ("expand[]", "lastModified"),
+                ("expand[]", "createdAt"),
+            ]
+            resp = session.get("https://huggingface.co/api/spaces", params=sp_params, timeout=15)
+            if resp.status_code != 200:
+                msg = redact_secrets(f"spaces HTTP {resp.status_code}: {resp.text[:120]}")
+                log.warning("HF Trending Spaces failed: %s", msg)
+                errors.append(msg)
+            else:
+                payload = resp.json()
+                entries = payload if isinstance(payload, list) else []
+                space_signals: list[ExternalSignal] = []
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    repo_id = str(entry.get("id") or "").strip()
+                    if not repo_id or "/" not in repo_id:
+                        continue
+                    trending_score = float(entry.get("trendingScore") or 0.0)
+                    likes = float(entry.get("likes") or 0.0)
+                    if trending_score < max(2.0, min_trending_score) and likes < max(15.0, min_likes):
+                        continue
+                    url = canonicalize_url(f"https://huggingface.co/spaces/{repo_id}")
+                    if not url or not is_safe_http_url(url) or url in seen_urls:
+                        continue
+                    seen_urls.add(url)
+                    sdk = str(entry.get("sdk") or "").strip()
+                    tags = [
+                        str(t).strip()
+                        for t in (entry.get("tags") or [])
+                        if isinstance(t, str) and t.strip() and not t.startswith("region:")
+                    ][:8]
+                    pub_dt = _parse_dt_utc(entry.get("lastModified") or entry.get("createdAt"), now)
+                    age_h = min(168.0, max(1.0, (now - pub_dt).total_seconds() / 3600.0))
+                    score = round(max(trending_score * 5.0, likes), 2)
+                    space_signals.append(
+                        ExternalSignal(
+                            signal_id=_make_signal_id("hf_trending_models", url),
+                            platform="hf_trending_models",
+                            source_name="Hugging Face Trending Spaces",
+                            url=url,
+                            title=f"HF Space {repo_id}"[:220],
+                            summary=f"Trending Hugging Face Space {repo_id} (sdk={sdk or 'app'}, trending={trending_score:.1f}, likes={int(likes)})",
+                            published_at_utc=pub_dt.isoformat(),
+                            fetched_at_utc=now_iso,
+                            score=score,
+                            comments=0.0,
+                            shares=0.0,
+                            tags=tags,
+                            age_hours=age_h,
+                        )
+                    )
+                space_signals.sort(key=lambda s: s.score / s.age_hours, reverse=True)
+                signals.extend(space_signals[:max_spaces])
+        except Exception as exc:
+            safe_exc = redact_secrets(repr(exc))
+            log.warning("HF Trending Spaces exception: %s", safe_exc)
+            errors.append(safe_exc)
+
+    status = "ok" if signals or not errors else "error"
+    return signals, CollectorStatus(
+        "hf_trending_models", True, status, len(signals), "; ".join(errors[:2])
+    )
+
+
 def collect_hf_daily_papers(
     session: requests.Session,
     max_items: int = 30,
@@ -463,13 +931,167 @@ def collect_lobsters(
         return [], CollectorStatus("lobsters", True, "error", 0, safe_exc)
 
 
+def collect_bluesky_public_feeds(
+    session: requests.Session,
+    feed_uris: list[str] | None = None,
+    discovery_queries: list[str] | None = None,
+    lookback_hours: int = 48,
+    min_engagement: float = 10.0,
+    max_items: int = 30,
+) -> tuple[list[ExternalSignal], CollectorStatus]:
+    """Zero-auth Bluesky public AppView collector (`public.api.bsky.app`, Layer L2).
+
+    Reads configured `BLUESKY_PUBLIC_FEEDS` AT-URIs or auto-discovers top public AI/tech/science
+    feeds via `app.bsky.unspecced.getPopularFeedGenerators`, then fetches posts via
+    `app.bsky.feed.getFeed`. Extracts embedded external article/paper/repo URLs when present so
+    exact artifact linking joins Bluesky with HN, HF Papers, GitHub, Mastodon, and Techmeme.
+    """
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    cutoff = now - timedelta(hours=max(1, int(lookback_hours)))
+
+    resolved_feeds: list[tuple[str, str]] = []
+    seen_feed_uris: set[str] = set()
+    errors: list[str] = []
+
+    if feed_uris:
+        for raw_uri in feed_uris:
+            uri = validate_bluesky_feed_uri(raw_uri)
+            if not uri:
+                log.warning("Skipping invalid Bluesky feed AT-URI: %r", str(raw_uri)[:80])
+                continue
+            if uri not in seen_feed_uris:
+                seen_feed_uris.add(uri)
+                resolved_feeds.append((uri, "Bluesky Feed"))
+    else:
+        queries = [
+            q.strip()
+            for q in (discovery_queries if discovery_queries is not None else list(DEFAULT_BLUESKY_FEED_QUERIES))
+            if q and q.strip()
+        ]
+        for q in queries:
+            try:
+                resp = session.get(
+                    "https://public.api.bsky.app/xrpc/app.bsky.unspecced.getPopularFeedGenerators",
+                    params={"query": q, "limit": 3},
+                    timeout=12,
+                )
+                if resp.status_code != 200:
+                    msg = redact_secrets(f"feed discovery '{q}' HTTP {resp.status_code}")
+                    log.warning("Bluesky public feed discovery failed: %s", msg)
+                    errors.append(msg)
+                    if resp.status_code in (403, 429):
+                        break
+                    continue
+                picked = 0
+                for fg in resp.json().get("feeds", []):
+                    if not isinstance(fg, dict):
+                        continue
+                    uri = validate_bluesky_feed_uri(fg.get("uri"))
+                    if not uri or uri in seen_feed_uris:
+                        continue
+                    if int(fg.get("likeCount") or 0) < 10:
+                        continue
+                    seen_feed_uris.add(uri)
+                    disp = str(fg.get("displayName") or f"Bluesky ({q})").strip()[:60]
+                    resolved_feeds.append((uri, disp))
+                    picked += 1
+                    if picked >= 2 or len(resolved_feeds) >= 5:
+                        break
+            except Exception as exc:
+                safe_exc = redact_secrets(repr(exc))
+                log.warning("Bluesky feed discovery '%s' exception: %s", q, safe_exc)
+                errors.append(safe_exc)
+            if len(resolved_feeds) >= 5:
+                break
+
+    if not resolved_feeds:
+        status = "error" if errors else "ok"
+        return [], CollectorStatus("bluesky_public", True, status, 0, "; ".join(errors[:2]) or "No public feeds resolved")
+
+    signals_by_url: dict[str, ExternalSignal] = {}
+    for feed_uri, feed_label in resolved_feeds:
+        try:
+            resp = session.get(
+                "https://public.api.bsky.app/xrpc/app.bsky.feed.getFeed",
+                params={"feed": feed_uri, "limit": 25},
+                timeout=12,
+            )
+            if resp.status_code != 200:
+                msg = redact_secrets(f"getFeed HTTP {resp.status_code}")
+                log.warning("Bluesky public getFeed (%s) failed: %s", feed_label, msg)
+                errors.append(msg)
+                if resp.status_code in (403, 429):
+                    break
+                continue
+
+            for item in resp.json().get("feed", []):
+                post = item.get("post") if isinstance(item, dict) else None
+                if not isinstance(post, dict):
+                    continue
+                record = post.get("record") if isinstance(post.get("record"), dict) else {}
+                text = str(record.get("text") or "").strip()
+                if not text:
+                    continue
+                pub_dt = _parse_dt_utc(record.get("createdAt"), now)
+                if pub_dt < cutoff:
+                    continue
+                likes = float(post.get("likeCount") or 0.0)
+                replies = float(post.get("replyCount") or 0.0)
+                reposts = float(post.get("repostCount") or 0.0) + float(post.get("quoteCount") or 0.0)
+                eng_total = likes + 2.0 * replies + 1.5 * reposts
+                if eng_total < min_engagement:
+                    continue
+
+                url, ext_title = _extract_bluesky_post_url(post)
+                if not url:
+                    continue
+                age_h = max(1.0, (now - pub_dt).total_seconds() / 3600.0)
+                title = ext_title[:180] if ext_title else " ".join(text.split())[:160]
+                summary = " ".join(text.split())[:1000]
+
+                sig = ExternalSignal(
+                    signal_id=_make_signal_id("bluesky", url),
+                    platform="bluesky",
+                    source_name=f"Bluesky ({feed_label})",
+                    url=url,
+                    title=title,
+                    summary=summary,
+                    published_at_utc=pub_dt.isoformat(),
+                    fetched_at_utc=now_iso,
+                    score=likes,
+                    comments=replies,
+                    shares=reposts,
+                    age_hours=age_h,
+                )
+                prev = signals_by_url.get(url)
+                if prev is None:
+                    signals_by_url[url] = sig
+                else:
+                    prev.score += sig.score
+                    prev.comments += sig.comments
+                    prev.shares += sig.shares
+                    prev.age_hours = min(prev.age_hours, sig.age_hours)
+        except Exception as exc:
+            safe_exc = redact_secrets(repr(exc))
+            log.warning("Bluesky public getFeed (%s) exception: %s", feed_label, safe_exc)
+            errors.append(safe_exc)
+
+    signals = list(signals_by_url.values())
+    signals.sort(key=lambda s: (s.score + 2.0 * s.comments + 1.5 * s.shares) / s.age_hours, reverse=True)
+    signals = signals[:max_items]
+    status = "ok" if signals or not errors else "error"
+    detail = f"feeds={len(resolved_feeds)}" if not errors else "; ".join(errors[:2])
+    return signals, CollectorStatus("bluesky_public", True, status, len(signals), detail)
+
+
 def collect_bluesky_authenticated(
     session: requests.Session,
     handle: str,
     app_password: str,
     lookback_hours: int = 48,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Optional authenticated Bluesky collector (honestly labeled `bluesky`, never X)."""
+    """Optional authenticated Bluesky keyword-search collector (honestly labeled `bluesky`, never X)."""
     if not handle or not app_password:
         return [], CollectorStatus("bluesky", False, "skipped_no_credentials", 0, "BLUESKY_HANDLE/APP_PASSWORD not set")
 
@@ -512,22 +1134,22 @@ def collect_bluesky_authenticated(
                 log.warning("Bluesky search '%s' returned HTTP %s", q, resp.status_code)
                 continue
             for post in resp.json().get("posts", []):
-                uri = str(post.get("uri") or "").strip()
                 record = post.get("record") or {}
                 text = str(record.get("text") or "").strip()
-                if not uri or not text or uri in seen:
+                url, ext_title = _extract_bluesky_post_url(post)
+                if not url or not text or url in seen:
                     continue
-                seen.add(uri)
+                seen.add(url)
                 pub_dt = _parse_dt_utc(record.get("createdAt"), now)
                 age_h = max(1.0, (now - pub_dt).total_seconds() / 3600.0)
                 signals.append(
                     ExternalSignal(
-                        signal_id=_make_signal_id("bluesky", uri),
+                        signal_id=_make_signal_id("bluesky", url),
                         platform="bluesky",
                         source_name="Bluesky",
-                        url=uri,
-                        title=text[:160],
-                        summary=text[:1000],
+                        url=url,
+                        title=(ext_title or " ".join(text.split()))[:160],
+                        summary=" ".join(text.split())[:1000],
                         published_at_utc=pub_dt.isoformat(),
                         fetched_at_utc=now_iso,
                         score=float(post.get("likeCount") or 0.0),
@@ -544,6 +1166,238 @@ def collect_bluesky_authenticated(
         return [], CollectorStatus("bluesky", True, "error", 0, safe_exc)
 
 
+def collect_mastodon_trending_links(
+    session: requests.Session,
+    instances: list[str] | None = None,
+    lookback_hours: int = 72,
+    min_accounts: int = 3,
+    max_items: int = 30,
+) -> tuple[list[ExternalSignal], CollectorStatus]:
+    """Fetch trending external links across curated tech/AI Mastodon instances (zero auth, Layer L2).
+
+    Queries `/api/v1/trends/links` on validated public instances (default: `hachyderm.io`,
+    `sigmoid.social`, `fosstodon.org`) and aggregates cross-instance share counts for identical URLs.
+    """
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    cutoff = now - timedelta(hours=max(1, int(lookback_hours)))
+
+    raw_instances = list(instances) if instances is not None else list(DEFAULT_MASTODON_INSTANCES)
+    valid_instances: list[str] = []
+    seen_inst: set[str] = set()
+    for raw_host in raw_instances:
+        host = validate_mastodon_instance(raw_host)
+        if not host:
+            log.warning("Skipping invalid Mastodon instance hostname: %r", str(raw_host)[:64])
+            continue
+        if host not in seen_inst:
+            seen_inst.add(host)
+            valid_instances.append(host)
+
+    if not valid_instances:
+        return [], CollectorStatus("mastodon", False, "disabled", 0, "No valid Mastodon instances configured")
+
+    by_url: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+
+    for inst in valid_instances:
+        try:
+            resp = session.get(
+                f"https://{inst}/api/v1/trends/links",
+                params={"limit": 20},
+                timeout=12,
+            )
+            if resp.status_code != 200:
+                msg = redact_secrets(f"{inst} HTTP {resp.status_code}")
+                log.warning("Mastodon trends/links failed for %s: %s", inst, msg)
+                errors.append(msg)
+                continue
+
+            payload = resp.json()
+            cards = payload if isinstance(payload, list) else []
+            for card in cards:
+                if not isinstance(card, dict):
+                    continue
+                url = canonicalize_url(str(card.get("url") or ""))
+                title = str(card.get("title") or "").strip()
+                if not url or not title or not is_safe_http_url(url):
+                    continue
+
+                history = card.get("history") if isinstance(card.get("history"), list) else []
+                recent_accounts = 0.0
+                recent_uses = 0.0
+                latest_day_dt: datetime | None = None
+                for h_entry in history[:2]:
+                    if not isinstance(h_entry, dict):
+                        continue
+                    try:
+                        recent_accounts += float(h_entry.get("accounts") or 0)
+                        recent_uses += float(h_entry.get("uses") or 0)
+                    except (TypeError, ValueError):
+                        pass
+                    day_dt = parse_timestamp_utc(h_entry.get("day"))
+                    if day_dt is not None and (latest_day_dt is None or day_dt > latest_day_dt):
+                        latest_day_dt = day_dt
+
+                pub_dt = _parse_dt_utc(card.get("published_at"), latest_day_dt or now)
+                eff_dt = latest_day_dt if (latest_day_dt is not None and pub_dt < cutoff) else pub_dt
+                if eff_dt < cutoff:
+                    continue
+
+                desc = str(card.get("description") or "").strip()
+                provider = str(card.get("provider_name") or "").strip()
+                rec = by_url.get(url)
+                if rec is None:
+                    by_url[url] = {
+                        "url": url,
+                        "title": title,
+                        "summary": desc[:1000],
+                        "provider": provider,
+                        "accounts": recent_accounts,
+                        "uses": recent_uses,
+                        "instances": {inst},
+                        "pub_dt": eff_dt,
+                    }
+                else:
+                    rec["accounts"] += recent_accounts
+                    rec["uses"] += recent_uses
+                    rec["instances"].add(inst)
+                    if eff_dt > rec["pub_dt"]:
+                        rec["pub_dt"] = eff_dt
+                    if len(desc) > len(rec["summary"]):
+                        rec["summary"] = desc[:1000]
+        except Exception as exc:
+            safe_exc = redact_secrets(repr(exc))
+            log.warning("Mastodon collector exception for %s: %s", inst, safe_exc)
+            errors.append(safe_exc)
+
+    signals: list[ExternalSignal] = []
+    for rec in by_url.values():
+        if rec["accounts"] < float(min_accounts):
+            continue
+        age_h = max(1.0, (now - rec["pub_dt"]).total_seconds() / 3600.0)
+        inst_list = sorted(rec["instances"])
+        tags = [t.lower() for t in [rec["provider"]] + inst_list if t][:6]
+        signals.append(
+            ExternalSignal(
+                signal_id=_make_signal_id("mastodon", rec["url"]),
+                platform="mastodon",
+                source_name=f"Mastodon ({', '.join(inst_list)})",
+                url=rec["url"],
+                title=rec["title"][:220],
+                summary=rec["summary"],
+                published_at_utc=rec["pub_dt"].isoformat(),
+                fetched_at_utc=now_iso,
+                score=round(float(rec["accounts"]), 2),
+                comments=0.0,
+                shares=round(float(rec["uses"]), 2),
+                tags=tags,
+                age_hours=age_h,
+            )
+        )
+
+    signals.sort(key=lambda s: (s.score + 1.5 * s.shares) / s.age_hours, reverse=True)
+    signals = signals[:max_items]
+    status = "ok" if signals or not errors else "error"
+    return signals, CollectorStatus("mastodon", True, status, len(signals), "; ".join(errors[:2]))
+
+
+def collect_techmeme_clusters(
+    session: requests.Session,
+    lookback_hours: int = 48,
+    max_items: int = 30,
+) -> tuple[list[ExternalSignal], CollectorStatus]:
+    """Fetch live Techmeme frontpage story clusters via public RSS XML (zero auth, Layer L3).
+
+    Techmeme's clustered link count inside each RSS item description is a reliable $0 proxy
+    for real-time tech-media & Tech Twitter consensus velocity. Extracts the lead external
+    article URL so exact artifact linking joins Techmeme with HN, Bluesky, and Mastodon.
+    """
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    cutoff = now - timedelta(hours=max(1, int(lookback_hours)))
+
+    try:
+        resp = session.get("https://www.techmeme.com/feed.xml", timeout=15)
+        if resp.status_code != 200:
+            msg = redact_secrets(f"HTTP {resp.status_code}: {resp.text[:140]}")
+            log.warning("Techmeme collector failed: %s", msg)
+            return [], CollectorStatus("techmeme", True, "error", 0, msg)
+
+        raw_bytes = resp.content or b""
+        if len(raw_bytes) > _MAX_XML_BYTES:
+            return [], CollectorStatus("techmeme", True, "error", 0, "RSS payload exceeded 2 MB safety cap")
+        if b"<!ENTITY" in raw_bytes or b"<!DOCTYPE" in raw_bytes:
+            return [], CollectorStatus("techmeme", True, "error", 0, "Rejected XML with DOCTYPE/ENTITY declaration")
+
+        root = ET.fromstring(raw_bytes)
+        signals: list[ExternalSignal] = []
+        seen_urls: set[str] = set()
+
+        for item in root.findall(".//item"):
+            title = html.unescape(str(item.findtext("title") or "")).strip()
+            tm_link = canonicalize_url(str(item.findtext("link") or ""))
+            if not title:
+                continue
+
+            pub_dt = _parse_dt_utc(item.findtext("pubDate"), now)
+            if pub_dt < cutoff:
+                continue
+
+            desc_html = str(item.findtext("description") or "")
+            parser = _AnchorExtractor()
+            parser.feed(desc_html)
+
+            ext_urls: list[str] = []
+            seen_ext: set[str] = set()
+            for href in parser.hrefs:
+                c_url = canonicalize_url(href)
+                if not c_url or not is_safe_http_url(c_url) or c_url in seen_ext:
+                    continue
+                host = urlsplit(c_url).netloc.lower().removeprefix("www.")
+                if host in _TECHMEME_INTERNAL_HOSTS:
+                    continue
+                seen_ext.add(c_url)
+                ext_urls.append(c_url)
+
+            lead_url = ext_urls[0] if ext_urls else tm_link
+            if not lead_url or not is_safe_http_url(lead_url) or lead_url in seen_urls:
+                continue
+            seen_urls.add(lead_url)
+
+            discussion_links = max(0, len(ext_urls) - 1)
+            plain_summary = " ".join(" ".join(parser.text_parts).split())[:1000]
+            age_h = max(1.0, (now - pub_dt).total_seconds() / 3600.0)
+            score = round(float(max(1, len(ext_urls))) * 5.0, 2)
+            comments = round(float(discussion_links) * 3.0, 2)
+
+            signals.append(
+                ExternalSignal(
+                    signal_id=_make_signal_id("techmeme", lead_url),
+                    platform="techmeme",
+                    source_name="Techmeme",
+                    url=lead_url,
+                    title=title[:220],
+                    summary=plain_summary,
+                    published_at_utc=pub_dt.isoformat(),
+                    fetched_at_utc=now_iso,
+                    score=score,
+                    comments=comments,
+                    shares=float(discussion_links),
+                    tags=["techmeme", "media_cluster"],
+                    age_hours=age_h,
+                )
+            )
+
+        signals.sort(key=lambda s: (s.score + 2.0 * s.comments) / s.age_hours, reverse=True)
+        signals = signals[:max_items]
+        return signals, CollectorStatus("techmeme", True, "ok", len(signals))
+    except Exception as exc:
+        safe_exc = redact_secrets(repr(exc))
+        log.warning("Techmeme collector exception: %s", safe_exc)
+        return [], CollectorStatus("techmeme", True, "error", 0, safe_exc)
+
+
 def collect_reddit_oauth(
     session: requests.Session,
     client_id: str,
@@ -551,7 +1405,7 @@ def collect_reddit_oauth(
     subreddits: list[str],
     lookback_hours: int = 48,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Optional authenticated Reddit OAuth collector (never uses broken unauthenticated .json)."""
+    """Legacy optional Reddit OAuth collector (disabled by default; Reddit retired self-service API)."""
     if not client_id or not client_secret:
         return [], CollectorStatus("reddit", False, "skipped_no_credentials", 0, "REDDIT_CLIENT_ID/SECRET not set")
 
@@ -632,7 +1486,7 @@ def collect_x_api_v2(
     queries: list[str],
     lookback_hours: int = 48,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Optional official X API v2 Recent Search collector."""
+    """Optional official X API v2 Recent Search collector (disabled when X_BEARER_TOKEN is blank)."""
     if not bearer_token:
         return [], CollectorStatus("x_twitter", False, "skipped_no_credentials", 0, "X_BEARER_TOKEN not set")
 
@@ -706,11 +1560,71 @@ def collect_all_external_signals(
     lookback_hours: int = 48,
     session: requests.Session | None = None,
 ) -> tuple[list[ExternalSignal], list[CollectorStatus]]:
-    """Run all enabled external trend collectors and return deduplicated signals + status report."""
+    """Run all enabled external trend collectors (L1/L2/L3) and return deduplicated signals + status."""
     http = session or build_http_session()
     all_signals: list[ExternalSignal] = []
     statuses: list[CollectorStatus] = []
 
+    github_token = os.getenv("GITHUB_TOKEN", "").strip()
+
+    # --- Layer L1: Artifact Ignition (HF Trending Models/Spaces, HF Papers, GitHub Velocity & Core Releases) ---
+    if _env_bool("ENABLE_HF_TRENDING_MODELS_COLLECTOR", True):
+        sigs, st = collect_hf_trending_models(
+            session=http,
+            max_models=int(os.getenv("HF_TRENDING_MODELS_MAX_ITEMS", "30")),
+            include_spaces=_env_bool("ENABLE_HF_TRENDING_SPACES", True),
+            max_spaces=int(os.getenv("HF_TRENDING_SPACES_MAX_ITEMS", "12")),
+            min_trending_score=float(os.getenv("HF_MIN_TRENDING_SCORE", "1.0")),
+            min_likes=int(os.getenv("HF_MIN_MODEL_LIKES", "5")),
+        )
+        all_signals.extend(sigs)
+        statuses.append(st)
+    else:
+        statuses.append(CollectorStatus("hf_trending_models", False, "disabled"))
+
+    if _env_bool("ENABLE_HF_PAPERS_COLLECTOR", True):
+        sigs, st = collect_hf_daily_papers(
+            session=http,
+            max_items=int(os.getenv("HF_PAPERS_MAX_ITEMS", "30")),
+        )
+        all_signals.extend(sigs)
+        statuses.append(st)
+    else:
+        statuses.append(CollectorStatus("hf_daily_papers", False, "disabled"))
+
+    if _env_bool("ENABLE_GITHUB_COLLECTOR", True):
+        sigs, st = collect_github_velocity(
+            session=http,
+            lookback_days=int(os.getenv("GITHUB_LOOKBACK_DAYS", "14")),
+            min_stars=int(os.getenv("GITHUB_MIN_STARS", "25")),
+            max_items=int(os.getenv("GITHUB_MAX_ITEMS", "30")),
+            github_token=github_token,
+        )
+        all_signals.extend(sigs)
+        statuses.append(st)
+    else:
+        statuses.append(CollectorStatus("github", False, "disabled"))
+
+    if _env_bool("ENABLE_GITHUB_RELEASES_COLLECTOR", True):
+        raw_core_repos = os.getenv("GITHUB_CORE_REPOS")
+        core_repos = (
+            [r.strip() for r in raw_core_repos.split(",") if r.strip()]
+            if raw_core_repos is not None
+            else list(DEFAULT_GITHUB_CORE_REPOS)
+        )
+        sigs, st = collect_github_core_releases(
+            session=http,
+            repos=core_repos,
+            lookback_days=int(os.getenv("GITHUB_RELEASES_LOOKBACK_DAYS", "7")),
+            max_items=int(os.getenv("GITHUB_RELEASES_MAX_ITEMS", "25")),
+            github_token=github_token,
+        )
+        all_signals.extend(sigs)
+        statuses.append(st)
+    else:
+        statuses.append(CollectorStatus("github_releases", False, "disabled"))
+
+    # --- Layer L2: Builder & Curated Social (HN, Lobste.rs, Bluesky Public/Auth, Mastodon) ---
     if _env_bool("ENABLE_HN_COLLECTOR", True):
         raw_hn_domain = os.getenv("HN_DOMAIN_QUERIES")
         if raw_hn_domain is None:
@@ -730,29 +1644,6 @@ def collect_all_external_signals(
     else:
         statuses.append(CollectorStatus("hacker_news", False, "disabled"))
 
-    if _env_bool("ENABLE_GITHUB_COLLECTOR", True):
-        sigs, st = collect_github_velocity(
-            session=http,
-            lookback_days=int(os.getenv("GITHUB_LOOKBACK_DAYS", "14")),
-            min_stars=int(os.getenv("GITHUB_MIN_STARS", "25")),
-            max_items=int(os.getenv("GITHUB_MAX_ITEMS", "30")),
-            github_token=os.getenv("GITHUB_TOKEN", "").strip(),
-        )
-        all_signals.extend(sigs)
-        statuses.append(st)
-    else:
-        statuses.append(CollectorStatus("github", False, "disabled"))
-
-    if _env_bool("ENABLE_HF_PAPERS_COLLECTOR", True):
-        sigs, st = collect_hf_daily_papers(
-            session=http,
-            max_items=int(os.getenv("HF_PAPERS_MAX_ITEMS", "30")),
-        )
-        all_signals.extend(sigs)
-        statuses.append(st)
-    else:
-        statuses.append(CollectorStatus("hf_daily_papers", False, "disabled"))
-
     if _env_bool("ENABLE_LOBSTERS_COLLECTOR", True):
         sigs, st = collect_lobsters(
             session=http,
@@ -764,43 +1655,106 @@ def collect_all_external_signals(
     else:
         statuses.append(CollectorStatus("lobsters", False, "disabled"))
 
-    # Optional authenticated social collectors
-    bsky_sigs, bsky_st = collect_bluesky_authenticated(
-        session=http,
-        handle=os.getenv("BLUESKY_HANDLE", "").strip(),
-        app_password=os.getenv("BLUESKY_APP_PASSWORD", "").strip(),
-        lookback_hours=lookback_hours,
-    )
-    all_signals.extend(bsky_sigs)
-    statuses.append(bsky_st)
+    if _env_bool("ENABLE_BLUESKY_PUBLIC_COLLECTOR", True):
+        raw_bsky_feeds = os.getenv("BLUESKY_PUBLIC_FEEDS", "").strip()
+        bsky_feeds = [u.strip() for u in raw_bsky_feeds.split(",") if u.strip()] if raw_bsky_feeds else None
+        raw_bsky_q = os.getenv("BLUESKY_FEED_QUERIES")
+        bsky_queries = (
+            [q.strip() for q in raw_bsky_q.split(",") if q.strip()]
+            if raw_bsky_q is not None
+            else list(DEFAULT_BLUESKY_FEED_QUERIES)
+        )
+        sigs, st = collect_bluesky_public_feeds(
+            session=http,
+            feed_uris=bsky_feeds,
+            discovery_queries=bsky_queries,
+            lookback_hours=lookback_hours,
+            min_engagement=float(os.getenv("BLUESKY_MIN_ENGAGEMENT", "10.0")),
+            max_items=int(os.getenv("BLUESKY_MAX_ITEMS", "30")),
+        )
+        all_signals.extend(sigs)
+        statuses.append(st)
+    else:
+        statuses.append(CollectorStatus("bluesky_public", False, "disabled"))
 
-    subs = [
-        s.strip()
-        for s in os.getenv(
-            "REDDIT_SUBREDDITS",
-            "semiconductors,hardware,LocalLLaMA,MachineLearning,biotech,robotics,QuantumComputing",
-        ).split(",")
-        if s.strip()
-    ]
-    reddit_sigs, reddit_st = collect_reddit_oauth(
-        session=http,
-        client_id=os.getenv("REDDIT_CLIENT_ID", "").strip(),
-        client_secret=os.getenv("REDDIT_CLIENT_SECRET", "").strip(),
-        subreddits=subs,
-        lookback_hours=lookback_hours,
-    )
-    all_signals.extend(reddit_sigs)
-    statuses.append(reddit_st)
+    bsky_handle = os.getenv("BLUESKY_HANDLE", "").strip()
+    bsky_pwd = os.getenv("BLUESKY_APP_PASSWORD", "").strip()
+    if bsky_handle and bsky_pwd:
+        bsky_sigs, bsky_st = collect_bluesky_authenticated(
+            session=http,
+            handle=bsky_handle,
+            app_password=bsky_pwd,
+            lookback_hours=lookback_hours,
+        )
+        all_signals.extend(bsky_sigs)
+        statuses.append(bsky_st)
 
-    x_queries = [q.strip() for q in os.getenv("X_SEARCH_QUERIES", "").split(",") if q.strip()]
-    x_sigs, x_st = collect_x_api_v2(
-        session=http,
-        bearer_token=os.getenv("X_BEARER_TOKEN", "").strip(),
-        queries=x_queries,
-        lookback_hours=lookback_hours,
-    )
-    all_signals.extend(x_sigs)
-    statuses.append(x_st)
+    if _env_bool("ENABLE_MASTODON_COLLECTOR", True):
+        raw_masto = os.getenv("MASTODON_INSTANCES")
+        masto_instances = (
+            [h.strip() for h in raw_masto.split(",") if h.strip()]
+            if raw_masto is not None
+            else list(DEFAULT_MASTODON_INSTANCES)
+        )
+        sigs, st = collect_mastodon_trending_links(
+            session=http,
+            instances=masto_instances,
+            lookback_hours=max(lookback_hours, 72),
+            min_accounts=int(os.getenv("MASTODON_MIN_ACCOUNTS", "3")),
+            max_items=int(os.getenv("MASTODON_MAX_ITEMS", "30")),
+        )
+        all_signals.extend(sigs)
+        statuses.append(st)
+    else:
+        statuses.append(CollectorStatus("mastodon", False, "disabled"))
+
+    # --- Layer L3: Media & Consensus (Techmeme public RSS; optional X API v2; retired Reddit OAuth) ---
+    if _env_bool("ENABLE_TECHMEME_COLLECTOR", True):
+        sigs, st = collect_techmeme_clusters(
+            session=http,
+            lookback_hours=lookback_hours,
+            max_items=int(os.getenv("TECHMEME_MAX_ITEMS", "30")),
+        )
+        all_signals.extend(sigs)
+        statuses.append(st)
+    else:
+        statuses.append(CollectorStatus("techmeme", False, "disabled"))
+
+    # Reddit self-service API retired: opt-in only via ENABLE_REDDIT_COLLECTOR=true
+    if _env_bool("ENABLE_REDDIT_COLLECTOR", False):
+        subs = [
+            s.strip()
+            for s in os.getenv(
+                "REDDIT_SUBREDDITS",
+                "semiconductors,hardware,LocalLLaMA,MachineLearning,biotech,robotics,QuantumComputing",
+            ).split(",")
+            if s.strip()
+        ]
+        reddit_sigs, reddit_st = collect_reddit_oauth(
+            session=http,
+            client_id=os.getenv("REDDIT_CLIENT_ID", "").strip(),
+            client_secret=os.getenv("REDDIT_CLIENT_SECRET", "").strip(),
+            subreddits=subs,
+            lookback_hours=lookback_hours,
+        )
+        all_signals.extend(reddit_sigs)
+        statuses.append(reddit_st)
+    else:
+        statuses.append(CollectorStatus("reddit", False, "disabled", 0, "Retired by default"))
+
+    x_token = os.getenv("X_BEARER_TOKEN", "").strip()
+    if x_token:
+        x_queries = [q.strip() for q in os.getenv("X_SEARCH_QUERIES", "").split(",") if q.strip()]
+        x_sigs, x_st = collect_x_api_v2(
+            session=http,
+            bearer_token=x_token,
+            queries=x_queries,
+            lookback_hours=lookback_hours,
+        )
+        all_signals.extend(x_sigs)
+        statuses.append(x_st)
+    else:
+        statuses.append(CollectorStatus("x_twitter", False, "skipped_no_credentials", 0, "X_BEARER_TOKEN not set"))
 
     # Deduplicate exact (platform, url) pairs
     deduped: list[ExternalSignal] = []
