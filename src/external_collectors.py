@@ -17,6 +17,13 @@
   * Bellwether Market Ticker Anomalies (`src/market_catalysts.py` via Yahoo Finance public v8 chart JSON)
   * Polymarket Tech/AI Odds Shocks (`src/market_catalysts.py` via public Gamma API)
   * Optional X API v2 (`X_BEARER_TOKEN`) and retired Reddit OAuth (disabled by default)
+
+Design guarantees:
+- Never mixes upstream bot SQLite items into external trend discovery.
+- Every collector queries time-bounded, velocity-relevant live endpoints.
+- Non-200 HTTP errors are logged explicitly and surfaced in `CollectorStatus` (with secrets redacted).
+- Validates URL schemes, instance hosts, GitHub slugs, and AT-URIs before issuing requests.
+- Filters automated GitHub CI/nightly/RC tags and non-technical HN monthly job/hiring meta-threads.
 """
 
 from __future__ import annotations
@@ -57,6 +64,9 @@ TRACKING_PARAMS = {
 _UNSAFE_URL_SCHEMES = frozenset({"javascript", "data", "vbscript", "file", "blob"})
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
+# Single-term domain queries for Algolia HN `search_by_date` (Algolia HN query
+# does not support boolean OR syntax, so each query is a concise single term).
+# Covers AI hardware/packaging/memory/photonics, AI software/kernels, and frontier deep-tech.
 DEFAULT_HN_DOMAIN_QUERIES: tuple[str, ...] = (
     "nvidia",
     "tsmc",
@@ -72,6 +82,8 @@ DEFAULT_HN_DOMAIN_QUERIES: tuple[str, ...] = (
     "biotech",
 )
 
+# Flagship open-source AI, kernel, compiler, serving, and quantum infrastructure repos
+# tracked for milestone releases (prevents `created:>14d` novelty-only bias).
 DEFAULT_GITHUB_CORE_REPOS: tuple[str, ...] = (
     "vllm-project/vllm",
     "sgl-project/sglang",
@@ -87,23 +99,28 @@ DEFAULT_GITHUB_CORE_REPOS: tuple[str, ...] = (
     "ROCm/ROCm",
 )
 
+# Public Mastodon tech/ML/systems instances exposing `/api/v1/trends/links` with zero auth
 DEFAULT_MASTODON_INSTANCES: tuple[str, ...] = (
     "hachyderm.io",
     "sigmoid.social",
     "fosstodon.org",
 )
 
+# Default search terms used to auto-discover live Bluesky public feeds on `public.api.bsky.app`
+# when `BLUESKY_PUBLIC_FEEDS` is left blank.
 DEFAULT_BLUESKY_FEED_QUERIES: tuple[str, ...] = (
     "ai",
     "tech",
     "science",
 )
 
+# Strictly excludes recurring non-technical HN job/hiring meta-threads without banning Show HN.
 _HN_HIRING_META_RE = re.compile(
     r"^(?:ask\s+hn\s*[:\-–—]?\s*(?:who\s+is\s+hiring|who\s+wants\s+to\s+be\s+hired|freelancer\??)|.+\bis\s+hiring\s*\()",
     re.IGNORECASE,
 )
 
+# Excludes automated CI/nightly/commit-counter/RC tags on GitHub Core Releases
 _AUTO_RELEASE_TAG_RE = re.compile(
     r"^(?:"
     r"(?:ciflow|viable|trunk|nightly|canary|snapshot|dev|ci|auto|test)(?:[/._-]|$)"
@@ -116,6 +133,8 @@ _AUTO_RELEASE_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Identifies routine repackaged quant mirrors on HF Trending Models so low-traction mirrors
+# don't crowd out original open-weight model drops (high-traction quants still pass).
 _HF_QUANT_MIRROR_RE = re.compile(
     r"(?:^|/)(?:bartowski|unsloth|lmstudio-community|mradermacher|thebloke)/|(?:-|_)(?:gguf|awq|exl2|gptq|mlx)(?:$|[-_])",
     re.IGNORECASE,
@@ -127,6 +146,19 @@ _BSKY_MEDIA_ONLY_HOSTS = frozenset(
 
 _TECHMEME_INTERNAL_HOSTS = frozenset(
     {"techmeme.com", "mediagazer.com", "memeorandum.com", "wesmart.com"}
+)
+
+# Repos that publish rolling numeric build tags (e.g. llama.cpp `b13077`): allow only when
+# community reactions confirm a notable build rather than ingesting every automated commit tag.
+_BUILD_TAG_EXEMPT_REPOS = frozenset({"ggml-org/llama.cpp"})
+_ROLLING_BUILD_TAG_RE = re.compile(r"^[br]\d{4,}$", re.IGNORECASE)
+_BSKY_ANTI_AI_FEED_RE = re.compile(
+    r"\b(?:anti[\s-]?ai|no[\s-]?ai|ai[\s-]?free|ban[\s-]?ai)\b",
+    re.IGNORECASE,
+)
+_TECHMEME_SPONSORED_RE = re.compile(
+    r"(?:^\[?sponsored\]?\b|\(sponsored\)\s*$)",
+    re.IGNORECASE,
 )
 
 _MARKDOWN_NOISE_RE = re.compile(r"[#*`>\[\]]+|https?://\S+")
@@ -203,6 +235,13 @@ def _make_signal_id(platform: str, canonical_url: str) -> str:
 
 
 def _extract_bluesky_post_url(post: dict[str, Any]) -> tuple[str, str]:
+    """Return `(canonical_url, embed_title)` for a Bluesky post.
+
+    Prefers an embedded external article/paper/repo URL when present so exact artifact
+    linking merges Bluesky posts with HN, HF Papers, GitHub, Mastodon, and Techmeme;
+    falls back to a safe `https://bsky.app/profile/{handle}/post/{rkey}` web permalink
+    (never emitting raw `at://` URIs that fail HTTP link validation).
+    """
     embed = post.get("embed") if isinstance(post.get("embed"), dict) else {}
     ext = embed.get("external") if isinstance(embed.get("external"), dict) else None
     if ext is None and isinstance(embed.get("media"), dict):
@@ -313,6 +352,7 @@ def collect_hacker_news(
         log.warning("HN Algolia collector exception: %s", safe_exc)
         return [], CollectorStatus("hacker_news", True, "error", 0, safe_exc)
 
+    # Domain-targeted single-term queries capture emerging vertical stories before frontpage saturation
     clean_queries = [q.strip() for q in (domain_queries or []) if q and q.strip()]
     for term in clean_queries:
         try:
@@ -341,6 +381,7 @@ def collect_hacker_news(
     general_signals.sort(key=vel_key, reverse=True)
     domain_signals.sort(key=vel_key, reverse=True)
 
+    # Reserve slots for domain-targeted stories so general HN frontpage items cannot crowd them out
     if domain_signals:
         domain_budget = min(len(domain_signals), max(10, max_items // 2))
         general_budget = max(0, max_items - domain_budget)
@@ -377,6 +418,7 @@ def collect_github_velocity(
     if github_token:
         headers["Authorization"] = f"Bearer {github_token}"
 
+    # Each query stays strictly within GitHub Search API's 5-operator boolean limit
     queries = (
         f"created:>{created_after} stars:>={min_stars} (llm OR inference OR cuda OR triton OR kernel OR agent)",
         f"created:>{created_after} stars:>={min_stars} (semiconductor OR riscv OR robotics OR quantum OR biotech OR photonics)",
@@ -461,7 +503,12 @@ def collect_github_core_releases(
     max_items: int = 25,
     github_token: str = "",
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Fetch recent milestone releases from flagship AI/compute/systems/quantum repos (Layer L1)."""
+    """Fetch recent milestone releases from flagship AI/compute/systems/quantum repos (Layer L1).
+
+    Fixes `created:>14d` novelty-only bias by surfacing major releases on established
+    infrastructure (vLLM, SGLang, PyTorch, Triton, TensorRT-LLM, etc.) while filtering
+    drafts, prereleases, and automated CI/nightly/commit-counter tags.
+    """
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     cutoff = now - timedelta(days=max(1, int(lookback_days)))
@@ -494,7 +541,7 @@ def collect_github_core_releases(
         try:
             resp = session.get(
                 f"https://api.github.com/repos/{slug}/releases",
-                params={"per_page": 5},
+                params={"per_page": 20},
                 headers=headers,
                 timeout=12,
             )
@@ -518,6 +565,7 @@ def collect_github_core_releases(
             payload = resp.json()
             releases = payload if isinstance(payload, list) else []
             repo_short = slug.split("/", 1)[1]
+            slug_low = slug.lower()
 
             for rel in releases:
                 if not isinstance(rel, dict):
@@ -525,8 +573,18 @@ def collect_github_core_releases(
                 if rel.get("draft") or rel.get("prerelease"):
                     continue
                 tag = str(rel.get("tag_name") or "").strip()
-                if not tag or _AUTO_RELEASE_TAG_RE.search(tag):
+                if not tag:
                     continue
+                reactions_obj = rel.get("reactions") if isinstance(rel.get("reactions"), dict) else {}
+                reactions = float(reactions_obj.get("total_count") or 0.0)
+                if _AUTO_RELEASE_TAG_RE.search(tag):
+                    # Allow rolling build-number tags (e.g. llama.cpp b13077) only when reactions confirm impact
+                    if not (
+                        slug_low in _BUILD_TAG_EXEMPT_REPOS
+                        and _ROLLING_BUILD_TAG_RE.fullmatch(tag)
+                        and reactions >= 5.0
+                    ):
+                        continue
                 pub_dt = _parse_dt_utc(rel.get("published_at") or rel.get("created_at"), now)
                 if pub_dt < cutoff:
                     continue
@@ -544,8 +602,6 @@ def collect_github_core_releases(
                 body_raw = str(rel.get("body") or "")
                 body_clean = " ".join(_MARKDOWN_NOISE_RE.sub(" ", body_raw).split())[:800]
 
-                reactions_obj = rel.get("reactions") if isinstance(rel.get("reactions"), dict) else {}
-                reactions = float(reactions_obj.get("total_count") or 0.0)
                 age_h = max(1.0, (now - pub_dt).total_seconds() / 3600.0)
                 score = round(10.0 + reactions * 4.0, 2)
 
@@ -560,7 +616,7 @@ def collect_github_core_releases(
                         published_at_utc=pub_dt.isoformat(),
                         fetched_at_utc=now_iso,
                         score=score,
-                        comments=reactions,
+                        comments=0.0,
                         shares=0.0,
                         tags=[repo_short.lower(), "release", tag.lower()][:6],
                         age_hours=age_h,
@@ -571,7 +627,7 @@ def collect_github_core_releases(
             log.warning("GitHub Core Releases exception for %s: %s", slug, safe_exc)
             errors.append(safe_exc)
 
-    signals.sort(key=lambda s: (s.score + 2.0 * s.comments) / s.age_hours, reverse=True)
+    signals.sort(key=lambda s: s.score / s.age_hours, reverse=True)
     signals = signals[:max_items]
     status = "ok" if signals or not errors else "error"
     return signals, CollectorStatus("github_releases", True, status, len(signals), "; ".join(errors[:2]))
@@ -585,13 +641,18 @@ def collect_hf_trending_models(
     min_trending_score: float = 1.0,
     min_likes: int = 5,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Fetch live trending open-weight models (and optionally Spaces) from Hugging Face Hub API (Layer L1)."""
+    """Fetch live trending open-weight models (and optionally Spaces) from Hugging Face Hub API (Layer L1).
+
+    Uses the public unauthenticated `/api/models?sort=trendingScore` JSON endpoint with explicit
+    `expand[]` fields so open-weight drops & benchmark demos are captured hours before HN pickup.
+    """
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     signals: list[ExternalSignal] = []
     seen_urls: set[str] = set()
     errors: list[str] = []
 
+    # 1. Trending Models
     try:
         fetch_limit = min(100, max(20, int(max_models) * 2))
         params: list[tuple[str, str]] = [
@@ -625,9 +686,13 @@ def collect_hf_trending_models(
                 trending_score = float(entry.get("trendingScore") or 0.0)
                 likes = float(entry.get("likes") or 0.0)
                 downloads = float(entry.get("downloads") or 0.0)
-                if trending_score < min_trending_score and likes < min_likes:
+                if trending_score < min_trending_score or likes < min_likes:
                     continue
-                if _HF_QUANT_MIRROR_RE.search(repo_id) and trending_score < 10.0 and likes < 40.0:
+                # Suppress low-traction repackaged GGUF/quant mirrors while preserving viral quant waves
+                if _HF_QUANT_MIRROR_RE.search(repo_id) and (
+                    trending_score < max(10.0, min_trending_score * 5.0)
+                    or likes < max(40.0, min_likes * 4.0)
+                ):
                     continue
 
                 url = canonicalize_url(f"https://huggingface.co/{repo_id}")
@@ -652,7 +717,9 @@ def collect_hf_trending_models(
                     if isinstance(t, str) and t.lower().startswith("arxiv:")
                 ]
 
-                pub_dt = _parse_dt_utc(entry.get("lastModified") or entry.get("createdAt"), now)
+                # Prefer `createdAt` over `lastModified` so README edits on old high-like repos
+                # cannot reset `age_hours` to 1.0 and fabricate massive velocity spikes.
+                pub_dt = _parse_dt_utc(entry.get("createdAt") or entry.get("lastModified"), now)
                 age_h = min(168.0, max(1.0, (now - pub_dt).total_seconds() / 3600.0))
 
                 task_label = f" ({pipeline_tag})" if pipeline_tag else ""
@@ -668,7 +735,7 @@ def collect_hf_trending_models(
                     f"tags: {', '.join(tags[:6])}" if tags else "",
                 ]
                 summary = "; ".join(p for p in summary_parts if p)[:1000]
-                score = round(max(trending_score * 5.0, likes), 2)
+                score = round(trending_score * 5.0 + min(25.0, math.log1p(max(0.0, likes)) * 3.0), 2)
                 shares = round(min(500.0, math.log1p(max(0.0, downloads)) * 10.0), 2)
 
                 model_signals.append(
@@ -695,6 +762,7 @@ def collect_hf_trending_models(
         log.warning("HF Trending Models collector exception: %s", safe_exc)
         errors.append(safe_exc)
 
+    # 2. Optional Trending Spaces (live demos/benchmarks; separate platform to preserve model baselines)
     if include_spaces and max_spaces > 0:
         try:
             sp_params: list[tuple[str, str]] = [
@@ -725,7 +793,7 @@ def collect_hf_trending_models(
                         continue
                     trending_score = float(entry.get("trendingScore") or 0.0)
                     likes = float(entry.get("likes") or 0.0)
-                    if trending_score < max(2.0, min_trending_score) and likes < max(15.0, min_likes):
+                    if trending_score < max(2.0, min_trending_score) or likes < max(15.0, min_likes):
                         continue
                     url = canonicalize_url(f"https://huggingface.co/spaces/{repo_id}")
                     if not url or not is_safe_http_url(url) or url in seen_urls:
@@ -737,13 +805,13 @@ def collect_hf_trending_models(
                         for t in (entry.get("tags") or [])
                         if isinstance(t, str) and t.strip() and not t.startswith("region:")
                     ][:8]
-                    pub_dt = _parse_dt_utc(entry.get("lastModified") or entry.get("createdAt"), now)
+                    pub_dt = _parse_dt_utc(entry.get("createdAt") or entry.get("lastModified"), now)
                     age_h = min(168.0, max(1.0, (now - pub_dt).total_seconds() / 3600.0))
-                    score = round(max(trending_score * 5.0, likes), 2)
+                    score = round(trending_score * 5.0 + min(25.0, math.log1p(max(0.0, likes)) * 3.0), 2)
                     space_signals.append(
                         ExternalSignal(
-                            signal_id=_make_signal_id("hf_trending_models", url),
-                            platform="hf_trending_models",
+                            signal_id=_make_signal_id("hf_trending_spaces", url),
+                            platform="hf_trending_spaces",
                             source_name="Hugging Face Trending Spaces",
                             url=url,
                             title=f"HF Space {repo_id}"[:220],
@@ -900,7 +968,13 @@ def collect_bluesky_public_feeds(
     min_engagement: float = 10.0,
     max_items: int = 30,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Zero-auth Bluesky public AppView collector (`public.api.bsky.app`, Layer L2)."""
+    """Zero-auth Bluesky public AppView collector (`public.api.bsky.app`, Layer L2).
+
+    Reads configured `BLUESKY_PUBLIC_FEEDS` AT-URIs or auto-discovers top public AI/tech/science
+    feeds via `app.bsky.unspecced.getPopularFeedGenerators`, then fetches posts via
+    `app.bsky.feed.getFeed`. Extracts embedded external article/paper/repo URLs when present so
+    exact artifact linking joins Bluesky with HN, HF Papers, GitHub, Mastodon, and Techmeme.
+    """
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     cutoff = now - timedelta(hours=max(1, int(lookback_hours)))
@@ -947,8 +1021,12 @@ def collect_bluesky_public_feeds(
                         continue
                     if int(fg.get("likeCount") or 0) < 10:
                         continue
+                    disp_raw = str(fg.get("displayName") or f"Bluesky ({q})").strip()
+                    fg_desc = str(fg.get("description") or "").strip()
+                    if _BSKY_ANTI_AI_FEED_RE.search(f"{disp_raw} {fg_desc}"):
+                        continue
                     seen_feed_uris.add(uri)
-                    disp = str(fg.get("displayName") or f"Bluesky ({q})").strip()[:60]
+                    disp = disp_raw[:60]
                     resolved_feeds.append((uri, disp))
                     picked += 1
                     if picked >= 2 or len(resolved_feeds) >= 5:
@@ -965,6 +1043,7 @@ def collect_bluesky_public_feeds(
         return [], CollectorStatus("bluesky_public", True, status, 0, "; ".join(errors[:2]) or "No public feeds resolved")
 
     signals_by_url: dict[str, ExternalSignal] = {}
+    seen_post_uris: set[str] = set()
     for feed_uri, feed_label in resolved_feeds:
         try:
             resp = session.get(
@@ -984,6 +1063,11 @@ def collect_bluesky_public_feeds(
                 post = item.get("post") if isinstance(item, dict) else None
                 if not isinstance(post, dict):
                     continue
+                post_uri = str(post.get("uri") or "").strip()
+                if post_uri:
+                    if post_uri in seen_post_uris:
+                        continue
+                    seen_post_uris.add(post_uri)
                 record = post.get("record") if isinstance(post.get("record"), dict) else {}
                 text = str(record.get("text") or "").strip()
                 if not text:
@@ -1023,10 +1107,17 @@ def collect_bluesky_public_feeds(
                 if prev is None:
                     signals_by_url[url] = sig
                 else:
+                    prev_eng = prev.score + 2.0 * prev.comments + 1.5 * prev.shares
+                    sig_eng = sig.score + 2.0 * sig.comments + 1.5 * sig.shares
                     prev.score += sig.score
                     prev.comments += sig.comments
                     prev.shares += sig.shares
-                    prev.age_hours = min(prev.age_hours, sig.age_hours)
+                    total_eng = prev_eng + sig_eng
+                    if total_eng > 0.0:
+                        prev.age_hours = round(
+                            (prev.age_hours * prev_eng + sig.age_hours * sig_eng) / total_eng,
+                            3,
+                        )
         except Exception as exc:
             safe_exc = redact_secrets(repr(exc))
             log.warning("Bluesky public getFeed (%s) exception: %s", feed_label, safe_exc)
@@ -1128,7 +1219,11 @@ def collect_mastodon_trending_links(
     min_accounts: int = 3,
     max_items: int = 30,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Fetch trending external links across curated tech/AI Mastodon instances (zero auth, Layer L2)."""
+    """Fetch trending external links across curated tech/AI Mastodon instances (zero auth, Layer L2).
+
+    Queries `/api/v1/trends/links` on validated public instances (default: `hachyderm.io`,
+    `sigmoid.social`, `fosstodon.org`) and deduplicates federated share counts via max().
+    """
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     cutoff = now - timedelta(hours=max(1, int(lookback_hours)))
@@ -1191,7 +1286,10 @@ def collect_mastodon_trending_links(
                         latest_day_dt = day_dt
 
                 pub_dt = _parse_dt_utc(card.get("published_at"), latest_day_dt or now)
-                eff_dt = latest_day_dt if (latest_day_dt is not None and pub_dt < cutoff) else pub_dt
+                used_day_bucket = latest_day_dt is not None and (
+                    not card.get("published_at") or pub_dt < cutoff
+                )
+                eff_dt = latest_day_dt if (used_day_bucket and latest_day_dt is not None) else pub_dt
                 if eff_dt < cutoff:
                     continue
 
@@ -1208,13 +1306,16 @@ def collect_mastodon_trending_links(
                         "uses": recent_uses,
                         "instances": {inst},
                         "pub_dt": eff_dt,
+                        "used_day_bucket": used_day_bucket,
                     }
                 else:
-                    rec["accounts"] += recent_accounts
-                    rec["uses"] += recent_uses
+                    # Mastodon instances federate posts; take max() instead of summing overlapping counts.
+                    rec["accounts"] = max(rec["accounts"], recent_accounts)
+                    rec["uses"] = max(rec["uses"], recent_uses)
                     rec["instances"].add(inst)
                     if eff_dt > rec["pub_dt"]:
                         rec["pub_dt"] = eff_dt
+                        rec["used_day_bucket"] = used_day_bucket
                     if len(desc) > len(rec["summary"]):
                         rec["summary"] = desc[:1000]
         except Exception as exc:
@@ -1226,7 +1327,8 @@ def collect_mastodon_trending_links(
     for rec in by_url.values():
         if rec["accounts"] < float(min_accounts):
             continue
-        age_h = max(1.0, (now - rec["pub_dt"]).total_seconds() / 3600.0)
+        min_age = 12.0 if rec.get("used_day_bucket") else 1.0
+        age_h = max(min_age, (now - rec["pub_dt"]).total_seconds() / 3600.0)
         inst_list = sorted(rec["instances"])
         tags = [t.lower() for t in [rec["provider"]] + inst_list if t][:6]
         signals.append(
@@ -1258,7 +1360,12 @@ def collect_techmeme_clusters(
     lookback_hours: int = 48,
     max_items: int = 30,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
-    """Fetch live Techmeme frontpage story clusters via public RSS XML (zero auth, Layer L3)."""
+    """Fetch live Techmeme frontpage story clusters via public RSS XML (zero auth, Layer L3).
+
+    Techmeme's clustered link count inside each RSS item description is a reliable $0 proxy
+    for real-time tech-media & Tech Twitter consensus velocity. Extracts the lead external
+    article URL so exact artifact linking joins Techmeme with HN, Bluesky, and Mastodon.
+    """
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
     cutoff = now - timedelta(hours=max(1, int(lookback_hours)))
@@ -1283,7 +1390,7 @@ def collect_techmeme_clusters(
         for item in root.findall(".//item"):
             title = html.unescape(str(item.findtext("title") or "")).strip()
             tm_link = canonicalize_url(str(item.findtext("link") or ""))
-            if not title:
+            if not title or _TECHMEME_SPONSORED_RE.search(title):
                 continue
 
             pub_dt = _parse_dt_utc(item.findtext("pubDate"), now)
@@ -1315,7 +1422,6 @@ def collect_techmeme_clusters(
             plain_summary = " ".join(" ".join(parser.text_parts).split())[:1000]
             age_h = max(1.0, (now - pub_dt).total_seconds() / 3600.0)
             score = round(float(max(1, len(ext_urls))) * 5.0, 2)
-            comments = round(float(discussion_links) * 3.0, 2)
 
             signals.append(
                 ExternalSignal(
@@ -1328,14 +1434,14 @@ def collect_techmeme_clusters(
                     published_at_utc=pub_dt.isoformat(),
                     fetched_at_utc=now_iso,
                     score=score,
-                    comments=comments,
+                    comments=0.0,
                     shares=float(discussion_links),
                     tags=["techmeme", "media_cluster"],
                     age_hours=age_h,
                 )
             )
 
-        signals.sort(key=lambda s: (s.score + 2.0 * s.comments) / s.age_hours, reverse=True)
+        signals.sort(key=lambda s: (s.score + 1.5 * s.shares) / s.age_hours, reverse=True)
         signals = signals[:max_items]
         return signals, CollectorStatus("techmeme", True, "ok", len(signals))
     except Exception as exc:
@@ -1518,7 +1624,7 @@ def collect_all_external_signals(
 
     github_token = os.getenv("GITHUB_TOKEN", "").strip()
 
-    # --- Layer L1: Artifact Ignition ---
+    # --- Layer L1: Artifact Ignition (HF Trending Models/Spaces, HF Papers, GitHub Velocity & Core Releases) ---
     if _env_bool("ENABLE_HF_TRENDING_MODELS_COLLECTOR", True):
         sigs, st = collect_hf_trending_models(
             session=http,
@@ -1575,7 +1681,7 @@ def collect_all_external_signals(
     else:
         statuses.append(CollectorStatus("github_releases", False, "disabled"))
 
-    # --- Layer L2: Builder & Curated Social ---
+    # --- Layer L2: Builder & Curated Social (HN, Lobste.rs, Bluesky Public/Auth, Mastodon) ---
     if _env_bool("ENABLE_HN_COLLECTOR", True):
         raw_hn_domain = os.getenv("HN_DOMAIN_QUERIES")
         if raw_hn_domain is None:
@@ -1659,7 +1765,7 @@ def collect_all_external_signals(
     else:
         statuses.append(CollectorStatus("mastodon", False, "disabled"))
 
-    # --- Layer L3: Media, Market & Real-Money Shocks ---
+    # --- Layer L3: Media, Market & Real-Money Shocks (Techmeme, Yahoo anomalies, Polymarket) ---
     if _env_bool("ENABLE_TECHMEME_COLLECTOR", True):
         sigs, st = collect_techmeme_clusters(
             session=http,
@@ -1674,6 +1780,7 @@ def collect_all_external_signals(
     # Lazy import avoids circular dependency with `src/market_catalysts.py`
     from src.market_catalysts import (
         DEFAULT_MARKET_TICKERS,
+        YAHOO_BROWSER_USER_AGENT,
         collect_market_ticker_anomalies,
         collect_polymarket_shocks,
     )
@@ -1685,8 +1792,18 @@ def collect_all_external_signals(
             if raw_tickers is not None
             else list(DEFAULT_MARKET_TICKERS)
         )
+        market_http = (
+            session
+            if session is not None
+            else build_http_session(
+                total_retries=1,
+                backoff_factor=0.5,
+                user_agent=YAHOO_BROWSER_USER_AGENT,
+                retry_on_429=False,
+            )
+        )
         sigs, cats, st = collect_market_ticker_anomalies(
-            session=http,
+            session=market_http,
             tickers=ticker_list,
             min_pct_move=float(os.getenv("MARKET_MIN_PCT_MOVE", "3.5")),
             min_return_z=float(os.getenv("MARKET_MIN_RETURN_Z", "1.8")),

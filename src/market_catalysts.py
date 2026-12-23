@@ -5,20 +5,23 @@ Zero extra pip dependencies (pure `requests` + stdlib + `numpy` — safe for 1 v
    - Queries Yahoo Finance public v8 chart JSON (`/v8/finance/chart/{symbol}?range=1mo&interval=1d`).
    - Computes trailing 20-day return z-score and median-normalized relative volume (strictly
      excluding the latest bar from its own baseline) and fires ONLY on genuine statistical shocks
-     (e.g., |pct_change| >= 3.5% AND (|return_z| >= 1.8 OR rel_volume >= 1.6 OR |pct_change| >= 6.0%)).
+     (|pct_change| >= min_pct_move AND (|return_z| >= min_return_z OR rel_volume >= min_rel_volume)).
    - Rejects stale weekend/holiday bars older than `max_bar_age_hours` (default 36h) so Friday
      moves do not keep re-firing all weekend.
 2. Polymarket Tech/AI Odds-Shock Detector (`collect_polymarket_shocks`):
-   - Queries Polymarket public Gamma API (`https://gamma-api.polymarket.com/markets`).
+   - Queries Polymarket public Gamma API (`https://gamma-api.polymarket.com/markets`), paginating
+     past high-volume sports/crypto markets (up to 300 active contracts).
    - Filters strictly to technology, AI, semiconductors, space, energy, robotics, quantum, and
      biotech contracts (excluding sports, politics, pop culture, and bare crypto price bets).
-   - Fires ONLY on genuine 24h odds repricing shocks (|prob_delta_24h| >= 8pp AND volume24hr >= $15k).
+   - Fires ONLY on genuine 24h odds repricing shocks (|prob_delta_24h| >= 8pp AND volume24hr >= $15k)
+     and deduplicates per sub-market slug/id so multi-outcome events never drop sibling outcomes.
 3. Entity-Catalyst Reverse Retrieval (`retrieve_catalyst_db_context`):
    - Solves Track 2A's text-to-text blind spot when a stock or prediction market reprices BEFORE
      Hacker News or GitHub publishes a headline.
    - Matches active L3 catalysts directly against recent (<=168h) high-conviction DB records
      using context-aware entity boundaries (blocking robotics "arm", electrical "18A",
-     "meta-learning", and satellite "constellation" false positives) + dense/sparse semantic alignment.
+     "meta-learning", and satellite "constellation" false positives) + dense/sparse semantic alignment,
+     with `StateStore` cooldown persistence so recurring daemon cycles do not spam repeat alerts.
 """
 
 from __future__ import annotations
@@ -49,10 +52,17 @@ from src.similarity import (
     compute_tfidf_sparse,
     sparse_cosine_similarity_matrix,
 )
+from src.state_store import StateStore
 from src.time_utils import resolve_item_freshness_utc
 from src.trend_detector import _artifact_key
 
 log = logging.getLogger(__name__)
+
+# Browser-like UA used on dedicated no-429-retry Yahoo Finance session to avoid instant bot-UA blocks
+YAHOO_BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 # Bellwether AI hardware, foundry, memory, lithography, compute, power & quantum tickers
 # mapped to `(company_name, entity_aliases, domain_keywords)` for reverse DB retrieval.
@@ -105,7 +115,7 @@ _POLYMARKET_TECH_RE = re.compile(
     r"openai|anthropic|claude|gpt-?\d|gemini|deepseek|xai|grok|llama|mistral|qwen|agi|superintelligence"
     r"|ai\s+(?:model|lab|chip|chips|agent|safety|regulation|benchmark|frontier|datacenter)"
     r"|nvidia|tsmc|asml|semiconductor|chip\s+(?:ban|tariff|export)|hbm4|blackwell|rubin|foundry|lithography"
-    r"|spacex|starship|blue\s+origin|rocket\s+lab|humanoid|optimus|waymo|robotaxi"
+    r"|spacex|starship|blue\s+origin|rocket\s+lab|humanoid|robotics?|optimus|waymo|robotaxi"
     r"|quantum\s+(?:computer|computing|supremacy|qubit)|fusion\s+(?:energy|reactor|ignition)|smr|nuclear\s+reactor"
     r"|fda\s+approv|crispr|gene\s+therapy|clinical\s+trial|biotech|neuralink|brain-computer"
     r"|apple\s+(?:ai|intelligence|vision|chip)|tesla\s+(?:fsd|optimus|robotaxi)|tiktok\s+ban|antitrust.*(?:google|nvidia|apple|meta)"
@@ -201,6 +211,7 @@ def collect_market_ticker_anomalies(
     min_rel_volume: float = 1.6,
     max_bar_age_hours: float = 36.0,
     max_items: int = 12,
+    min_std_floor: float = 1.0,
     now_utc: datetime | None = None,
 ) -> tuple[list[ExternalSignal], list[MarketCatalyst], CollectorStatus]:
     """Detect statistically abnormal daily moves on AI/semiconductor/deep-tech bellwethers (Layer L3).
@@ -249,7 +260,8 @@ def collect_market_ticker_anomalies(
                 continue
 
             checked += 1
-            chart = resp.json().get("chart") if isinstance(resp.json(), dict) else {}
+            raw_json = resp.json()
+            chart = raw_json.get("chart") if isinstance(raw_json, dict) else {}
             results = chart.get("result") if isinstance(chart, dict) else None
             if not results or not isinstance(results[0], dict):
                 continue
@@ -259,9 +271,10 @@ def collect_market_ticker_anomalies(
             quotes = ((res0.get("indicators") or {}).get("quote") or [{}])[0] or {}
             closes_raw = quotes.get("close") or []
             vols_raw = quotes.get("volume") or []
+            vols_padded = list(vols_raw) + [0.0] * max(0, len(timestamps) - len(vols_raw))
 
             bars: list[tuple[int, float, float]] = []
-            for ts_v, c_v, v_v in zip(timestamps, closes_raw, vols_raw):
+            for ts_v, c_v, v_v in zip(timestamps, closes_raw, vols_padded):
                 if ts_v is None or c_v is None:
                     continue
                 try:
@@ -298,7 +311,7 @@ def collect_market_ticker_anomalies(
             if len(hist_returns) >= 4:
                 mean_r = sum(hist_returns) / len(hist_returns)
                 var_r = sum((r - mean_r) ** 2 for r in hist_returns) / max(1, len(hist_returns) - 1)
-                std_r = max(1.0, math.sqrt(var_r))  # 1.0% floor prevents tiny-vol false alarms
+                std_r = max(float(min_std_floor), math.sqrt(var_r))
                 return_z = (pct_change - mean_r) / std_r
             else:
                 return_z = pct_change / 2.5
@@ -307,10 +320,11 @@ def collect_market_ticker_anomalies(
             med_vol = _median(hist_vols) if hist_vols else 0.0
             rel_vol = (last_vol / med_vol) if (med_vol > 0.0 and last_vol > 0.0) else 1.0
 
+            # Strictly require statistical return z-score OR abnormal relative volume confirmation
+            # so high-beta names (OKLO, IONQ, SMCI, TSLA) cannot bypass on routine ±6% noise swings.
             is_anomaly = (
                 abs(return_z) >= float(min_return_z)
                 or rel_vol >= float(min_rel_volume)
-                or abs_pct >= max(6.0, float(min_pct_move) * 1.7)
             )
             if not is_anomaly:
                 continue
@@ -426,51 +440,68 @@ def collect_polymarket_shocks(
     min_prob_shift: float = 0.08,
     min_volume_24h: float = 15000.0,
     max_items: int = 12,
+    max_pages: int = 3,
     now_utc: datetime | None = None,
 ) -> tuple[list[ExternalSignal], list[MarketCatalyst], CollectorStatus]:
     """Detect real-money 24h odds repricing shocks on AI/tech/semiconductor/deep-tech Polymarket contracts (Layer L3)."""
     now = now_utc or datetime.now(timezone.utc)
     now_iso = now.isoformat()
 
-    try:
-        resp = session.get(
-            "https://gamma-api.polymarket.com/markets",
-            params={
-                "active": "true",
-                "closed": "false",
-                "archived": "false",
-                "order": "volume24hr",
-                "ascending": "false",
-                "limit": 100,
-            },
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            msg = redact_secrets(f"HTTP {resp.status_code}: {resp.text[:140]}")
-            log.warning("Polymarket collector failed: %s", msg)
-            return [], [], CollectorStatus("polymarket", True, "error", 0, msg)
+    markets: list[dict[str, Any]] = []
+    page_size = 100
+    for page_idx in range(max(1, int(max_pages))):
+        try:
+            resp = session.get(
+                "https://gamma-api.polymarket.com/markets",
+                params={
+                    "active": "true",
+                    "closed": "false",
+                    "archived": "false",
+                    "order": "volume24hr",
+                    "ascending": "false",
+                    "limit": page_size,
+                    "offset": page_idx * page_size,
+                },
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                msg = redact_secrets(f"HTTP {resp.status_code}: {resp.text[:140]}")
+                log.warning("Polymarket collector failed (page %d): %s", page_idx, msg)
+                if not markets:
+                    return [], [], CollectorStatus("polymarket", True, "error", 0, msg)
+                break
 
-        payload = resp.json()
-        markets = payload if isinstance(payload, list) else []
-    except Exception as exc:
-        safe_exc = redact_secrets(repr(exc))
-        log.warning("Polymarket collector exception: %s", safe_exc)
-        return [], [], CollectorStatus("polymarket", True, "error", 0, safe_exc)
+            payload = resp.json()
+            page_items = [m for m in payload if isinstance(m, dict)] if isinstance(payload, list) else []
+            markets.extend(page_items)
+            if len(page_items) < page_size:
+                break
+            # Stop paginating once volume24hr drops below our liquidity floor
+            try:
+                last_vol = float(page_items[-1].get("volume24hr") or page_items[-1].get("volume24hrClob") or 0.0)
+                if last_vol < float(min_volume_24h):
+                    break
+            except (TypeError, ValueError):
+                pass
+        except Exception as exc:
+            safe_exc = redact_secrets(repr(exc))
+            log.warning("Polymarket collector exception: %s", safe_exc)
+            if not markets:
+                return [], [], CollectorStatus("polymarket", True, "error", 0, safe_exc)
+            break
 
     signals: list[ExternalSignal] = []
     catalysts: list[MarketCatalyst] = []
-    seen_urls: set[str] = set()
+    seen_market_keys: set[str] = set()
 
     for mkt in markets:
-        if not isinstance(mkt, dict):
-            continue
         question = str(mkt.get("question") or "").strip()
         if not question:
             continue
 
         desc = str(mkt.get("description") or "").strip()
         check_text = f"{question} {desc[:240]}"
-        if _POLYMARKET_EXCLUDE_RE.search(question):
+        if _POLYMARKET_EXCLUDE_RE.search(check_text):
             continue
         if not _POLYMARKET_TECH_RE.search(check_text):
             continue
@@ -492,19 +523,25 @@ def collect_polymarket_shocks(
 
         prob_now = _parse_yes_probability(mkt.get("outcomePrices"))
         slug = str(mkt.get("slug") or "").strip().strip("/")
+        mkt_id = str(mkt.get("id") or "").strip()
         events = mkt.get("events") if isinstance(mkt.get("events"), list) else []
         event_slug = (
             str(events[0].get("slug") or "").strip().strip("/")
             if events and isinstance(events[0], dict)
             else ""
         )
-        url_slug = event_slug or slug
-        if not url_slug:
+        market_key = slug or mkt_id or event_slug
+        if not market_key or market_key in seen_market_keys:
             continue
-        url = canonicalize_url(f"https://polymarket.com/event/{url_slug}")
-        if not url or not is_safe_http_url(url) or url in seen_urls:
+
+        if event_slug and slug and event_slug != slug:
+            raw_url = f"https://polymarket.com/event/{event_slug}?market={slug}"
+        else:
+            raw_url = f"https://polymarket.com/event/{event_slug or slug or mkt_id}"
+        url = canonicalize_url(raw_url)
+        if not url or not is_safe_http_url(url):
             continue
-        seen_urls.add(url)
+        seen_market_keys.add(market_key)
 
         delta_pp = prob_delta * 100.0
         sign = "+" if delta_pp > 0 else ""
@@ -529,7 +566,7 @@ def collect_polymarket_shocks(
         ).strip()
 
         eng_score = round(abs(delta_pp) * 4.0 + math.log1p(vol_24h / 1000.0) * 12.0, 2)
-        cat_id = _make_catalyst_id("polymarket", url)
+        cat_id = _make_catalyst_id("polymarket", market_key)
 
         catalysts.append(
             MarketCatalyst(
@@ -562,7 +599,8 @@ def collect_polymarket_shocks(
                 comments=0.0,
                 shares=round(math.log1p(vol_24h / 1000.0) * 10.0, 2),
                 tags=list(dict.fromkeys(["polymarket"] + entities[:4] + keywords[:3]))[:8],
-                age_hours=2.0,
+                # Matches the 24h `oneDayPriceChange` window so Output 1 velocity isn't inflated 12x
+                age_hours=24.0,
             )
         )
 
@@ -649,10 +687,13 @@ def retrieve_catalyst_db_context(
     exclude_urls: set[str] | None = None,
     embedding_engine: EmbeddingEngine | None = None,
     llm_client: Any | None = None,
+    state_store: StateStore | None = None,
     lookback_hours: int = 168,
     min_relevance: float = 7.5,
+    min_context_score: float = 42.0,
     max_per_catalyst: int = 2,
     max_total_matches: int = 5,
+    cooldown_hours: int = 36,
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Entity-Catalyst Reverse Retrieval: pair active L3 market/Polymarket shocks directly with
@@ -663,6 +704,12 @@ def retrieve_catalyst_db_context(
     now = now_utc or datetime.now(timezone.utc)
     excluded_urls = exclude_urls or set()
     excluded_keys = {_artifact_key(u) or canonicalize_url(u) for u in excluded_urls if u}
+
+    prior_alerts = (
+        state_store.get_catalyst_alert_history(lookback_hours=cooldown_hours, now_utc=now)
+        if (state_store is not None and cooldown_hours > 0)
+        else {}
+    )
 
     eligible: list[tuple[BotDBItem, float]] = []
     seen_keys: set[str] = set()
@@ -738,13 +785,14 @@ def retrieve_catalyst_db_context(
             cat_pts = 10.0 * max(0.0, min(1.0, float(cat.catalyst_strength) / 100.0))
             ctx_score = round(min(100.0, ent_pts + sem_pts + rel_pts + recency_pts + cat_pts), 1)
 
-            if ctx_score < 42.0:
+            if ctx_score < float(min_context_score):
                 continue
             raw_candidates.append((ctx_score, cat, item, age_h, matched_ents, sem_sim))
 
     raw_candidates.sort(key=lambda r: (r[0], r[2].relevance_score, -r[3]), reverse=True)
 
     results: list[CatalystContextMatch] = []
+    persist_records: list[dict[str, Any]] = []
     used_item_keys: set[str] = set()
     per_cat_count: dict[str, int] = {}
     llm_checks = 0
@@ -758,6 +806,9 @@ def retrieve_catalyst_db_context(
             continue
         ik = _artifact_key(item.url) or canonicalize_url(item.url)
         if ik in used_item_keys:
+            continue
+        alert_dedup_key = f"{cat.catalyst_id}:{ik}"
+        if alert_dedup_key in prior_alerts:
             continue
 
         llm_verified: bool | None = None
@@ -797,6 +848,13 @@ def retrieve_catalyst_db_context(
 
         used_item_keys.add(ik)
         per_cat_count[cat.catalyst_id] = per_cat_count.get(cat.catalyst_id, 0) + 1
+        persist_records.append(
+            {
+                "dedup_key": alert_dedup_key,
+                "catalyst_id": cat.catalyst_id,
+                "url": item.url,
+            }
+        )
         results.append(
             CatalystContextMatch(
                 catalyst_id=cat.catalyst_id,
@@ -824,5 +882,8 @@ def retrieve_catalyst_db_context(
                 llm_verified=llm_verified,
             )
         )
+
+    if state_store is not None and persist_records:
+        state_store.record_catalyst_alerts(persist_records, surfaced_at_utc=now.isoformat())
 
     return [r.to_dict() for r in results]
