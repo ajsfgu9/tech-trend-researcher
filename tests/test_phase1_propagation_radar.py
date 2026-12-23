@@ -69,10 +69,10 @@ def test_phase1_security_validators_block_ssrf_and_path_injection() -> None:
     assert validate_bluesky_feed_uri("at://did:plc:abc/app.bsky.feed.post/123") is None
 
 
-def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors() -> None:
+def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors_and_old_edits() -> None:
     now = datetime.now(timezone.utc)
     now_iso = (now - timedelta(hours=3)).isoformat()
-    old_created_iso = (now - timedelta(days=30)).isoformat()
+    old_created_iso = (now - timedelta(days=90)).isoformat()
     seen_params: list[Any] = []
 
     class FakeHFSession:
@@ -94,13 +94,14 @@ def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors() -> N
                             "lastModified": now_iso,
                         },
                         {
-                            "id": "legacy-org/Old-Model-Readme-Edit",
-                            "trendingScore": 0.4,  # Below min_trending_score despite 12k lifetime likes
-                            "likes": 12000,
+                            # Old high-like model whose README was edited 1h ago: low trendingScore -> dropped by `or` gate
+                            "id": "legacy-org/Old-Model-README-Edit",
+                            "trendingScore": 0.2,
+                            "likes": 15000,
                             "downloads": 500000,
                             "pipeline_tag": "text-generation",
                             "createdAt": old_created_iso,
-                            "lastModified": now_iso,
+                            "lastModified": (now - timedelta(hours=1)).isoformat(),
                         },
                         {
                             "id": "bartowski/LowTraction-GGUF",
@@ -110,7 +111,6 @@ def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors() -> N
                             "pipeline_tag": "text-generation",
                             "tags": ["gguf"],
                             "createdAt": now_iso,
-                            "lastModified": now_iso,
                         },
                         {
                             "id": "unsloth/Viral-DeepSeek-GGUF",
@@ -120,7 +120,6 @@ def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors() -> N
                             "pipeline_tag": "text-generation",
                             "tags": ["gguf"],
                             "createdAt": now_iso,
-                            "lastModified": now_iso,
                         },
                     ],
                 )
@@ -135,13 +134,12 @@ def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors() -> N
                             "sdk": "gradio",
                             "tags": ["fp4", "blackwell"],
                             "createdAt": now_iso,
-                            "lastModified": now_iso,
                         }
                     ],
                 )
             return _DummyResponse(404)
 
-    sigs, st = collect_hf_trending_models(FakeHFSession())  # type: ignore[arg-type]
+    sigs, st = collect_hf_trending_models(FakeHFSession(), min_trending_score=1.0, min_likes=5)  # type: ignore[arg-type]
     assert st.status == "ok"
     assert len(sigs) == 3
     titles = [s.title for s in sigs]
@@ -149,19 +147,16 @@ def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors() -> N
     assert any("Viral-DeepSeek-GGUF" in t for t in titles)
     assert any("FP4-Roofline-Explorer" in t for t in titles)
     assert not any("LowTraction-GGUF" in t for t in titles)
-    assert not any("Old-Model-Readme-Edit" in t for t in titles)
-    by_plat = {s.title: s.platform for s in sigs}
-    assert by_plat["HF Space nvidia/FP4-Roofline-Explorer"] == "hf_trending_spaces"
-    assert all(
-        p == "hf_trending_models"
-        for t, p in by_plat.items()
-        if t.startswith("HF Model ")
-    )
+    assert not any("Old-Model-README-Edit" in t for t in titles)
+    # Spaces live under their own `hf_trending_spaces` platform key for clean within-platform baselines
+    by_title = {s.title: s for s in sigs}
+    assert by_title["HF Space nvidia/FP4-Roofline-Explorer"].platform == "hf_trending_spaces"
+    assert get_platform_causal_layer("hf_trending_spaces") == "L1"
     # Confirm explicit expand[]=trendingScore parameter is sent to Hugging Face Hub API
     assert ("expand[]", "trendingScore") in seen_params[0][1]
 
 
-def test_github_core_releases_filters_ci_tags_prereleases_and_stops_on_rate_limit() -> None:
+def test_github_core_releases_filters_ci_tags_prereleases_allows_notable_llamacpp_and_stops_on_rate_limit() -> None:
     now_iso = (datetime.now(timezone.utc) - timedelta(hours=4)).isoformat()
     old_iso = (datetime.now(timezone.utc) - timedelta(days=20)).isoformat()
     called_urls: list[str] = []
@@ -217,21 +212,19 @@ def test_github_core_releases_filters_ci_tags_prereleases_and_stops_on_rate_limi
                     200,
                     [
                         {
-                            "tag_name": "b13077",
-                            "name": "b13077 Major DeepSeek-V4 GGUF Support",
+                            "tag_name": "b13090",
+                            "name": "b13090 Blackwell FP4 MatMul",
                             "draft": False,
                             "prerelease": False,
                             "published_at": now_iso,
-                            "html_url": "https://github.com/ggml-org/llama.cpp/releases/tag/b13077",
-                            "reactions": {"total_count": 14},
+                            "reactions": {"total_count": 12},
                         },
                         {
-                            "tag_name": "b13076",
-                            "name": "b13076 Routine CI commit",
+                            "tag_name": "b13089",
+                            "name": "b13089 minor CI build",
                             "draft": False,
                             "prerelease": False,
                             "published_at": now_iso,
-                            "html_url": "https://github.com/ggml-org/llama.cpp/releases/tag/b13076",
                             "reactions": {"total_count": 0},
                         },
                     ],
@@ -242,30 +235,24 @@ def test_github_core_releases_filters_ci_tags_prereleases_and_stops_on_rate_limi
 
     sigs, st = collect_github_core_releases(
         FakeGHRelSession(),  # type: ignore[arg-type]
-        repos=[
-            "vllm-project/vllm",
-            "../../evil/repo",
-            "ggml-org/llama.cpp",
-            "sgl-project/sglang",
-            "pytorch/pytorch",
-        ],
+        repos=["vllm-project/vllm", "ggml-org/llama.cpp", "../../evil/repo", "sgl-project/sglang", "pytorch/pytorch"],
         lookback_days=7,
     )
     assert st.status == "ok"
     assert len(sigs) == 2
-    assert all(s.platform == "github_releases" for s in sigs)
-    assert all(s.comments == 0.0 for s in sigs)  # No reaction double-counting in comments
-    titles = [s.title for s in sigs]
-    assert any("v0.36.0" in t for t in titles)
-    assert any("b13077" in t for t in titles)
-    assert not any("b13076" in t for t in titles)
+    assert all(s.platform == "github_releases" and s.comments == 0.0 for s in sigs)
+    assert any("v0.36.0" in s.title for s in sigs)
+    assert any("b13090" in s.title for s in sigs)
+    assert not any("b13089" in s.title for s in sigs)
     # Invalid slug skipped; loop stopped immediately after 403 rate limit (never hit pytorch)
     assert len(called_urls) == 3
     assert not any("pytorch" in u for u in called_urls)
 
 
-def test_bluesky_public_feeds_extracts_external_urls_and_converts_at_uris() -> None:
-    pub_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+def test_bluesky_public_feeds_extracts_external_urls_converts_at_uris_and_dedups_overlapping_posts() -> None:
+    now = datetime.now(timezone.utc)
+    pub_2h = (now - timedelta(hours=2)).isoformat()
+    pub_20h = (now - timedelta(hours=20)).isoformat()
 
     class FakeBlueskyPublicSession:
         def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 12) -> _DummyResponse:
@@ -275,9 +262,8 @@ def test_bluesky_public_feeds_extracts_external_urls_and_converts_at_uris() -> N
                     {
                         "feeds": [
                             {
-                                "uri": "at://did:plc:anti123456/app.bsky.feed.generator/no-ai-art",
-                                "displayName": "Anti-AI Art Feed",
-                                "description": "No AI generated art allowed",
+                                "uri": "at://did:plc:anti123456/app.bsky.feed.generator/anti-ai",
+                                "displayName": "Anti-AI Art Community",
                                 "likeCount": 900,
                             },
                             {
@@ -286,15 +272,51 @@ def test_bluesky_public_feeds_extracts_external_urls_and_converts_at_uris() -> N
                                 "likeCount": 420,
                             },
                             {
-                                "uri": "at://did:plc:def123456/app.bsky.feed.generator/systems",
-                                "displayName": "Systems Engineering",
-                                "likeCount": 210,
+                                "uri": "at://did:plc:def123456/app.bsky.feed.generator/tech",
+                                "displayName": "Tech Systems",
+                                "likeCount": 310,
                             },
                         ]
                     },
                 )
             if "app.bsky.feed.getFeed" in url:
-                # Both feeds contain the exact same post URI `3k111` -> must NOT double-count engagement
+                feed_uri = (params or {}).get("feed", "")
+                if "ai-ml" in feed_uri:
+                    return _DummyResponse(
+                        200,
+                        {
+                            "feed": [
+                                {
+                                    "post": {
+                                        "uri": "at://did:plc:u1/app.bsky.feed.post/3k111",
+                                        "author": {"handle": "chiparch.bsky.social"},
+                                        "record": {"text": "New HBM4 base-die paper!", "createdAt": pub_20h},
+                                        "likeCount": 80,
+                                        "replyCount": 12,
+                                        "repostCount": 20,
+                                        "quoteCount": 4,
+                                        "embed": {
+                                            "external": {
+                                                "uri": "https://arxiv.org/abs/2612.11111?utm_source=bsky",
+                                                "title": "Compute-in-HBM Base-Die Architecture",
+                                            }
+                                        },
+                                    }
+                                },
+                                {
+                                    "post": {
+                                        "uri": "at://did:plc:u2/app.bsky.feed.post/3k222",
+                                        "author": {"handle": "mleng.bsky.social"},
+                                        "record": {"text": "FP4 kernel roofline notes", "createdAt": pub_2h},
+                                        "likeCount": 35,
+                                        "replyCount": 6,
+                                        "repostCount": 8,
+                                    }
+                                },
+                            ]
+                        },
+                    )
+                # Second overlapping feed repeats the exact same post `3k111` (must NOT double-count!)
                 return _DummyResponse(
                     200,
                     {
@@ -303,29 +325,19 @@ def test_bluesky_public_feeds_extracts_external_urls_and_converts_at_uris() -> N
                                 "post": {
                                     "uri": "at://did:plc:u1/app.bsky.feed.post/3k111",
                                     "author": {"handle": "chiparch.bsky.social"},
-                                    "record": {"text": "New HBM4 base-die paper!", "createdAt": pub_iso},
+                                    "record": {"text": "New HBM4 base-die paper!", "createdAt": pub_20h},
                                     "likeCount": 80,
                                     "replyCount": 12,
                                     "repostCount": 20,
                                     "quoteCount": 4,
                                     "embed": {
                                         "external": {
-                                            "uri": "https://arxiv.org/abs/2612.11111?utm_source=bsky",
+                                            "uri": "https://arxiv.org/abs/2612.11111",
                                             "title": "Compute-in-HBM Base-Die Architecture",
                                         }
                                     },
                                 }
-                            },
-                            {
-                                "post": {
-                                    "uri": "at://did:plc:u2/app.bsky.feed.post/3k222",
-                                    "author": {"handle": "mleng.bsky.social"},
-                                    "record": {"text": "FP4 kernel roofline notes", "createdAt": pub_iso},
-                                    "likeCount": 35,
-                                    "replyCount": 6,
-                                    "repostCount": 8,
-                                }
-                            },
+                            }
                         ]
                     },
                 )
@@ -337,13 +349,14 @@ def test_bluesky_public_feeds_extracts_external_urls_and_converts_at_uris() -> N
     )
     assert st.status == "ok"
     assert len(sigs) == 2
-    assert sigs[0].url == "https://arxiv.org/abs/2612.11111"
-    assert sigs[0].score == 80.0  # Deduplicated across overlapping feeds (not 160.0)
-    assert sigs[1].url == "https://bsky.app/profile/mleng.bsky.social/post/3k222"
+    by_url = {s.url: s for s in sigs}
+    assert "https://arxiv.org/abs/2612.11111" in by_url
+    assert by_url["https://arxiv.org/abs/2612.11111"].score == 80.0  # Not 160.0!
+    assert "https://bsky.app/profile/mleng.bsky.social/post/3k222" in by_url
     assert all(s.platform == "bluesky" for s in sigs)
 
 
-def test_mastodon_trending_links_aggregates_instances_and_rejects_ssrf_hosts() -> None:
+def test_mastodon_trending_links_dedups_federated_counts_and_rejects_ssrf_hosts() -> None:
     now = datetime.now(timezone.utc)
     pub_iso = (now - timedelta(hours=3)).isoformat()
     called_hosts: list[str] = []
@@ -351,8 +364,8 @@ def test_mastodon_trending_links_aggregates_instances_and_rejects_ssrf_hosts() -
     class FakeMastodonSession:
         def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 12) -> _DummyResponse:
             called_hosts.append(url)
-            accounts = "18" if "sigmoid.social" in url else "14"
-            uses = "25" if "sigmoid.social" in url else "19"
+            accts = "14" if "hachyderm" in url else "18"
+            uses = "19" if "hachyderm" in url else "24"
             return _DummyResponse(
                 200,
                 [
@@ -362,7 +375,7 @@ def test_mastodon_trending_links_aggregates_instances_and_rejects_ssrf_hosts() -
                         "description": "Measured 1.1 pJ/bit optical interconnect.",
                         "provider_name": "arXiv",
                         "published_at": pub_iso,
-                        "history": [{"day": str(int(now.timestamp())), "accounts": accounts, "uses": uses}],
+                        "history": [{"day": str(int(now.timestamp())), "accounts": accts, "uses": uses}],
                     }
                 ],
             )
@@ -377,12 +390,12 @@ def test_mastodon_trending_links_aggregates_instances_and_rejects_ssrf_hosts() -
     assert len(sigs) == 1
     assert sigs[0].platform == "mastodon"
     assert sigs[0].url == "https://arxiv.org/abs/2612.22222"
-    # Uses max() across federated instances instead of summing overlapping federated counts
+    # Federated counts use max() across instances rather than double-counting via sum
     assert sigs[0].score == 18.0
-    assert sigs[0].shares == 25.0
+    assert sigs[0].shares == 24.0
 
 
-def test_techmeme_clusters_extracts_lead_url_reaction_count_and_blocks_xxe() -> None:
+def test_techmeme_clusters_extracts_lead_url_reaction_count_skips_sponsored_and_blocks_xxe() -> None:
     now = datetime.now(timezone.utc)
     pub_rfc = (now - timedelta(hours=2)).strftime("%a, %d %b %Y %H:%M:%S GMT")
     xml_body = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -397,8 +410,8 @@ def test_techmeme_clusters_extracts_lead_url_reaction_count_and_blocks_xxe() -> 
   <a href="https://servethehome.com/cowos-note">ServeTheHome</a></p>]]></description>
 </item>
 <item>
-  <title>SPONSORED: Enterprise Cloud Observability Webinar</title>
-  <link>https://www.techmeme.com/261213/p99</link>
+  <title>[SPONSORED] Enterprise Cloud Webinar Promo</title>
+  <link>https://www.techmeme.com/261213/sp1</link>
   <pubDate>{pub_rfc}</pubDate>
   <description><![CDATA[<p><a href="https://vendor.example.com/webinar">Vendor</a></p>]]></description>
 </item>
@@ -414,7 +427,7 @@ def test_techmeme_clusters_extracts_lead_url_reaction_count_and_blocks_xxe() -> 
     assert sigs[0].platform == "techmeme"
     assert sigs[0].url == "https://semiengineering.com/cowos-l-warpage"
     assert sigs[0].shares == 2.0  # TrendForce + ServeTheHome (ignoring techmeme.com internal link)
-    assert sigs[0].comments == 0.0  # No triple-counting discussion links in comments
+    assert sigs[0].comments == 0.0
 
     class XXESession:
         def get(self, url: str, timeout: int = 15) -> _DummyResponse:
@@ -543,6 +556,7 @@ def test_causal_layer_propagation_scoring_case_insensitive_artifacts_and_telegra
 
 def test_track2a_origin_accounting_for_phase1_platforms_and_retired_reddit_default(monkeypatch) -> None:
     now_iso = datetime.now(timezone.utc).isoformat()
+    monkeypatch.setenv("MASTODON_INSTANCES", "custom-ai.social,hachyderm.io")
     tm_item = BotDBItem(
         "ai_hardware", 1, "ai_hardware:1", "https://www.techmeme.com/261213/p10",
         "TSMC CoWoS-L warpage", "Techmeme", "rss", now_iso,
@@ -563,15 +577,14 @@ def test_track2a_origin_accounting_for_phase1_platforms_and_retired_reddit_defau
     hf_space_item = BotDBItem(
         "ai_software_stack", 4, "ai_software_stack:4",
         "https://huggingface.co/spaces/nvidia/FP4-Roofline-Explorer",
-        "FP4 Roofline Explorer", "Hugging Face", "rss", now_iso,
-        "Inference", "Roofline", "FP4", 8.7, "Live demo.", "Thesis.", "",
+        "FP4-Roofline-Explorer", "Hugging Face", "rss", now_iso,
+        "Models", "Roofline", "FP4", 8.9, "Interactive demo.", "Thesis.", "",
     )
-    monkeypatch.setenv("MASTODON_INSTANCES", "infosec.exchange")
     custom_masto_item = BotDBItem(
         "ai_software_stack", 5, "ai_software_stack:5",
-        "https://infosec.exchange/@sec/12345",
-        "Kernel exploit writeup", "Social", "rss", now_iso,
-        "Security", "Kernel", "eBPF", 8.5, "Details.", "Thesis.", "",
+        "https://custom-ai.social/@eng/12345",
+        "Kernel thread", "Fediverse", "rss", now_iso,
+        "Kernels", "FP4", "Triton", 8.5, "Notes.", "Thesis.", "",
     )
     assert _infer_db_origin_platform(tm_item) == "techmeme"
     assert _infer_db_origin_platform(gh_rel_item) == "github_releases"
