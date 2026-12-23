@@ -232,6 +232,7 @@ def run_pipeline(
     catalyst_lookback_hours: int = 168,
     catalyst_min_relevance: float = 7.5,
     max_catalyst_context_matches: int = 5,
+    catalyst_cooldown_hours: int = 36,
     previral_lookback_hours: int = 72,
     previral_min_relevance: float = 7.0,
     max_previral_picks: int = 3,
@@ -244,6 +245,7 @@ def run_pipeline(
     convergence_min_relevance: float = 7.5,
     convergence_min_publishers: int = 2,
     max_specialist_convergence: int = 5,
+    convergence_cooldown_hours: int = 48,
     max_llm_trend_analyses: int = 8,
     max_llm_match_verifications: int = 15,
     llm_client: DualLLMClient | None = None,
@@ -328,17 +330,22 @@ def run_pipeline(
         exclude_urls=matched_urls,
         embedding_engine=embedder,
         llm_client=llm,
+        state_store=state_store,
         lookback_hours=catalyst_lookback_hours,
         min_relevance=catalyst_min_relevance,
         max_total_matches=max_catalyst_context_matches,
+        cooldown_hours=catalyst_cooldown_hours,
     )
     db_matches["catalyst_context_matches"] = catalyst_matches
     db_matches["catalyst_context_count"] = len(catalyst_matches)
 
     # Step 4B: Track 2B — Silence-by-default Dense-Semantic Tech Breakthrough × X Phoenix engine (<=72h)
+    previral_exclude_urls = matched_urls | {
+        str(cm.get("url") or "") for cm in catalyst_matches if cm.get("url")
+    }
     previral_picks = select_previral_standalone_picks(
         db_items=db_items,
-        exclude_urls=matched_urls,
+        exclude_urls=previral_exclude_urls,
         llm_client=llm,
         lookback_hours=previral_lookback_hours,
         min_relevance=previral_min_relevance,
@@ -360,10 +367,12 @@ def run_pipeline(
         db_items=db_items,
         external_trends=all_external_trends,
         embedding_engine=embedder,
+        state_store=state_store,
         lookback_hours=convergence_lookback_hours,
         min_relevance=convergence_min_relevance,
         min_independent_publishers=convergence_min_publishers,
         max_clusters=max_specialist_convergence,
+        cooldown_hours=convergence_cooldown_hours,
     )
     db_matches["specialist_convergence"] = specialist_conv
     db_matches["specialist_convergence_count"] = len(specialist_conv)
@@ -491,6 +500,7 @@ def main() -> None:
             catalyst_lookback_hours=int(os.getenv("CATALYST_LOOKBACK_HOURS", "168")),
             catalyst_min_relevance=float(os.getenv("CATALYST_MIN_RELEVANCE", "7.5")),
             max_catalyst_context_matches=int(os.getenv("MAX_CATALYST_CONTEXT_MATCHES", "5")),
+            catalyst_cooldown_hours=int(os.getenv("CATALYST_COOLDOWN_HOURS", "36")),
             previral_lookback_hours=int(os.getenv("PREVIRAL_LOOKBACK_HOURS", "72")),
             previral_min_relevance=float(os.getenv("PREVIRAL_MIN_RELEVANCE", "7.0")),
             max_previral_picks=int(os.getenv("MAX_PREVIRAL_PICKS", "3")),
@@ -503,6 +513,7 @@ def main() -> None:
             convergence_min_relevance=float(os.getenv("CONVERGENCE_MIN_RELEVANCE", "7.5")),
             convergence_min_publishers=int(os.getenv("CONVERGENCE_MIN_PUBLISHERS", "2")),
             max_specialist_convergence=int(os.getenv("MAX_SPECIALIST_CONVERGENCE", "5")),
+            convergence_cooldown_hours=int(os.getenv("CONVERGENCE_COOLDOWN_HOURS", "48")),
             max_llm_trend_analyses=int(os.getenv("MAX_LLM_TREND_ANALYSES", "8")),
             max_llm_match_verifications=int(os.getenv("MAX_LLM_MATCH_VERIFICATIONS", "15")),
             llm_client=llm_client,

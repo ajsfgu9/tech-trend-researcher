@@ -10,10 +10,12 @@ Architectural guarantees:
 - Reuses `EmbeddingEngine` (100% SQLite cache hits after Track 2A -> zero extra embedding cost)
   with transparent sparse TF-IDF fallback.
 - Enforces strict fail-closed freshness (`resolve_item_freshness_utc`) and excludes automated
-  GitHub CI/nightly/RC tags.
+  GitHub CI/nightly/RC tags (sharing `_AUTO_RELEASE_TAG_RE` from `external_collectors`).
 - Collapses exact artifact variants (`/abs/` vs `/pdf/`, `http`/`www`, `/index.html`) and
   identical normalized titles BEFORE counting independent publishers, so one paper ingested
   by two different bots NEVER triggers a false 2-source convergence alert.
+- Uses `StateStore` cooldown persistence so recurring daemon cycles do not re-alert unchanged
+  convergence clusters unless additional independent publishers join.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ from urllib.parse import unquote, urlsplit
 
 import numpy as np
 
-from src.external_collectors import canonicalize_url
+from src.external_collectors import _AUTO_RELEASE_TAG_RE, canonicalize_url
 from src.models import BotDBItem, ExternalTrendCluster, SpecialistConvergenceCluster
 from src.similarity import (
     EmbeddingEngine,
@@ -37,6 +39,7 @@ from src.similarity import (
     sparse_cosine_similarity_matrix,
     tokenize_technical,
 )
+from src.state_store import StateStore
 from src.time_utils import resolve_item_freshness_utc
 from src.trend_detector import (
     _agglomerative_average_linkage,
@@ -45,18 +48,6 @@ from src.trend_detector import (
 )
 
 log = logging.getLogger(__name__)
-
-_AUTO_GH_TAG_RE = re.compile(
-    r"^(?:"
-    r"(?:ciflow|viable|trunk|nightly|canary|snapshot|dev|ci|auto|test)(?:[/._-]|$)"
-    r"|[br]\d{4,}$"
-    r"|(?:nightly|weekly|daily|build|dev)[._-]?\d{6,8}"
-    r"|20\d{2}[._-]?\d{2}[._-]?\d{2}(?:[._-]|$)"
-    r")"
-    r"|(?:^|[._-])(?:rc|alpha|beta|pre)[._-]?\d+(?:$|[._-])"
-    r"|\d+(?:rc|alpha|beta)\d+$",
-    re.IGNORECASE,
-)
 
 
 def _is_automated_ci_release_url(url: str) -> bool:
@@ -67,13 +58,14 @@ def _is_automated_ci_release_url(url: str) -> bool:
     m = re.search(r"/releases/tag/(.+)$", unquote(parsed.path or ""), re.IGNORECASE)
     if not m:
         return False
-    return bool(_AUTO_GH_TAG_RE.search(m.group(1).strip("/")))
+    return bool(_AUTO_RELEASE_TAG_RE.search(m.group(1).strip("/")))
 
 
 def _publisher_family_key(item: BotDBItem) -> str:
     """Collapse sub-feeds (`arXiv / cs.AR`, `arXiv / cs.LG`) and URL mirrors into one publisher venue."""
     src = (item.source or "").strip().lower()
-    host = urlsplit((item.url or "").strip()).netloc.lower().removeprefix("www.")
+    parsed = urlsplit((item.url or "").strip())
+    host = parsed.netloc.lower().removeprefix("www.")
 
     if host.endswith("arxiv.org") or "arxiv" in src:
         return "arxiv"
@@ -81,9 +73,11 @@ def _publisher_family_key(item: BotDBItem) -> str:
         return "biorxiv"
     if host.endswith("medrxiv.org") or "medrxiv" in src:
         return "medrxiv"
-    if host == "github.com" or "github" in src:
-        parts = [p for p in urlsplit((item.url or "").strip()).path.split("/") if p]
+    if host == "github.com":
+        parts = [p for p in parsed.path.split("/") if p]
         return f"github:{parts[0].lower()}" if parts else "github"
+    if "github" in src and not host:
+        return "github"
     if host == "huggingface.co" or "hugging face" in src or "huggingface" in src:
         return "huggingface"
     if host == "news.ycombinator.com" or "hacker news" in src or src in {"hn", "hn_algolia"}:
@@ -97,12 +91,14 @@ def detect_specialist_convergence(
     db_items: list[BotDBItem],
     external_trends: list[ExternalTrendCluster] | None = None,
     embedding_engine: EmbeddingEngine | None = None,
+    state_store: StateStore | None = None,
     lookback_hours: int = 48,
     min_relevance: float = 7.5,
     min_independent_publishers: int = 2,
     dense_threshold: float = 0.74,
     sparse_threshold: float = 0.32,
     max_clusters: int = 5,
+    cooldown_hours: int = 48,
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Cluster fresh (<=48h) upstream bot DB records via UPGMA and surface topics where
@@ -111,9 +107,15 @@ def detect_specialist_convergence(
         return []
 
     now = now_utc or datetime.now(timezone.utc)
+    prior_clusters = (
+        state_store.get_convergence_alert_history(lookback_hours=cooldown_hours, now_utc=now)
+        if (state_store is not None and cooldown_hours > 0)
+        else {}
+    )
 
-    # 1. Strict fail-closed freshness filter + cross-bot artifact deduplication
+    # 1. Strict fail-closed freshness filter + cross-bot artifact deduplication (preserving all contributing bots)
     fresh_by_artifact: dict[str, tuple[BotDBItem, float]] = {}
+    bots_by_artifact: dict[str, set[str]] = {}
     for item in db_items:
         if not item.url or item.relevance_score < float(min_relevance):
             continue
@@ -133,21 +135,23 @@ def detect_specialist_convergence(
         akey = _artifact_key(item.url) or canonicalize_url(item.url)
         if not akey:
             continue
+        bots_by_artifact.setdefault(akey, set()).add(item.bot_name)
         prev = fresh_by_artifact.get(akey)
         if prev is None or (item.relevance_score, -age_h) > (prev[0].relevance_score, -prev[1]):
             fresh_by_artifact[akey] = (item, age_h)
 
-    fresh_entries = list(fresh_by_artifact.values())
+    fresh_entries = [(akey, it, age) for akey, (it, age) in fresh_by_artifact.items()]
     if len(fresh_entries) < max(2, int(min_independent_publishers)):
         return []
 
     # Cap to top 250 freshest/highest-conviction rows so UPGMA O(N^2) stays sub-50ms on 1 vCPU
     if len(fresh_entries) > 250:
-        fresh_entries.sort(key=lambda pair: (pair[0].relevance_score, -pair[1]), reverse=True)
+        fresh_entries.sort(key=lambda triple: (triple[1].relevance_score, -triple[2]), reverse=True)
         fresh_entries = fresh_entries[:250]
 
-    items = [p[0] for p in fresh_entries]
-    ages = [p[1] for p in fresh_entries]
+    akeys = [t[0] for t in fresh_entries]
+    items = [t[1] for t in fresh_entries]
+    ages = [t[2] for t in fresh_entries]
     texts = [it.match_text() for it in items]
 
     # 2. Compute pairwise similarity matrix (reusing cached OpenRouter embeddings when enabled)
@@ -171,8 +175,15 @@ def detect_specialist_convergence(
     # Order-independent UPGMA clustering
     cluster_indices = _agglomerative_average_linkage(raw_sim, eff_thresh)
 
-    # Prepare Output 1 external trend comparison (to tag EARLY vs. already confirmed externally)
+    # Prepare Output 1 external trend comparison (exact artifact keys + semantic cosine)
     ext_list = external_trends or []
+    ext_artifact_to_label: dict[str, str] = {}
+    for ext_t in ext_list:
+        for sig in ext_t.signals:
+            ek = _artifact_key(sig.url)
+            if ek and ek not in ext_artifact_to_label:
+                ext_artifact_to_label[ek] = ext_t.label[:90]
+
     ext_dense: np.ndarray | None = None
     ext_sparse: list[dict[str, float]] = []
     if ext_list:
@@ -197,7 +208,7 @@ def detect_specialist_convergence(
     ext_sat_thresh = 0.78 if (is_dense and ext_dense is not None) else 0.45
     near_dup_thresh = 0.94 if is_dense else 0.86
 
-    clusters: list[SpecialistConvergenceCluster] = []
+    clusters: list[tuple[str, SpecialistConvergenceCluster]] = []
     for members in cluster_indices:
         if len(members) < min_independent_publishers:
             continue
@@ -235,14 +246,25 @@ def detect_specialist_convergence(
         cluster_ages = [ages[i] for i in independent_members]
         lead = cluster_items[0]
         publishers = sorted({_publisher_family_key(it) for it in cluster_items})
-        bots = sorted({it.bot_name for it in cluster_items})
+        bots_set: set[str] = set()
+        for idx in independent_members:
+            bots_set.update(bots_by_artifact.get(akeys[idx], {items[idx].bot_name}))
+        bots = sorted(bots_set)
         max_rel = max(it.relevance_score for it in cluster_items)
         avg_rel = sum(it.relevance_score for it in cluster_items) / len(cluster_items)
         newest_age = min(cluster_ages)
 
+        # Check Output 1 confirmation via exact artifact key first, then semantic similarity
         already_in_ext = False
         matched_ext_label = ""
-        if ext_list:
+        for idx in independent_members:
+            ext_lbl = ext_artifact_to_label.get(akeys[idx])
+            if ext_lbl:
+                already_in_ext = True
+                matched_ext_label = ext_lbl
+                break
+
+        if not already_in_ext and ext_list:
             if is_dense and dense_mat is not None and ext_dense is not None:
                 c_vec = np.mean(dense_mat[independent_members], axis=0).astype(np.float32)
                 c_norm = float(np.linalg.norm(c_vec))
@@ -261,6 +283,12 @@ def detect_specialist_convergence(
                 if float(max_per_ext[best_e]) >= ext_sat_thresh:
                     already_in_ext = True
                     matched_ext_label = ext_list[best_e].label[:90]
+
+        # Stable cluster cooldown key anchored on lead artifact key
+        cluster_key = akeys[independent_members[0]]
+        prior_rec = prior_clusters.get(cluster_key)
+        if prior_rec is not None and n_indep_pubs <= int(prior_rec.get("independent_publishers") or 0):
+            continue
 
         # Transparent 0-100 Specialist Convergence Score
         pub_pts = min(38.0, 22.0 + 8.0 * (n_indep_pubs - 2))
@@ -282,46 +310,63 @@ def detect_specialist_convergence(
 
         cid = hashlib.sha1(f"conv:{lead.title}:{','.join(publishers)}".encode("utf-8")).hexdigest()[:12]
         clusters.append(
-            SpecialistConvergenceCluster(
-                cluster_id=f"conv_{cid}",
-                label=lead.title[:120],
-                convergence_score=conv_score,
-                independent_publishers=n_indep_pubs,
-                publishers=publishers,
-                bots=bots,
-                item_count=len(members),
-                max_relevance_score=round(max_rel, 1),
-                avg_relevance_score=round(avg_rel, 2),
-                newest_age_hours=round(newest_age, 1),
-                already_in_output1=already_in_ext,
-                matched_external_trend=matched_ext_label,
-                lead_url=lead.url,
-                lead_bot_name=lead.bot_name,
-                lead_item_id=lead.item_id,
-                lead_why_it_matters=lead.why_it_matters,
-                top_terms=top_terms,
-                items=[
-                    {
-                        "bot_name": it.bot_name,
-                        "db_item_id": it.item_id,
-                        "title": it.title,
-                        "url": it.url,
-                        "source": it.source,
-                        "publisher_family": _publisher_family_key(it),
-                        "relevance_score": it.relevance_score,
-                    }
-                    for it in cluster_items[:6]
-                ],
+            (
+                cluster_key,
+                SpecialistConvergenceCluster(
+                    cluster_id=f"conv_{cid}",
+                    label=lead.title[:120],
+                    convergence_score=conv_score,
+                    independent_publishers=n_indep_pubs,
+                    publishers=publishers,
+                    bots=bots,
+                    item_count=len(cluster_items),
+                    max_relevance_score=round(max_rel, 1),
+                    avg_relevance_score=round(avg_rel, 2),
+                    newest_age_hours=round(newest_age, 1),
+                    already_in_output1=already_in_ext,
+                    matched_external_trend=matched_ext_label,
+                    lead_url=lead.url,
+                    lead_bot_name=lead.bot_name,
+                    lead_item_id=lead.item_id,
+                    lead_why_it_matters=lead.why_it_matters,
+                    top_terms=top_terms,
+                    items=[
+                        {
+                            "bot_name": it.bot_name,
+                            "db_item_id": it.item_id,
+                            "title": it.title,
+                            "url": it.url,
+                            "source": it.source,
+                            "publisher_family": _publisher_family_key(it),
+                            "relevance_score": it.relevance_score,
+                        }
+                        for it in cluster_items[:6]
+                    ],
+                ),
             )
         )
 
     clusters.sort(
-        key=lambda c: (
-            not c.already_in_output1,
-            c.convergence_score,
-            c.independent_publishers,
-            c.max_relevance_score,
+        key=lambda pair: (
+            not pair[1].already_in_output1,
+            pair[1].convergence_score,
+            pair[1].independent_publishers,
+            pair[1].max_relevance_score,
         ),
         reverse=True,
     )
-    return [c.to_dict() for c in clusters[:max_clusters]]
+    selected = clusters[:max_clusters]
+    if state_store is not None and selected:
+        state_store.record_convergence_alerts(
+            [
+                {
+                    "cluster_key": ckey,
+                    "label": cl.label,
+                    "independent_publishers": cl.independent_publishers,
+                    "already_in_output1": cl.already_in_output1,
+                }
+                for ckey, cl in selected
+            ],
+            surfaced_at_utc=now.isoformat(),
+        )
+    return [cl.to_dict() for _, cl in selected]
