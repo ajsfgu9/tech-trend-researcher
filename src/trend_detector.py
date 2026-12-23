@@ -173,8 +173,10 @@ def _publisher_origin_key(url: str) -> str:
 def _classify_propagation_stage(layers: list[str]) -> str:
     """Classify a cluster's lifecycle stage from its active causal layers (`L1`/`L2`/`L3`)."""
     lset = set(layers)
-    if len(lset) >= 3 or ("L1" in lset and "L3" in lset):
+    if len(lset) >= 3:
         return "full_propagation"
+    if "L1" in lset and "L3" in lset:
+        return "direct_media_wave"
     if "L1" in lset and "L2" in lset:
         return "builder_wave"
     if "L2" in lset and "L3" in lset:

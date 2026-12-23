@@ -24,7 +24,7 @@ from src.security_utils import (
 )
 from src.state_store import StateStore
 from src.telegram_notifier import format_telegram_report_html
-from src.trend_detector import _artifact_key, detect_external_trends
+from src.trend_detector import _artifact_key, _classify_propagation_stage, detect_external_trends
 
 
 class _DummyResponse:
@@ -70,7 +70,9 @@ def test_phase1_security_validators_block_ssrf_and_path_injection() -> None:
 
 
 def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors() -> None:
-    now_iso = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+    now = datetime.now(timezone.utc)
+    now_iso = (now - timedelta(hours=3)).isoformat()
+    old_created_iso = (now - timedelta(days=30)).isoformat()
     seen_params: list[Any] = []
 
     class FakeHFSession:
@@ -88,6 +90,16 @@ def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors() -> N
                             "pipeline_tag": "text-generation",
                             "library_name": "transformers",
                             "tags": ["transformers", "fp8", "arxiv:2612.11111", "region:us"],
+                            "createdAt": now_iso,
+                            "lastModified": now_iso,
+                        },
+                        {
+                            "id": "legacy-org/Old-Model-Readme-Edit",
+                            "trendingScore": 0.4,  # Below min_trending_score despite 12k lifetime likes
+                            "likes": 12000,
+                            "downloads": 500000,
+                            "pipeline_tag": "text-generation",
+                            "createdAt": old_created_iso,
                             "lastModified": now_iso,
                         },
                         {
@@ -97,6 +109,7 @@ def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors() -> N
                             "downloads": 500,
                             "pipeline_tag": "text-generation",
                             "tags": ["gguf"],
+                            "createdAt": now_iso,
                             "lastModified": now_iso,
                         },
                         {
@@ -106,6 +119,7 @@ def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors() -> N
                             "downloads": 50000,
                             "pipeline_tag": "text-generation",
                             "tags": ["gguf"],
+                            "createdAt": now_iso,
                             "lastModified": now_iso,
                         },
                     ],
@@ -120,6 +134,7 @@ def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors() -> N
                             "likes": 95,
                             "sdk": "gradio",
                             "tags": ["fp4", "blackwell"],
+                            "createdAt": now_iso,
                             "lastModified": now_iso,
                         }
                     ],
@@ -134,7 +149,14 @@ def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors() -> N
     assert any("Viral-DeepSeek-GGUF" in t for t in titles)
     assert any("FP4-Roofline-Explorer" in t for t in titles)
     assert not any("LowTraction-GGUF" in t for t in titles)
-    assert all(s.platform == "hf_trending_models" for s in sigs)
+    assert not any("Old-Model-Readme-Edit" in t for t in titles)
+    by_plat = {s.title: s.platform for s in sigs}
+    assert by_plat["HF Space nvidia/FP4-Roofline-Explorer"] == "hf_trending_spaces"
+    assert all(
+        p == "hf_trending_models"
+        for t, p in by_plat.items()
+        if t.startswith("HF Model ")
+    )
     # Confirm explicit expand[]=trendingScore parameter is sent to Hugging Face Hub API
     assert ("expand[]", "trendingScore") in seen_params[0][1]
 
@@ -190,21 +212,55 @@ def test_github_core_releases_filters_ci_tags_prereleases_and_stops_on_rate_limi
                         },
                     ],
                 )
+            if "ggml-org/llama.cpp" in url:
+                return _DummyResponse(
+                    200,
+                    [
+                        {
+                            "tag_name": "b13077",
+                            "name": "b13077 Major DeepSeek-V4 GGUF Support",
+                            "draft": False,
+                            "prerelease": False,
+                            "published_at": now_iso,
+                            "html_url": "https://github.com/ggml-org/llama.cpp/releases/tag/b13077",
+                            "reactions": {"total_count": 14},
+                        },
+                        {
+                            "tag_name": "b13076",
+                            "name": "b13076 Routine CI commit",
+                            "draft": False,
+                            "prerelease": False,
+                            "published_at": now_iso,
+                            "html_url": "https://github.com/ggml-org/llama.cpp/releases/tag/b13076",
+                            "reactions": {"total_count": 0},
+                        },
+                    ],
+                )
             if "sgl-project/sglang" in url:
                 return _DummyResponse(403, text="API rate limit exceeded")
             return _DummyResponse(200, [])
 
     sigs, st = collect_github_core_releases(
         FakeGHRelSession(),  # type: ignore[arg-type]
-        repos=["vllm-project/vllm", "../../evil/repo", "sgl-project/sglang", "pytorch/pytorch"],
+        repos=[
+            "vllm-project/vllm",
+            "../../evil/repo",
+            "ggml-org/llama.cpp",
+            "sgl-project/sglang",
+            "pytorch/pytorch",
+        ],
         lookback_days=7,
     )
     assert st.status == "ok"
-    assert len(sigs) == 1
-    assert sigs[0].platform == "github_releases"
-    assert "v0.36.0" in sigs[0].title
+    assert len(sigs) == 2
+    assert all(s.platform == "github_releases" for s in sigs)
+    assert all(s.comments == 0.0 for s in sigs)  # No reaction double-counting in comments
+    titles = [s.title for s in sigs]
+    assert any("v0.36.0" in t for t in titles)
+    assert any("b13077" in t for t in titles)
+    assert not any("b13076" in t for t in titles)
     # Invalid slug skipped; loop stopped immediately after 403 rate limit (never hit pytorch)
-    assert len(called_urls) == 2
+    assert len(called_urls) == 3
     assert not any("pytorch" in u for u in called_urls)
 
 
@@ -219,14 +275,26 @@ def test_bluesky_public_feeds_extracts_external_urls_and_converts_at_uris() -> N
                     {
                         "feeds": [
                             {
+                                "uri": "at://did:plc:anti123456/app.bsky.feed.generator/no-ai-art",
+                                "displayName": "Anti-AI Art Feed",
+                                "description": "No AI generated art allowed",
+                                "likeCount": 900,
+                            },
+                            {
                                 "uri": "at://did:plc:abc123456/app.bsky.feed.generator/ai-ml",
                                 "displayName": "AI & ML",
                                 "likeCount": 420,
-                            }
+                            },
+                            {
+                                "uri": "at://did:plc:def123456/app.bsky.feed.generator/systems",
+                                "displayName": "Systems Engineering",
+                                "likeCount": 210,
+                            },
                         ]
                     },
                 )
             if "app.bsky.feed.getFeed" in url:
+                # Both feeds contain the exact same post URI `3k111` -> must NOT double-count engagement
                 return _DummyResponse(
                     200,
                     {
@@ -270,6 +338,7 @@ def test_bluesky_public_feeds_extracts_external_urls_and_converts_at_uris() -> N
     assert st.status == "ok"
     assert len(sigs) == 2
     assert sigs[0].url == "https://arxiv.org/abs/2612.11111"
+    assert sigs[0].score == 80.0  # Deduplicated across overlapping feeds (not 160.0)
     assert sigs[1].url == "https://bsky.app/profile/mleng.bsky.social/post/3k222"
     assert all(s.platform == "bluesky" for s in sigs)
 
@@ -282,6 +351,8 @@ def test_mastodon_trending_links_aggregates_instances_and_rejects_ssrf_hosts() -
     class FakeMastodonSession:
         def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 12) -> _DummyResponse:
             called_hosts.append(url)
+            accounts = "18" if "sigmoid.social" in url else "14"
+            uses = "25" if "sigmoid.social" in url else "19"
             return _DummyResponse(
                 200,
                 [
@@ -291,7 +362,7 @@ def test_mastodon_trending_links_aggregates_instances_and_rejects_ssrf_hosts() -
                         "description": "Measured 1.1 pJ/bit optical interconnect.",
                         "provider_name": "arXiv",
                         "published_at": pub_iso,
-                        "history": [{"day": str(int(now.timestamp())), "accounts": "14", "uses": "19"}],
+                        "history": [{"day": str(int(now.timestamp())), "accounts": accounts, "uses": uses}],
                     }
                 ],
             )
@@ -306,8 +377,9 @@ def test_mastodon_trending_links_aggregates_instances_and_rejects_ssrf_hosts() -
     assert len(sigs) == 1
     assert sigs[0].platform == "mastodon"
     assert sigs[0].url == "https://arxiv.org/abs/2612.22222"
-    assert sigs[0].score == 28.0  # 14 + 14 aggregated across both instances
-    assert sigs[0].shares == 38.0  # 19 + 19 aggregated
+    # Uses max() across federated instances instead of summing overlapping federated counts
+    assert sigs[0].score == 18.0
+    assert sigs[0].shares == 25.0
 
 
 def test_techmeme_clusters_extracts_lead_url_reaction_count_and_blocks_xxe() -> None:
@@ -324,6 +396,12 @@ def test_techmeme_clusters_extracts_lead_url_reaction_count_and_blocks_xxe() -> 
   <a href="https://trendforce.com/cowos-note">TrendForce</a>,
   <a href="https://servethehome.com/cowos-note">ServeTheHome</a></p>]]></description>
 </item>
+<item>
+  <title>SPONSORED: Enterprise Cloud Observability Webinar</title>
+  <link>https://www.techmeme.com/261213/p99</link>
+  <pubDate>{pub_rfc}</pubDate>
+  <description><![CDATA[<p><a href="https://vendor.example.com/webinar">Vendor</a></p>]]></description>
+</item>
 </channel></rss>"""
 
     class FakeTechmemeSession:
@@ -336,6 +414,7 @@ def test_techmeme_clusters_extracts_lead_url_reaction_count_and_blocks_xxe() -> 
     assert sigs[0].platform == "techmeme"
     assert sigs[0].url == "https://semiengineering.com/cowos-l-warpage"
     assert sigs[0].shares == 2.0  # TrendForce + ServeTheHome (ignoring techmeme.com internal link)
+    assert sigs[0].comments == 0.0  # No triple-counting discussion links in comments
 
     class XXESession:
         def get(self, url: str, timeout: int = 15) -> _DummyResponse:
@@ -351,10 +430,13 @@ def test_causal_layer_propagation_scoring_case_insensitive_artifacts_and_telegra
     """Cross-layer propagation (L1 -> L2 -> L3) must outrank same-layer 2-platform clusters,
     case-insensitive GitHub/HF paths must unify, and Telegram HTML must display layer badges."""
     assert get_platform_causal_layer("hf_trending_models") == "L1"
+    assert get_platform_causal_layer("hf_trending_spaces") == "L1"
     assert get_platform_causal_layer("github_releases") == "L1"
     assert get_platform_causal_layer("bluesky") == "L2"
     assert get_platform_causal_layer("mastodon") == "L2"
     assert get_platform_causal_layer("techmeme") == "L3"
+    assert _classify_propagation_stage(["L1", "L3"]) == "direct_media_wave"
+    assert _classify_propagation_stage(["L1", "L2", "L3"]) == "full_propagation"
 
     assert _artifact_key("https://github.com/NVIDIA/TensorRT-LLM") == _artifact_key(
         "https://github.com/nvidia/tensorrt-llm/"
@@ -478,9 +560,24 @@ def test_track2a_origin_accounting_for_phase1_platforms_and_retired_reddit_defau
         "DeepSeek-V4.2", "Hugging Face", "rss", now_iso,
         "Models", "Reasoning", "DeepSeek V4.2", 9.1, "Open weights.", "Thesis.", "",
     )
+    hf_space_item = BotDBItem(
+        "ai_software_stack", 4, "ai_software_stack:4",
+        "https://huggingface.co/spaces/nvidia/FP4-Roofline-Explorer",
+        "FP4 Roofline Explorer", "Hugging Face", "rss", now_iso,
+        "Inference", "Roofline", "FP4", 8.7, "Live demo.", "Thesis.", "",
+    )
+    monkeypatch.setenv("MASTODON_INSTANCES", "infosec.exchange")
+    custom_masto_item = BotDBItem(
+        "ai_software_stack", 5, "ai_software_stack:5",
+        "https://infosec.exchange/@sec/12345",
+        "Kernel exploit writeup", "Social", "rss", now_iso,
+        "Security", "Kernel", "eBPF", 8.5, "Details.", "Thesis.", "",
+    )
     assert _infer_db_origin_platform(tm_item) == "techmeme"
     assert _infer_db_origin_platform(gh_rel_item) == "github_releases"
     assert _infer_db_origin_platform(hf_model_item) == "hf_trending_models"
+    assert _infer_db_origin_platform(hf_space_item) == "hf_trending_spaces"
+    assert _infer_db_origin_platform(custom_masto_item) == "mastodon"
 
     # Single-platform github_releases echo is tagged self_echo rather than cross_source
     gh_cluster = ExternalTrendCluster(
@@ -491,7 +588,7 @@ def test_track2a_origin_accounting_for_phase1_platforms_and_retired_reddit_defau
                 "ghr1", "github_releases", "GitHub Core Releases",
                 "https://github.com/vllm-project/vllm/releases/tag/v0.36.0",
                 "vllm-project/vllm release v0.36.0", "vLLM FP4 release",
-                now_iso, now_iso, score=120.0, comments=25.0, age_hours=2.0,
+                now_iso, now_iso, score=120.0, comments=0.0, age_hours=2.0,
             )
         ],
         platforms=["github_releases"],
