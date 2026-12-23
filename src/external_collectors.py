@@ -760,7 +760,7 @@ def collect_hf_trending_models(
         log.warning("HF Trending Models collector exception: %s", safe_exc)
         errors.append(safe_exc)
 
-    # 2. Optional Trending Spaces (live demos/benchmarks; separate platform to preserve model baselines)
+    # 2. Optional Trending Spaces (live demos/benchmarks — separate platform key for clean baselines)
     if include_spaces and max_spaces > 0:
         try:
             sp_params: list[tuple[str, str]] = [
@@ -1220,7 +1220,7 @@ def collect_mastodon_trending_links(
     """Fetch trending external links across curated tech/AI Mastodon instances (zero auth, Layer L2).
 
     Queries `/api/v1/trends/links` on validated public instances (default: `hachyderm.io`,
-    `sigmoid.social`, `fosstodon.org`) and deduplicates federated share counts via max().
+    `sigmoid.social`, `fosstodon.org`) and deduplicates federated share counts via `max()` across instances.
     """
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
@@ -1287,7 +1287,7 @@ def collect_mastodon_trending_links(
                 used_day_bucket = latest_day_dt is not None and (
                     not card.get("published_at") or pub_dt < cutoff
                 )
-                eff_dt = latest_day_dt if (used_day_bucket and latest_day_dt is not None) else pub_dt
+                eff_dt = latest_day_dt if used_day_bucket and latest_day_dt is not None else pub_dt
                 if eff_dt < cutoff:
                     continue
 
@@ -1307,7 +1307,7 @@ def collect_mastodon_trending_links(
                         "used_day_bucket": used_day_bucket,
                     }
                 else:
-                    # Mastodon instances federate posts; take max() instead of summing overlapping counts.
+                    # Mastodon instances federate statuses; take max() instead of summing overlapping counts.
                     rec["accounts"] = max(rec["accounts"], recent_accounts)
                     rec["uses"] = max(rec["uses"], recent_uses)
                     rec["instances"].add(inst)
