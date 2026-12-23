@@ -25,7 +25,8 @@ from src.models import (
 from src.researcher import run_pipeline
 from src.security_utils import validate_ticker_symbol
 from src.similarity import EmbeddingEngine
-from src.specialist_convergence import detect_specialist_convergence
+from src.specialist_convergence import _publisher_family_key, detect_specialist_convergence
+from src.state_store import StateStore
 from src.telegram_notifier import format_telegram_report_html
 
 
@@ -67,6 +68,12 @@ def test_ticker_validator_and_market_anomaly_collector_filters_normal_and_stale_
                 ts = base_ts + [int((now - timedelta(hours=2)).timestamp())]
                 closes = base_closes + [base_closes[-1] * 1.008]  # +0.8% normal
                 vols = base_vols + [10_500_000]
+            elif url.endswith("/OKLO"):
+                # High-beta ticker swinging ±6.5% routinely (z < 1.8 and normal 1.0x volume -> NOT an anomaly)
+                hb_closes = [100.0 * (1.06 if i % 2 == 0 else 0.94) for i in range(20)]
+                ts = base_ts + [int((now - timedelta(hours=2)).timestamp())]
+                closes = hb_closes + [hb_closes[-1] * 1.065]
+                vols = base_vols + [10_000_000]
             elif url.endswith("/TSM"):
                 ts = base_ts + [int((now - timedelta(hours=60)).timestamp())]  # Stale weekend bar
                 closes = base_closes + [base_closes[-1] * 1.07]
@@ -91,7 +98,7 @@ def test_ticker_validator_and_market_anomaly_collector_filters_normal_and_stale_
 
     sigs, cats, st = collect_market_ticker_anomalies(
         FakeYahooSession(),  # type: ignore[arg-type]
-        tickers=["ASML", "NVDA", "TSM", "../evil", "MU", "AMD"],
+        tickers=["ASML", "NVDA", "OKLO", "TSM", "../evil", "MU", "AMD"],
         now_utc=now,
     )
     assert st.status == "ok"
@@ -104,7 +111,7 @@ def test_ticker_validator_and_market_anomaly_collector_filters_normal_and_stale_
     assert not any(u.endswith("/AMD") for u in called_urls)
 
 
-def test_polymarket_shocks_keeps_tech_repricing_and_excludes_crypto_sports_and_small_moves() -> None:
+def test_polymarket_shocks_keeps_tech_repricing_multi_outcome_submarkets_and_excludes_noise() -> None:
     now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
 
     class FakePolySession:
@@ -113,14 +120,27 @@ def test_polymarket_shocks_keeps_tech_repricing_and_excludes_crypto_sports_and_s
                 200,
                 [
                     {
+                        "id": "m1",
                         "question": "Will DeepSeek release DeepSeek V4.2 open weights before January 2027?",
                         "slug": "deepseek-v42-before-jan-2027",
+                        "events": [{"slug": "best-ai-model-2027"}],
                         "description": "Resolves Yes if DeepSeek publishes open weights.",
                         "outcomePrices": '["0.72", "0.28"]',
                         "oneDayPriceChange": 0.19,
                         "volume24hr": 85000.0,
                     },
                     {
+                        "id": "m2",
+                        "question": "Will Anthropic release Claude 5 before January 2027?",
+                        "slug": "anthropic-claude-5-before-jan-2027",
+                        "events": [{"slug": "best-ai-model-2027"}],  # Same parent event_slug! Must NOT collide!
+                        "description": "Resolves Yes if Anthropic releases Claude 5.",
+                        "outcomePrices": '["0.58", "0.42"]',
+                        "oneDayPriceChange": 0.14,
+                        "volume24hr": 62000.0,
+                    },
+                    {
+                        "id": "m3",
                         "question": "Will Bitcoin reach $150,000 before January 2027?",
                         "slug": "btc-150k",
                         "outcomePrices": '["0.45", "0.55"]',
@@ -128,6 +148,7 @@ def test_polymarket_shocks_keeps_tech_repricing_and_excludes_crypto_sports_and_s
                         "volume24hr": 500000.0,
                     },
                     {
+                        "id": "m4",
                         "question": "Will OpenAI release GPT-6 in Q1 2027?",
                         "slug": "openai-gpt6-q1",
                         "outcomePrices": ["0.31", "0.69"],
@@ -135,26 +156,39 @@ def test_polymarket_shocks_keeps_tech_repricing_and_excludes_crypto_sports_and_s
                         "volume24hr": 120000.0,
                     },
                     {
+                        "id": "m5",
                         "question": "Will NVIDIA ship Rubin GPU before July 2027?",
                         "slug": "nvidia-rubin-low-vol",
                         "outcomePrices": '["0.60", "0.40"]',
                         "oneDayPriceChange": 0.15,
                         "volume24hr": 2000.0,  # Below $15k liquidity floor
                     },
+                    {
+                        "id": "m6",
+                        "question": "Will AI token launch above $5B?",
+                        "slug": "ai-token-airdrop",
+                        "description": "Resolves based on FDV after token airdrop.",
+                        "outcomePrices": '["0.50", "0.50"]',
+                        "oneDayPriceChange": 0.20,
+                        "volume24hr": 90000.0,
+                    },
                 ],
             )
 
     sigs, cats, st = collect_polymarket_shocks(FakePolySession(), now_utc=now)  # type: ignore[arg-type]
     assert st.status == "ok"
-    assert len(sigs) == 1 and len(cats) == 1
-    assert cats[0].platform == "polymarket"
-    assert "DeepSeek" in cats[0].label
+    assert len(sigs) == 2 and len(cats) == 2
+    assert all(c.platform == "polymarket" for c in cats)
+    assert all(s.age_hours == 24.0 for s in sigs)
+    labels = [c.label for c in cats]
+    assert any("DeepSeek" in lbl for lbl in labels)
+    assert any("Anthropic" in lbl for lbl in labels)
     assert cats[0].prob_now == 0.72
     assert cats[0].prob_delta_24h == 0.19
     assert "deepseek" in cats[0].entity_aliases
 
 
-def test_entity_catalyst_reverse_retrieval_respects_context_guards_exclusions_and_llm_gate() -> None:
+def test_entity_catalyst_reverse_retrieval_respects_context_guards_exclusions_cooldown_and_llm_gate(tmp_path) -> None:
     now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
     fresh_6h = (now - timedelta(hours=6)).isoformat()
 
@@ -240,16 +274,30 @@ def test_entity_catalyst_reverse_retrieval_respects_context_guards_exclusions_an
         ),
     ]
 
+    store = StateStore(str(tmp_path / "cat_cd.db"))
     matches = retrieve_catalyst_db_context(
         catalysts=catalysts,
         db_items=db_items,
         exclude_urls={"https://already-in-track2a.example.com/asml-dup"},
+        state_store=store,
+        cooldown_hours=36,
         now_utc=now,
     )
     ids = {m["db_item_id"] for m in matches}
     assert ids == {1, 3}
     assert 2 not in ids  # Robotic arm must NOT match $ARM
     assert 4 not in ids  # Already-matched Track 2A URL excluded
+
+    # Repeat daemon cycle 30m later must NOT re-alert identical catalyst matches
+    repeat_matches = retrieve_catalyst_db_context(
+        catalysts=catalysts,
+        db_items=db_items,
+        exclude_urls={"https://already-in-track2a.example.com/asml-dup"},
+        state_store=store,
+        cooldown_hours=36,
+        now_utc=now + timedelta(minutes=30),
+    )
+    assert repeat_matches == []
 
     # LLM rejection gate drops false-positive catalyst context cleanly
     class RejectDeepSeekSession:
@@ -290,9 +338,18 @@ def test_entity_catalyst_reverse_retrieval_respects_context_guards_exclusions_an
     assert llm_matches[0]["llm_verified"] is True
 
 
-def test_specialist_convergence_detects_independent_multi_venue_waves_and_rejects_echoes() -> None:
+def test_specialist_convergence_detects_independent_multi_venue_waves_and_rejects_echoes(tmp_path) -> None:
     now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
     fresh_6h = (now - timedelta(hours=6)).isoformat()
+
+    # Non-GitHub URL whose source mentions "GitHub" must use its actual host, not `github:<path>`
+    blog_with_gh_src = BotDBItem(
+        "ai_software_stack", 99, "ai_software_stack:99",
+        "https://blog.example.com/posts/fp4-kernel",
+        "FP4 Kernel Post", "GitHub Blog Syndication", "rss", fresh_6h,
+        "Kernels", "FP4", "FP4", 8.5, "Notes.", "Thesis.", "", fresh_6h,
+    )
+    assert _publisher_family_key(blog_with_gh_src) == "blog.example.com"
 
     items = [
         # True 2-publisher cross-bot convergence on HBM4 hybrid bonding yield cliff
@@ -338,38 +395,53 @@ def test_specialist_convergence_detects_independent_multi_venue_waves_and_reject
         ),
     ]
 
+    store = StateStore(str(tmp_path / "conv_cd.db"))
     clusters = detect_specialist_convergence(
         db_items=items,
         external_trends=[],
         embedding_engine=None,
+        state_store=store,
+        cooldown_hours=48,
         now_utc=now,
     )
     assert len(clusters) == 1
     c0 = clusters[0]
     assert c0["independent_publishers"] == 2
+    assert c0["item_count"] == 2
     assert set(c0["publishers"]) == {"semiengineering.com", "trendforce.com"}
     assert set(c0["bots"]) == {"ai_hardware", "ai_software_stack"}
     assert c0["already_in_output1"] is False
     assert c0["convergence_score"] >= 60.0
 
-    # When Output 1 already covers HBM4 hybrid bonding warpage, tag `already_in_output1=True`
-    ext_hbm4 = ExternalTrendCluster(
-        cluster_id="ext_hbm4",
-        label="HBM4 16-Hi Hybrid Bonding Warpage Yield Ceiling",
+    # Repeat daemon cycle 30m later with unchanged publisher count -> suppressed by cooldown
+    repeat = detect_specialist_convergence(
+        db_items=items,
+        external_trends=[],
+        embedding_engine=None,
+        state_store=store,
+        cooldown_hours=48,
+        now_utc=now + timedelta(minutes=30),
+    )
+    assert repeat == []
+
+    # When Output 1 covers the exact same URL even with a paraphrased title, tag `already_in_output1=True`
+    ext_paraphrased_url = ExternalTrendCluster(
+        cluster_id="ext_hbm4_url",
+        label="Completely different headline discussing memory stacks",
         signals=[
             ExternalSignal(
-                "hn_hbm4", "hacker_news", "HN", "https://news.ycombinator.com/item?id=888",
-                "HBM4 16-Hi Hybrid Bonding Warpage Yield Ceiling", "HBM4 hybrid bonding warpage",
+                "hn_hbm4", "hacker_news", "HN", "https://semiengineering.com/hbm4-hybrid-bonding-yield",
+                "Completely different headline discussing memory stacks", "Memory stack debate",
                 fresh_6h, now.isoformat(), score=220.0, comments=80.0, age_hours=3.0,
             )
         ],
         platforms=["hacker_news"],
         trend_score=84.0,
-        top_terms=["hbm4", "hybrid", "bonding", "warpage", "yield"],
+        top_terms=["memory", "stack"],
     )
     confirmed = detect_specialist_convergence(
         db_items=items,
-        external_trends=[ext_hbm4],
+        external_trends=[ext_paraphrased_url],
         embedding_engine=None,
         now_utc=now,
     )
