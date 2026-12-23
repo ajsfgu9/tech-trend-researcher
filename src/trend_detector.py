@@ -98,6 +98,7 @@ _MULTI_TENANT_HOSTS = frozenset(
     }
 )
 
+_EVENT_SHOCK_PLATFORMS = frozenset({"market_anomaly", "polymarket"})
 _CASE_INSENSITIVE_PATH_HOSTS = frozenset({"github.com", "huggingface.co"})
 
 
@@ -175,8 +176,10 @@ def _publisher_origin_key(url: str) -> str:
 def _classify_propagation_stage(layers: list[str]) -> str:
     """Classify a cluster's lifecycle stage from its active causal layers (`L1`/`L2`/`L3`)."""
     lset = set(layers)
-    if len(lset) >= 3 or ("L1" in lset and "L3" in lset):
+    if len(lset) >= 3:
         return "full_propagation"
+    if "L1" in lset and "L3" in lset:
+        return "direct_media_wave"
     if "L1" in lset and "L2" in lset:
         return "builder_wave"
     if "L2" in lset and "L3" in lset:
@@ -265,7 +268,22 @@ def _compute_cluster_evidence_confidence(
     is_dense: bool,
 ) -> tuple[float, float, float, float]:
     """Compute dependence-discounted Noisy-OR confidence C, effective sample size N_eff,
-    effective cross-platform count P_eff, and effective causal layer count L_eff."""
+    effective cross-platform count P_eff, and effective causal layer count L_eff.
+
+    Formulation:
+        C = 1 - prod((1 - c_i) ** w_i),   N_eff = sum(w_i),
+        P_eff = sum_p max_{i in p} w_i,   L_eff = sum_L max_{i in L} w_i
+    Signals are ordered descending by credibility `c_i` so the strongest observation of any
+    duplicated, syndicated, or cross-posted artifact anchors at `w = 1.0`:
+    - Same-platform exact artifact, identical normalized title, or near-verbatim text duplicate
+      (`raw_sim >= 0.92` dense / `>= 0.82` sparse): `w_i = 0.0` (collapsed; zero inflation).
+    - Same underlying artifact/paper on a DIFFERENT platform (e.g., `arxiv.org/abs/<id>` on HN
+      + `huggingface.co/papers/<id>` on HF Daily Papers): `w_i = 0.45 / k` (discounted cross-
+      community validation of 1 shared paper/URL).
+    - Syndicated article / near-verbatim copy on a DIFFERENT platform: `w_i = 0.35 / k`.
+    - Distinct article from the same single-publisher domain: `w_i = 0.50 / k`.
+    - Truly independent evidence: `w_i = 1.0`.
+    """
     if not member_indices:
         return 0.0, 0.0, 0.0, 0.0
 
@@ -310,19 +328,24 @@ def _compute_cluster_evidence_confidence(
             1 for j in counted_indices if float(raw_sim_matrix[idx, j]) >= syndication_sim_thresh
         )
 
+        # 1. Pure same-platform duplicate or syndicated copy -> collapse completely (w = 0)
         if (
             (art and (plat, art) in seen_platform_artifacts)
             or (tkey and (plat, tkey) in seen_platform_titles)
             or same_plat_near_dup
         ):
             w_i = 0.0
+        # 2. Same underlying paper/URL appearing on another platform -> discounted cross-platform echo
         elif art and artifact_counts[art] > 0:
             w_i = 0.45 / float(artifact_counts[art])
+        # 3. Syndicated article / near-verbatim copy on another host/platform -> firmer discount
         elif (tkey and title_counts[tkey] > 0) or near_dup_count > 0:
             k_syn = max(title_counts[tkey] if tkey else 0, near_dup_count, 1)
             w_i = 0.35 / float(k_syn)
+        # 4. Distinct article from the same single-publisher domain -> correlated origin discount
         elif orig and origin_counts[orig] > 0:
             w_i = 0.50 / float(origin_counts[orig])
+        # 5. Independent evidence
         else:
             w_i = 1.0
 
@@ -353,7 +376,13 @@ def _agglomerative_average_linkage(
     sim_matrix: np.ndarray,
     threshold: float,
 ) -> list[list[int]]:
-    """Order-independent Average-Linkage Agglomerative Clustering (UPGMA)."""
+    """Order-independent Average-Linkage Agglomerative Clustering (UPGMA).
+
+    Repeatedly merges the globally closest pair of active clusters using the exact
+    Lance-Williams UPGMA average-linkage update rule until no remaining pair meets
+    `threshold`. Because merges depend strictly on pairwise similarity rather than
+    arrival speed, high-volume platforms cannot trap borderline posts into early seeds.
+    """
     n = int(sim_matrix.shape[0])
     if n == 0:
         return []
@@ -414,7 +443,7 @@ def enrich_signal_velocities(
             dt_prev = _parse_iso(str(prev["observed_at_utc"]))
             dt_now = _parse_iso(sig.fetched_at_utc)
             elapsed_h = (dt_now - dt_prev).total_seconds() / 3600.0
-            if elapsed_h >= 0.05:
+            if elapsed_h >= 0.05:  # >= 3 minutes between observations
                 delta_eng = max(0.0, eng_total - float(prev["engagement_total"]))
                 sig.delta_engagement = round(delta_eng, 2)
                 sig.delta_rate_per_hour = round(delta_eng / elapsed_h, 3)
@@ -457,6 +486,9 @@ def detect_external_trends(
 
     enrich_signal_velocities(signals, state_store)
 
+    # Compute within-platform percentile ranks (0.0 -> 1.0), median engagement rates,
+    # and median total engagement on deduplicated unique stories so both velocity AND
+    # Empirical-Bayes priors stay scale-invariant and immune to same-platform duplicate inflation.
     by_platform: dict[str, list[ExternalSignal]] = defaultdict(list)
     for sig in signals:
         by_platform[sig.platform].append(sig)
@@ -484,6 +516,9 @@ def detect_external_trends(
             1.0, _median([s.engagement_total for s in ordered])
         )
 
+    # Per-signal Empirical-Bayes credibility c(s) = E / (E + prior).
+    # Shrinks low-traction flukes (e.g., 5-pt domain-query noise against a 100-pt HN median)
+    # while preserving full credibility for genuine breakouts on any platform.
     signal_credibility: dict[str, float] = {}
     for sig in signals:
         if platform_sizes.get(sig.platform, 0) >= 3:
@@ -493,6 +528,8 @@ def detect_external_trends(
         eng = max(0.0, float(sig.engagement_total))
         signal_credibility[sig.signal_id] = eng / (eng + prior) if (eng + prior) > 0 else 0.0
 
+    # Use focused match_text() so external signal vectors stay cached and directly
+    # reusable as cluster centroids in Track 2A without re-embedding.
     texts = [s.match_text() for s in signals]
     tfidf_sparse, idf, _ = compute_tfidf_sparse(texts)
 
@@ -501,6 +538,7 @@ def detect_external_trends(
     if embedding_engine is not None:
         dense_mat, backend = embedding_engine.embed_texts(texts)
 
+    # Dense cosine similarity lives on a higher baseline scale (~0.72) than sparse TF-IDF (~0.28)
     is_dense = dense_mat is not None and dense_mat.shape[0] == len(signals)
     if is_dense and dense_mat is not None:
         raw_sim_matrix = np.clip(dense_mat @ dense_mat.T, 0.0, 1.0)
@@ -510,12 +548,18 @@ def detect_external_trends(
         eff_threshold = similarity_threshold
         backend = "tfidf_bm25"
 
+    # Guarantee cross-platform signals referencing the exact same URL or arXiv ID merge together
+    # while preserving `raw_sim_matrix` for near-verbatim syndication detection.
     sim_matrix = _apply_exact_artifact_links(raw_sim_matrix, signals)
+
+    # Order-independent Average-Linkage Agglomerative Clustering (UPGMA)
     cluster_indices = _agglomerative_average_linkage(sim_matrix, eff_threshold)
 
     clusters: list[ExternalTrendCluster] = []
     for members in cluster_indices:
         member_sigs = [signals[i] for i in members]
+        # Rank cluster members by platform-normalized standing so a #1 HF model/paper or Lobste.rs
+        # thread leads the cluster rather than being overwritten by a mediocre HN thread.
         member_sigs.sort(
             key=lambda s: (
                 platform_pct.get(s.signal_id, 0.5),
@@ -537,6 +581,8 @@ def detect_external_trends(
         z_scores = [s.velocity_z_score for s in member_sigs if s.velocity_z_score is not None]
         avg_z = (sum(z_scores) / len(z_scores)) if z_scores else None
 
+        # Dependence-discounted Noisy-OR evidence confidence, effective sample size (N_eff),
+        # effective independent platform breadth (P_eff), and causal layer breadth (L_eff).
         (
             evidence_conf,
             eff_evidence_count,
@@ -550,6 +596,7 @@ def detect_external_trends(
             is_dense=is_dense,
         )
 
+        # Top distinctive corpus-weighted terms across cluster
         term_counts: Counter[str] = Counter()
         for s in member_sigs:
             for tok in set(tokenize_technical(f"{s.title} {' '.join(s.tags)}")):
@@ -560,6 +607,12 @@ def detect_external_trends(
             reverse=True,
         )[:8]
 
+        # Transparent, scale-invariant, dependence- & propagation-calibrated 0-100 ranking score:
+        # 1. Platform-normalized engagement velocity (percentile rank + median-normalized intensity)
+        # 2. Dependence-discounted cross-platform + cross-layer propagation bonus (P_eff + L_eff)
+        # 3. Effective independent evidence volume bonus (uses N_eff, not raw duplicate count)
+        # 4. Median-normalized snapshot acceleration + historical baseline z-score bonus
+        # 5. Dependence-discounted Empirical-Bayes shrinkage: raw_score * (0.25 + 0.75 * C)
         best_vel_pts = 0.0
         for s in member_sigs:
             if platform_sizes.get(s.platform, 0) >= 3:
@@ -567,6 +620,10 @@ def detect_external_trends(
                 pts = 32.0 * platform_pct.get(s.signal_id, 0.5) + min(
                     13.0, 6.5 * math.log1p(rel_rate)
                 )
+            elif s.platform in _EVENT_SHOCK_PLATFORMS:
+                # Sparse real-money shock platforms emit only a few anomalies per cycle; cap raw
+                # small-platform velocity so a single modest shock cannot auto-cap at 45/45.
+                pts = min(30.0, 7.5 * math.log1p(s.engagement_rate_per_hour))
             else:
                 pts = min(45.0, 12.0 * math.log1p(s.engagement_rate_per_hour))
             if pts > best_vel_pts:
@@ -595,6 +652,7 @@ def detect_external_trends(
         credibility_mult = 0.25 + 0.75 * evidence_conf
         trend_score = round(min(100.0, raw_score * credibility_mult), 2)
 
+        # Compute L2-normalized centroid from member dense vectors for zero-cost Track 2A reuse
         centroid_vec: list[float] | None = None
         centroid_backend = ""
         if is_dense and dense_mat is not None:

@@ -6,11 +6,12 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 # Causal propagation layer mapping for Output 1 external platforms:
-# - L1 (Artifact Ignition): freshly shipped models, infra releases, new repos, and research papers
+# - L1 (Artifact Ignition): freshly shipped models, spaces, infra releases, new repos, and research papers
 # - L2 (Builder & Curated Social): engineer/researcher discussions on HN, Lobste.rs, Bluesky, Mastodon
 # - L3 (Media, Market & Real-Money Shocks): Techmeme clusters, ticker anomalies, Polymarket odds shocks
 PLATFORM_CAUSAL_LAYER: dict[str, str] = {
     "hf_trending_models": "L1",
+    "hf_trending_spaces": "L1",
     "hf_daily_papers": "L1",
     "github": "L1",
     "github_releases": "L1",

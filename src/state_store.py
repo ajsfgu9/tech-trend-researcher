@@ -89,6 +89,27 @@ class StateStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_previral_evaluations_time
                     ON previral_evaluations (evaluated_at_utc DESC);
+
+                CREATE TABLE IF NOT EXISTS catalyst_alert_history (
+                    dedup_key TEXT PRIMARY KEY,
+                    catalyst_id TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    last_surfaced_at_utc TEXT NOT NULL,
+                    surface_count INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE INDEX IF NOT EXISTS idx_catalyst_alert_history_time
+                    ON catalyst_alert_history (last_surfaced_at_utc DESC);
+
+                CREATE TABLE IF NOT EXISTS convergence_alert_history (
+                    cluster_key TEXT PRIMARY KEY,
+                    label TEXT NOT NULL DEFAULT '',
+                    independent_publishers INTEGER NOT NULL DEFAULT 2,
+                    already_in_output1 INTEGER NOT NULL DEFAULT 0,
+                    last_surfaced_at_utc TEXT NOT NULL,
+                    surface_count INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE INDEX IF NOT EXISTS idx_convergence_alert_history_time
+                    ON convergence_alert_history (last_surfaced_at_utc DESC);
                 """
             )
 
@@ -361,6 +382,139 @@ class StateStore:
                 rows,
             )
 
+    def get_catalyst_alert_history(
+        self,
+        lookback_hours: int = 36,
+        now_utc: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Return recently surfaced Output 2A-Catalyst matches keyed by dedup_key."""
+        now = now_utc or datetime.now(timezone.utc)
+        cutoff = (now - timedelta(hours=max(1, int(lookback_hours)))).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT dedup_key, catalyst_id, url, last_surfaced_at_utc, surface_count
+                FROM catalyst_alert_history
+                WHERE last_surfaced_at_utc >= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+        return {
+            str(r["dedup_key"]): {
+                "catalyst_id": str(r["catalyst_id"]),
+                "url": str(r["url"]),
+                "last_surfaced_at_utc": str(r["last_surfaced_at_utc"]),
+                "surface_count": int(r["surface_count"] or 1),
+            }
+            for r in rows
+        }
+
+    def record_catalyst_alerts(
+        self,
+        records: list[dict[str, Any]],
+        surfaced_at_utc: str | None = None,
+    ) -> None:
+        """Persist surfaced Output 2A-Catalyst matches so recurring cycles do not repeat alerts."""
+        if not records:
+            return
+        now_iso = surfaced_at_utc or datetime.now(timezone.utc).isoformat()
+        rows = [
+            (
+                str(r.get("dedup_key") or "").strip(),
+                str(r.get("catalyst_id") or "").strip(),
+                str(r.get("url") or "").strip(),
+                now_iso,
+            )
+            for r in records
+            if str(r.get("dedup_key") or "").strip()
+        ]
+        if not rows:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO catalyst_alert_history (
+                    dedup_key, catalyst_id, url, last_surfaced_at_utc, surface_count
+                )
+                VALUES (?, ?, ?, ?, 1)
+                ON CONFLICT(dedup_key) DO UPDATE SET
+                    catalyst_id = excluded.catalyst_id,
+                    url = excluded.url,
+                    last_surfaced_at_utc = excluded.last_surfaced_at_utc,
+                    surface_count = catalyst_alert_history.surface_count + 1
+                """,
+                rows,
+            )
+
+    def get_convergence_alert_history(
+        self,
+        lookback_hours: int = 48,
+        now_utc: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Return recently surfaced Output 2C Specialist Convergence clusters keyed by cluster_key."""
+        now = now_utc or datetime.now(timezone.utc)
+        cutoff = (now - timedelta(hours=max(1, int(lookback_hours)))).isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT cluster_key, label, independent_publishers, already_in_output1,
+                       last_surfaced_at_utc, surface_count
+                FROM convergence_alert_history
+                WHERE last_surfaced_at_utc >= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+        return {
+            str(r["cluster_key"]): {
+                "label": str(r["label"] or ""),
+                "independent_publishers": int(r["independent_publishers"] or 2),
+                "already_in_output1": bool(r["already_in_output1"]),
+                "last_surfaced_at_utc": str(r["last_surfaced_at_utc"]),
+                "surface_count": int(r["surface_count"] or 1),
+            }
+            for r in rows
+        }
+
+    def record_convergence_alerts(
+        self,
+        records: list[dict[str, Any]],
+        surfaced_at_utc: str | None = None,
+    ) -> None:
+        """Persist surfaced Output 2C convergence clusters to prevent recurring daemon spam."""
+        if not records:
+            return
+        now_iso = surfaced_at_utc or datetime.now(timezone.utc).isoformat()
+        rows = [
+            (
+                str(r.get("cluster_key") or "").strip(),
+                str(r.get("label") or "").strip(),
+                int(r.get("independent_publishers") or 2),
+                1 if r.get("already_in_output1") else 0,
+                now_iso,
+            )
+            for r in records
+            if str(r.get("cluster_key") or "").strip()
+        ]
+        if not rows:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO convergence_alert_history (
+                    cluster_key, label, independent_publishers, already_in_output1,
+                    last_surfaced_at_utc, surface_count
+                )
+                VALUES (?, ?, ?, ?, ?, 1)
+                ON CONFLICT(cluster_key) DO UPDATE SET
+                    label = excluded.label,
+                    independent_publishers = MAX(convergence_alert_history.independent_publishers, excluded.independent_publishers),
+                    already_in_output1 = MAX(convergence_alert_history.already_in_output1, excluded.already_in_output1),
+                    last_surfaced_at_utc = excluded.last_surfaced_at_utc,
+                    surface_count = convergence_alert_history.surface_count + 1
+                """,
+                rows,
+            )
+
     def prune_old_snapshots(self, retain_days: int = 30) -> int:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=retain_days)).isoformat()
         with self._connect() as conn:
@@ -374,6 +528,14 @@ class StateStore:
             )
             conn.execute(
                 "DELETE FROM previral_evaluations WHERE evaluated_at_utc < ?",
+                (cutoff,),
+            )
+            conn.execute(
+                "DELETE FROM catalyst_alert_history WHERE last_surfaced_at_utc < ?",
+                (cutoff,),
+            )
+            conn.execute(
+                "DELETE FROM convergence_alert_history WHERE last_surfaced_at_utc < ?",
                 (cutoff,),
             )
             return cur.rowcount
