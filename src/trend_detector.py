@@ -1,5 +1,5 @@
 """External trend detection using dependence-discounted Empirical-Bayes Noisy-OR confidence,
-3-layer causal propagation scoring (L1 Artifact -> L2 Builder/Social -> L3 Media Consensus),
+3-layer causal propagation scoring (L1 Artifact -> L2 Builder/Social -> L3 Media/Market Consensus),
 platform-normalized velocity, exact artifact linking (canonical URL / arXiv ID), and
 Average-Linkage Agglomerative Clustering (UPGMA).
 
@@ -28,7 +28,7 @@ Key guarantees:
   - Distinct stories from the same single-publisher domain receive `w_i = 0.50 / k`.
   - Genuinely independent reports retain full `w_i = 1.0`.
 - Rewards cross-layer causal propagation (`L1` Artifact Ignition -> `L2` Builder/Social
-  -> `L3` Media Consensus) smoothly via `L_eff` and tags each cluster with `causal_layers`
+  -> `L3` Media/Market Consensus) smoothly via `L_eff` and tags each cluster with `causal_layers`
   and `propagation_stage`.
 - Computes z-scores ONLY when `StateStore` has >= 10 real historical snapshots
   for that platform (no fabricated history arrays).
@@ -69,7 +69,7 @@ _HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\s*[:\-–—]?\s*", re.IGNO
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _INDEX_SUFFIX_RE = re.compile(r"/index\.(?:html?|php)$", re.IGNORECASE)
 
-# Multi-tenant platforms where distinct items/papers are NOT from the same editorial publisher
+# Multi-tenant platforms where distinct items/papers/markets are NOT from the same editorial publisher
 _MULTI_TENANT_HOSTS = frozenset(
     {
         "arxiv.org",
@@ -93,9 +93,12 @@ _MULTI_TENANT_HOSTS = frozenset(
         "sigmoid.social",
         "fosstodon.org",
         "mastodon.social",
+        "finance.yahoo.com",
+        "polymarket.com",
     }
 )
 
+_EVENT_SHOCK_PLATFORMS = frozenset({"market_anomaly", "polymarket"})
 _CASE_INSENSITIVE_PATH_HOSTS = frozenset({"github.com", "huggingface.co"})
 
 
@@ -617,6 +620,10 @@ def detect_external_trends(
                 pts = 32.0 * platform_pct.get(s.signal_id, 0.5) + min(
                     13.0, 6.5 * math.log1p(rel_rate)
                 )
+            elif s.platform in _EVENT_SHOCK_PLATFORMS:
+                # Sparse real-money shock platforms emit only a few anomalies per cycle; cap raw
+                # small-platform velocity so a single modest shock cannot auto-cap at 45/45.
+                pts = min(30.0, 7.5 * math.log1p(s.engagement_rate_per_hour))
             else:
                 pts = min(45.0, 12.0 * math.log1p(s.engagement_rate_per_hour))
             if pts > best_vel_pts:

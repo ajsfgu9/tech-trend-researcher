@@ -1,4 +1,4 @@
-"""Strictly external live developer, research, social, and media trend collectors.
+"""Strictly external live developer, research, social, media, and market trend collectors.
 
 3-Layer Causal Propagation Architecture (Zero Circular Leakage, $0 Core Stack):
 - L1 (Artifact Ignition):
@@ -12,8 +12,10 @@
   * Bluesky Public AppView Feeds (`public.api.bsky.app`, zero-auth curated AI/tech/science feeds,
     plus optional authenticated PDS search when credentials are configured)
   * Mastodon Tech Instances (`hachyderm.io`, `sigmoid.social`, `fosstodon.org` `/api/v1/trends/links`)
-- L3 (Media & Consensus):
+- L3 (Media, Market & Real-Money Shocks):
   * Techmeme Frontpage Clusters (`techmeme.com/feed.xml` with clustered coverage reaction counts)
+  * Bellwether Market Ticker Anomalies (`src/market_catalysts.py` via Yahoo Finance public v8 chart JSON)
+  * Polymarket Tech/AI Odds Shocks (`src/market_catalysts.py` via public Gamma API)
   * Optional X API v2 (`X_BEARER_TOKEN`) and retired Reddit OAuth (disabled by default)
 
 Design guarantees:
@@ -41,7 +43,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 
 from src.http_client import build_http_session
-from src.models import CollectorStatus, ExternalSignal
+from src.models import CollectorStatus, ExternalSignal, MarketCatalyst
 from src.security_utils import (
     is_safe_http_url,
     redact_secrets,
@@ -1609,8 +1611,13 @@ def collect_x_api_v2(
 def collect_all_external_signals(
     lookback_hours: int = 48,
     session: requests.Session | None = None,
+    catalysts_out: list[MarketCatalyst] | None = None,
 ) -> tuple[list[ExternalSignal], list[CollectorStatus]]:
-    """Run all enabled external trend collectors (L1/L2/L3) and return deduplicated signals + status."""
+    """Run all enabled external trend collectors (L1/L2/L3) and return deduplicated signals + status.
+
+    When `catalysts_out` is provided, appends structured L3 `MarketCatalyst` objects collected
+    during the same HTTP pass so Track 2A reverse entity retrieval needs zero extra API calls.
+    """
     http = session or build_http_session()
     all_signals: list[ExternalSignal] = []
     statuses: list[CollectorStatus] = []
@@ -1758,7 +1765,7 @@ def collect_all_external_signals(
     else:
         statuses.append(CollectorStatus("mastodon", False, "disabled"))
 
-    # --- Layer L3: Media & Consensus (Techmeme public RSS; optional X API v2; retired Reddit OAuth) ---
+    # --- Layer L3: Media, Market & Real-Money Shocks (Techmeme, Yahoo anomalies, Polymarket) ---
     if _env_bool("ENABLE_TECHMEME_COLLECTOR", True):
         sigs, st = collect_techmeme_clusters(
             session=http,
@@ -1769,6 +1776,61 @@ def collect_all_external_signals(
         statuses.append(st)
     else:
         statuses.append(CollectorStatus("techmeme", False, "disabled"))
+
+    # Lazy import avoids circular dependency with `src/market_catalysts.py`
+    from src.market_catalysts import (
+        DEFAULT_MARKET_TICKERS,
+        YAHOO_BROWSER_USER_AGENT,
+        collect_market_ticker_anomalies,
+        collect_polymarket_shocks,
+    )
+
+    if _env_bool("ENABLE_MARKET_ANOMALY_COLLECTOR", True):
+        raw_tickers = os.getenv("MARKET_TICKERS")
+        ticker_list = (
+            [t.strip() for t in raw_tickers.split(",") if t.strip()]
+            if raw_tickers is not None
+            else list(DEFAULT_MARKET_TICKERS)
+        )
+        market_http = (
+            session
+            if session is not None
+            else build_http_session(
+                total_retries=1,
+                backoff_factor=0.5,
+                user_agent=YAHOO_BROWSER_USER_AGENT,
+                retry_on_429=False,
+            )
+        )
+        sigs, cats, st = collect_market_ticker_anomalies(
+            session=market_http,
+            tickers=ticker_list,
+            min_pct_move=float(os.getenv("MARKET_MIN_PCT_MOVE", "3.5")),
+            min_return_z=float(os.getenv("MARKET_MIN_RETURN_Z", "1.8")),
+            min_rel_volume=float(os.getenv("MARKET_MIN_REL_VOLUME", "1.6")),
+            max_bar_age_hours=float(os.getenv("MARKET_MAX_BAR_AGE_HOURS", "36.0")),
+            max_items=int(os.getenv("MARKET_MAX_ITEMS", "12")),
+        )
+        all_signals.extend(sigs)
+        if catalysts_out is not None:
+            catalysts_out.extend(cats)
+        statuses.append(st)
+    else:
+        statuses.append(CollectorStatus("market_anomaly", False, "disabled"))
+
+    if _env_bool("ENABLE_POLYMARKET_COLLECTOR", True):
+        sigs, cats, st = collect_polymarket_shocks(
+            session=http,
+            min_prob_shift=float(os.getenv("POLYMARKET_MIN_PROB_SHIFT", "0.08")),
+            min_volume_24h=float(os.getenv("POLYMARKET_MIN_VOLUME_24H", "15000")),
+            max_items=int(os.getenv("POLYMARKET_MAX_ITEMS", "12")),
+        )
+        all_signals.extend(sigs)
+        if catalysts_out is not None:
+            catalysts_out.extend(cats)
+        statuses.append(st)
+    else:
+        statuses.append(CollectorStatus("polymarket", False, "disabled"))
 
     # Reddit self-service API retired: opt-in only via ENABLE_REDDIT_COLLECTOR=true
     if _env_bool("ENABLE_REDDIT_COLLECTOR", False):

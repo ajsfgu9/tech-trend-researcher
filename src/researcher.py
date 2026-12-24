@@ -1,4 +1,4 @@
-"""Main Tech Trend Researcher orchestrator (multi-DB + external trend discovery + Telegram delivery)."""
+"""Main Tech Trend Researcher orchestrator (multi-DB + 3-layer trend discovery + catalyst & convergence + Telegram)."""
 
 from __future__ import annotations
 
@@ -15,8 +15,9 @@ from src.autonomous_daemon import run_autonomous_daemon, touch_heartbeat
 from src.db_bridge import MultiDBStateWatcher, load_all_bot_databases, parse_source_db_specs
 from src.external_collectors import collect_all_external_signals
 from src.llm_client import DualLLMClient
+from src.market_catalysts import retrieve_catalyst_db_context
 from src.matcher import match_db_items_to_external_trends, select_previral_standalone_picks
-from src.models import CollectorStatus, ExternalSignal, SourceDBConfig
+from src.models import CollectorStatus, ExternalSignal, MarketCatalyst, SourceDBConfig
 from src.security_utils import (
     atomic_write_text,
     check_dotenv_permissions,
@@ -25,6 +26,7 @@ from src.security_utils import (
     sanitize_url_for_markdown,
 )
 from src.similarity import EmbeddingEngine
+from src.specialist_convergence import detect_specialist_convergence
 from src.state_store import StateStore
 from src.telegram_notifier import duplicate_output_to_telegram
 from src.trend_detector import detect_external_trends
@@ -134,6 +136,28 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
                 f"**{util:.1f}** | {m['combined_match_score']:.1f}% | `{ver}` | {trend_md} |"
             )
 
+    cat_matches = out2.get("catalyst_context_matches") or []
+    if cat_matches:
+        lines.extend(
+            [
+                "",
+                "## Output 2A-Catalyst: Market & Polymarket Shock Context",
+                "",
+                "| Catalyst | Bot DB | ID | Age | Score | Title | Entities |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for cm in cat_matches:
+            age_v = cm.get("published_age_hours")
+            age_s = f"{age_v:.0f}h" if isinstance(age_v, (int, float)) else "-"
+            ents = escape_markdown_cell(", ".join(cm.get("matched_entities") or []) or "-")
+            title_md = _md_link(cm.get("title", ""), cm.get("url", ""), max_len=48)
+            lines.append(
+                f"| `{escape_markdown_cell(cm.get('catalyst_metric') or '-')}` | "
+                f"`{escape_markdown_cell(cm['bot_name'])}` | `{cm['db_item_id']}` | `{age_s}` | "
+                f"**{cm.get('context_score', 0):.1f}** | {title_md} | `{ents}` |"
+            )
+
     previral = out2.get("previral_standalone_picks") or []
     lines.extend(
         [
@@ -164,6 +188,28 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
                 f"`{q_str}` | `{tags}` | {title_md} | {drivers} |"
             )
 
+    conv_clusters = out2.get("specialist_convergence") or []
+    if conv_clusters:
+        lines.extend(
+            [
+                "",
+                "## Output 2C: Independent Specialist Convergence Radar (<=48h)",
+                "",
+                "| Score | Status | Venues | Bots | Age | Lead Story | Publishers |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for cc in conv_clusters:
+            st_tag = "CONFIRMED" if cc.get("already_in_output1") else "EARLY"
+            pubs_str = escape_markdown_cell(", ".join(cc.get("publishers") or []), max_len=48)
+            bots_str = escape_markdown_cell(", ".join(cc.get("bots") or []))
+            title_md = _md_link(cc.get("label", ""), cc.get("lead_url", ""), max_len=52)
+            lines.append(
+                f"| **{cc.get('convergence_score', 0):.1f}** | `{st_tag}` | "
+                f"{cc.get('independent_publishers', 0)} | `{bots_str}` | `{cc.get('newest_age_hours', 0):.0f}h` | "
+                f"{title_md} | `{pubs_str}` |"
+            )
+
     return "\n".join(lines)
 
 
@@ -183,6 +229,10 @@ def run_pipeline(
     min_match_utility: float = 32.0,
     match_mmr_lambda: float = 0.72,
     max_track2a_matches: int = 15,
+    catalyst_lookback_hours: int = 168,
+    catalyst_min_relevance: float = 7.5,
+    max_catalyst_context_matches: int = 5,
+    catalyst_cooldown_hours: int = 36,
     previral_lookback_hours: int = 72,
     previral_min_relevance: float = 7.0,
     max_previral_picks: int = 3,
@@ -191,11 +241,17 @@ def run_pipeline(
     previral_min_llm_score: float = 72.0,
     previral_min_blended_score: float = 65.0,
     previral_cohort_z_min: float = 1.0,
+    convergence_lookback_hours: int = 48,
+    convergence_min_relevance: float = 7.5,
+    convergence_min_publishers: int = 2,
+    max_specialist_convergence: int = 5,
+    convergence_cooldown_hours: int = 48,
     max_llm_trend_analyses: int = 8,
     max_llm_match_verifications: int = 15,
     llm_client: DualLLMClient | None = None,
     embedding_engine: EmbeddingEngine | None = None,
     external_signals_override: list[ExternalSignal] | None = None,
+    market_catalysts_override: list[MarketCatalyst] | None = None,
     auto_detect_single_db: bool = True,
     trigger_reason: str = "manual",
     telegram_session: Any | None = None,
@@ -205,17 +261,27 @@ def run_pipeline(
     llm = llm_client or DualLLMClient()
     embedder = embedding_engine or EmbeddingEngine(state_store=state_store)
 
-    # Step 1: Strictly external live trend collection
+    # Step 1: Strictly external live trend collection (L1 + L2 + L3)
+    live_catalysts: list[MarketCatalyst] = []
     if external_signals_override is not None:
         external_signals = list(external_signals_override)
         collector_statuses = [
             CollectorStatus("override", True, "ok", len(external_signals), "Injected test/override signals")
         ]
+        if market_catalysts_override is not None:
+            live_catalysts = list(market_catalysts_override)
     else:
         external_signals, collector_statuses = collect_all_external_signals(
-            lookback_hours=external_lookback_hours
+            lookback_hours=external_lookback_hours,
+            catalysts_out=live_catalysts,
         )
-    log.info("External collection complete: %d live signals.", len(external_signals))
+        if market_catalysts_override is not None:
+            live_catalysts = list(market_catalysts_override)
+    log.info(
+        "External collection complete: %d live signals (%d active market/Polymarket catalyst(s)).",
+        len(external_signals),
+        len(live_catalysts),
+    )
 
     # Step 2: Read-only multi-DB load from all upstream bots
     db_items, db_health = load_all_bot_databases(
@@ -230,9 +296,7 @@ def run_pipeline(
         len(db_configs),
     )
 
-    # Step 3: Output 1 — Strictly external UPGMA clustering & Empirical-Bayes platform-normalized ranking.
-    # Retain a wider pool (match_top_n) for matching so domain-niche trends aren't truncated
-    # by general HN frontpage stories before Track 2A runs.
+    # Step 3: Output 1 — Strictly external UPGMA clustering & Empirical-Bayes causal-layer ranking.
     all_external_trends = detect_external_trends(
         signals=external_signals,
         state_store=state_store,
@@ -258,11 +322,30 @@ def run_pipeline(
         mmr_lambda=match_mmr_lambda,
     )
 
-    # Step 4B: Track 2B — Silence-by-default Dense-Semantic Tech Breakthrough × X Phoenix engine (<=72h)
+    # Step 4A-Catalyst: Entity-Catalyst Reverse Retrieval for active L3 market/Polymarket shocks
     matched_urls = {str(m.get("url") or "") for m in db_matches.get("matched_database_items", [])}
-    previral_picks = select_previral_standalone_picks(
+    catalyst_matches = retrieve_catalyst_db_context(
+        catalysts=live_catalysts,
         db_items=db_items,
         exclude_urls=matched_urls,
+        embedding_engine=embedder,
+        llm_client=llm,
+        state_store=state_store,
+        lookback_hours=catalyst_lookback_hours,
+        min_relevance=catalyst_min_relevance,
+        max_total_matches=max_catalyst_context_matches,
+        cooldown_hours=catalyst_cooldown_hours,
+    )
+    db_matches["catalyst_context_matches"] = catalyst_matches
+    db_matches["catalyst_context_count"] = len(catalyst_matches)
+
+    # Step 4B: Track 2B — Silence-by-default Dense-Semantic Tech Breakthrough × X Phoenix engine (<=72h)
+    previral_exclude_urls = matched_urls | {
+        str(cm.get("url") or "") for cm in catalyst_matches if cm.get("url")
+    }
+    previral_picks = select_previral_standalone_picks(
+        db_items=db_items,
+        exclude_urls=previral_exclude_urls,
         llm_client=llm,
         lookback_hours=previral_lookback_hours,
         min_relevance=previral_min_relevance,
@@ -279,6 +362,21 @@ def run_pipeline(
     db_matches["previral_standalone_picks"] = previral_picks
     db_matches["previral_count"] = len(previral_picks)
 
+    # Step 4C: Isolated Cross-Bot Specialist Convergence Radar (<=48h, >=2 independent venues)
+    specialist_conv = detect_specialist_convergence(
+        db_items=db_items,
+        external_trends=all_external_trends,
+        embedding_engine=embedder,
+        state_store=state_store,
+        lookback_hours=convergence_lookback_hours,
+        min_relevance=convergence_min_relevance,
+        min_independent_publishers=convergence_min_publishers,
+        max_clusters=max_specialist_convergence,
+        cooldown_hours=convergence_cooldown_hours,
+    )
+    db_matches["specialist_convergence"] = specialist_conv
+    db_matches["specialist_convergence_count"] = len(specialist_conv)
+
     payload: dict[str, Any] = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "trigger_reason": trigger_reason,
@@ -288,6 +386,7 @@ def run_pipeline(
             "external_collectors": [st.to_dict() for st in collector_statuses],
             "bot_databases": db_health,
         },
+        "active_market_catalysts": [c.to_dict() for c in live_catalysts],
         "output_1_external_trends": [t.to_dict() for t in display_trends],
         "output_2_database_viral_matches": db_matches,
     }
@@ -315,13 +414,16 @@ def run_pipeline(
 
     log.info(
         "Run complete (%s): Output 1 = %d external trend(s) (matched against %d); "
-        "Output 2A = %s (%d match(es)); Output 2B = %d pre-viral X pick(s).",
+        "Output 2A = %s (%d match(es), %d catalyst context); Output 2B = %d pre-viral X pick(s); "
+        "Output 2C = %d specialist convergence cluster(s).",
         trigger_reason,
         len(display_trends),
         len(all_external_trends),
         db_matches["has_viral_db_matches"],
         db_matches["matched_count"],
+        len(catalyst_matches),
         len(previral_picks),
+        len(specialist_conv),
     )
     return payload, dashboard_md
 
@@ -395,6 +497,10 @@ def main() -> None:
             min_match_utility=float(os.getenv("MIN_MATCH_UTILITY", "32.0")),
             match_mmr_lambda=float(os.getenv("MATCH_MMR_LAMBDA", "0.72")),
             max_track2a_matches=int(os.getenv("MAX_TRACK2A_MATCHES", "15")),
+            catalyst_lookback_hours=int(os.getenv("CATALYST_LOOKBACK_HOURS", "168")),
+            catalyst_min_relevance=float(os.getenv("CATALYST_MIN_RELEVANCE", "7.5")),
+            max_catalyst_context_matches=int(os.getenv("MAX_CATALYST_CONTEXT_MATCHES", "5")),
+            catalyst_cooldown_hours=int(os.getenv("CATALYST_COOLDOWN_HOURS", "36")),
             previral_lookback_hours=int(os.getenv("PREVIRAL_LOOKBACK_HOURS", "72")),
             previral_min_relevance=float(os.getenv("PREVIRAL_MIN_RELEVANCE", "7.0")),
             max_previral_picks=int(os.getenv("MAX_PREVIRAL_PICKS", "3")),
@@ -403,6 +509,11 @@ def main() -> None:
             previral_min_llm_score=float(os.getenv("PREVIRAL_MIN_LLM_SCORE", "72.0")),
             previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "65.0")),
             previral_cohort_z_min=float(os.getenv("PREVIRAL_COHORT_Z_MIN", "1.0")),
+            convergence_lookback_hours=int(os.getenv("CONVERGENCE_LOOKBACK_HOURS", "48")),
+            convergence_min_relevance=float(os.getenv("CONVERGENCE_MIN_RELEVANCE", "7.5")),
+            convergence_min_publishers=int(os.getenv("CONVERGENCE_MIN_PUBLISHERS", "2")),
+            max_specialist_convergence=int(os.getenv("MAX_SPECIALIST_CONVERGENCE", "5")),
+            convergence_cooldown_hours=int(os.getenv("CONVERGENCE_COOLDOWN_HOURS", "48")),
             max_llm_trend_analyses=int(os.getenv("MAX_LLM_TREND_ANALYSES", "8")),
             max_llm_match_verifications=int(os.getenv("MAX_LLM_MATCH_VERIFICATIONS", "15")),
             llm_client=llm_client,

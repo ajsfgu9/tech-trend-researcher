@@ -632,6 +632,8 @@ def test_track2a_origin_accounting_for_phase1_platforms_and_retired_reddit_defau
         "ENABLE_BLUESKY_PUBLIC_COLLECTOR",
         "ENABLE_MASTODON_COLLECTOR",
         "ENABLE_TECHMEME_COLLECTOR",
+        "ENABLE_MARKET_ANOMALY_COLLECTOR",
+        "ENABLE_POLYMARKET_COLLECTOR",
     ):
         monkeypatch.setenv(flag, "false")
     monkeypatch.delenv("ENABLE_REDDIT_COLLECTOR", raising=False)
