@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import re
@@ -21,7 +22,7 @@ _SENSITIVE_ENV_VARS: tuple[str, ...] = (
 
 _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # Telegram Bot API token embedded in URL path
-    (re.compile(r"(https?://api\.telegram\.org/bot)[^/\s\"']+(/)", re.IGNORECASE), r"\1[REDACTED]\2"),
+    (re.compile(r"(https?://api\.telegram\.org/bot)[^/\s\"']+(/)" , re.IGNORECASE), r"\1[REDACTED]\2"),
     (re.compile(r"(/bot)\d{5,}:[A-Za-z0-9_-]{16,}"), r"\1[REDACTED]"),
     # Sensitive query-string parameters
     (
@@ -44,6 +45,14 @@ _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SUBREDDIT_RE = re.compile(r"^[A-Za-z0-9_]{2,24}$")
 _CASHTAG_RE = re.compile(r"^\$[A-Z0-9][A-Z0-9._-]{0,9}$")
+_DOMAIN_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+_GITHUB_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+_BLUESKY_FEED_URI_RE = re.compile(
+    r"^at://did:[a-z0-9:._-]{4,128}/app\.bsky\.feed\.generator/[A-Za-z0-9._-]{1,128}$"
+)
+_BLOCKED_INSTANCE_SUFFIXES = (".local", ".internal", ".localhost", ".lan", ".home", ".arpa")
 
 
 def redact_secrets(text: Any, extra_secrets: Iterable[str] = ()) -> str:
@@ -181,6 +190,47 @@ def validate_subreddit_name(raw_name: str | None) -> str | None:
     """Validate a subreddit name strictly against `[A-Za-z0-9_]{2,24}` to block URL path injection."""
     cleaned = str(raw_name or "").strip().removeprefix("r/").removeprefix("/r/").strip()
     if not cleaned or not _SUBREDDIT_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def validate_mastodon_instance(raw_host: str | None) -> str | None:
+    """Validate a Mastodon instance hostname strictly against safe public domain names (SSRF guard)."""
+    cleaned = str(raw_host or "").strip().lower()
+    if not cleaned:
+        return None
+    if cleaned.startswith(("https://", "http://")):
+        cleaned = cleaned.split("://", 1)[1]
+    cleaned = cleaned.rstrip("/")
+    if "/" in cleaned or "@" in cleaned or ":" in cleaned or "?" in cleaned or "#" in cleaned:
+        return None
+    if len(cleaned) > 253 or not _DOMAIN_HOST_RE.fullmatch(cleaned):
+        return None
+    if cleaned == "localhost" or any(cleaned.endswith(suf) for suf in _BLOCKED_INSTANCE_SUFFIXES):
+        return None
+    try:
+        ipaddress.ip_address(cleaned)
+        return None
+    except ValueError:
+        pass
+    return cleaned
+
+
+def validate_github_repo_slug(raw_repo: str | None) -> str | None:
+    """Validate a GitHub `owner/repo` slug strictly to block path traversal or query injection."""
+    cleaned = str(raw_repo or "").strip().strip("/")
+    if not cleaned or ".." in cleaned or not _GITHUB_REPO_SLUG_RE.fullmatch(cleaned):
+        return None
+    owner, repo = cleaned.split("/", 1)
+    if owner in {".", ".."} or repo in {".", ".."}:
+        return None
+    return cleaned
+
+
+def validate_bluesky_feed_uri(raw_uri: str | None) -> str | None:
+    """Validate a Bluesky feed generator AT-URI (`at://did:.../app.bsky.feed.generator/...`)."""
+    cleaned = str(raw_uri or "").strip()
+    if not cleaned or not _BLUESKY_FEED_URI_RE.fullmatch(cleaned):
         return None
     return cleaned
 

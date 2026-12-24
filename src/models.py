@@ -5,6 +5,30 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+# Causal propagation layer mapping for Output 1 external platforms:
+# - L1 (Artifact Ignition): freshly shipped models, Spaces, infra releases, new repos, and research papers
+# - L2 (Builder & Curated Social): engineer/researcher discussions on HN, Lobste.rs, Bluesky, Mastodon
+# - L3 (Media & Consensus): Techmeme frontpage clusters and optional mainstream social feeds
+PLATFORM_CAUSAL_LAYER: dict[str, str] = {
+    "hf_trending_models": "L1",
+    "hf_trending_spaces": "L1",
+    "hf_daily_papers": "L1",
+    "github": "L1",
+    "github_releases": "L1",
+    "hacker_news": "L2",
+    "lobsters": "L2",
+    "bluesky": "L2",
+    "mastodon": "L2",
+    "techmeme": "L3",
+    "x_twitter": "L3",
+    "reddit": "L3",
+}
+
+
+def get_platform_causal_layer(platform: str) -> str:
+    """Return canonical causal propagation layer (`L1` | `L2` | `L3`) for an external platform."""
+    return PLATFORM_CAUSAL_LAYER.get((platform or "").strip().lower(), "L2")
+
 
 @dataclass(frozen=True)
 class SourceDBConfig:
@@ -124,6 +148,8 @@ class ExternalTrendCluster:
     has_historical_baseline: bool = False
     evidence_confidence: float = 1.0
     effective_evidence_count: float = 1.0
+    causal_layers: list[str] = field(default_factory=list)
+    propagation_stage: str = ""
     trend_score: float = 0.0
     top_terms: list[str] = field(default_factory=list)
     similarity_backend: str = "tfidf_bm25"
@@ -150,6 +176,8 @@ class ExternalTrendCluster:
             "trend_score": round(self.trend_score, 2),
             "evidence_confidence": round(self.evidence_confidence, 3),
             "effective_evidence_count": round(self.effective_evidence_count, 2),
+            "causal_layers": self.causal_layers,
+            "propagation_stage": self.propagation_stage,
             "signal_count": len(self.signals),
             "platforms": self.platforms,
             "cross_platform_count": len(self.platforms),

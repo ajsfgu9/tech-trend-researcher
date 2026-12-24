@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -50,10 +51,11 @@ from urllib.parse import urlsplit
 
 import numpy as np
 
-from src.external_collectors import canonicalize_url
+from src.external_collectors import DEFAULT_MASTODON_INSTANCES, canonicalize_url
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, DBViralMatch, ExternalTrendCluster
 from src.previral_x import select_previral_standalone_picks
+from src.security_utils import validate_mastodon_instance
 from src.similarity import (
     EmbeddingEngine,
     compute_tfidf_sparse,
@@ -197,11 +199,13 @@ def _filter_specific_shared_terms(
 
 
 def _infer_db_origin_platform(item: BotDBItem) -> str | None:
-    """Infer whether a DB item originated from one of the live platforms or arXiv."""
+    """Infer whether a DB item originated from one of the live external platforms or arXiv."""
     src = (item.source or "").strip().lower()
     src_type = (item.source_type or "").strip().lower()
     title_low = (item.title or "").strip().lower()
-    host = urlsplit((item.url or "").strip()).netloc.lower().removeprefix("www.")
+    parsed = urlsplit((item.url or "").strip())
+    host = parsed.netloc.lower().removeprefix("www.")
+    path_low = (parsed.path or "").lower()
 
     if (
         "hacker news" in src
@@ -217,14 +221,44 @@ def _infer_db_origin_platform(item: BotDBItem) -> str | None:
     if host.endswith("arxiv.org") or "arxiv" in src:
         return "arxiv"
 
+    if (
+        "github_release" in src_type
+        or "github release" in src
+        or (host == "github.com" and "/releases/" in path_low)
+    ):
+        return "github_releases"
+
     if "github" in src or "github" in src_type or host == "github.com":
         return "github"
 
-    if "hugging face" in src or "huggingface" in src or host == "huggingface.co":
-        return "hf_daily_papers"
+    if host == "huggingface.co":
+        if "/papers/" in path_low:
+            return "hf_daily_papers"
+        if "/spaces/" in path_low:
+            return "hf_trending_spaces"
+        return "hf_trending_models"
+    if "hugging face" in src or "huggingface" in src:
+        if "paper" in src:
+            return "hf_daily_papers"
+        if "space" in src:
+            return "hf_trending_spaces"
+        return "hf_trending_models"
+
+    if "techmeme" in src or host == "techmeme.com":
+        return "techmeme"
 
     if "lobste.rs" in src or "lobsters" in src or host == "lobste.rs":
         return "lobsters"
+
+    mastodon_hosts = set(DEFAULT_MASTODON_INSTANCES) | {"mastodon.social"}
+    raw_masto = os.getenv("MASTODON_INSTANCES", "")
+    if raw_masto:
+        for h in raw_masto.split(","):
+            valid_h = validate_mastodon_instance(h)
+            if valid_h:
+                mastodon_hosts.add(valid_h)
+    if "mastodon" in src or host in mastodon_hosts:
+        return "mastodon"
 
     if "reddit" in src or src.startswith("r/") or host.endswith("reddit.com"):
         return "reddit"
@@ -276,7 +310,21 @@ def _compute_information_gain(
             return round(gain, 3), "paper_mirror"
         return 1.0, "cross_source"
 
-    if db_origin is None or cluster_platforms != {db_origin}:
+    same_origin_family = (
+        (
+            db_origin in {"github", "github_releases"}
+            and bool(cluster_platforms)
+            and cluster_platforms <= {"github", "github_releases"}
+        )
+        or (
+            db_origin in {"hf_trending_models", "hf_trending_spaces"}
+            and bool(cluster_platforms)
+            and cluster_platforms <= {"hf_trending_models", "hf_trending_spaces"}
+        )
+        or (db_origin is not None and cluster_platforms == {db_origin})
+    )
+
+    if not same_origin_family:
         return 1.0, "cross_source"
 
     is_exact_self = (
