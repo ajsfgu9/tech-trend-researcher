@@ -14,6 +14,7 @@ from src.market_catalysts import (
     _catalyst_embedding_text,
     _derive_dynamic_company_aliases,
     _estimate_intraday_volume_fraction,
+    _format_catalyst_metric,
     _match_catalyst_entities_in_item,
     collect_market_ticker_anomalies,
     collect_polymarket_shocks,
@@ -138,7 +139,6 @@ def test_ticker_validator_and_market_anomaly_collector_filters_normal_and_stale_
     assert cats[0].pct_change is not None and cats[0].pct_change < -6.0
     assert cats[0].rel_volume is not None and cats[0].rel_volume >= 2.7
     assert sigs[0].platform == "market_anomaly"
-    # Rate-limit short-circuit on MU prevents calling AMD
     assert not any(u.endswith("/AMD") for u in called_urls)
 
 
@@ -164,7 +164,6 @@ def test_dynamic_market_wide_discovery_beta_adjustment_tech_budget_and_headline_
             if "/screener/predefined/saved" in url:
                 scr = params.get("scrIds")
                 if scr == "day_gainers":
-                    # 20 non-tech restaurant gainers (+25%) MUST NOT burn the 5-chart budget ahead of PHOTX!
                     non_tech_flood = [
                         {
                             "symbol": f"BURGR{i}",
@@ -265,8 +264,6 @@ def test_dynamic_market_wide_discovery_beta_adjustment_tech_budget_and_headline_
                         _chart_payload(ts_all, base_closes + [base_closes[-1] * 0.962], base_vols + [25_000_000], "ETF"),
                     )
                 if url.endswith("/PHOTX"):
-                    # High historical vol (~7% daily swings) so return_z < 1.8 -> relies on intraday volume pace!
-                    # 5.0M volume at 10:30 AM ET = 0.5x full-day median, ~1.96x intraday pace (>= 1.6x)!
                     hb_closes = [100.0 * (1.04 if i % 2 == 0 else 0.96) for i in range(20)]
                     return _DummyResponse(
                         200,
@@ -279,7 +276,6 @@ def test_dynamic_market_wide_discovery_beta_adjustment_tech_budget_and_headline_
                         ),
                     )
                 if url.endswith("/NVDA"):
-                    # Drops -4.2% while SMH drops -3.8% -> only -0.4% idiosyncratic excess -> suppressed
                     return _DummyResponse(
                         200,
                         _chart_payload(ts_all, base_closes + [base_closes[-1] * 0.958], base_vols + [22_000_000]),
@@ -316,23 +312,19 @@ def test_dynamic_market_wide_discovery_beta_adjustment_tech_budget_and_headline_
         now_utc=now,
     )
     assert st.status == "ok"
-    # Fix 2: zero chart calls wasted on the 20 BURGR restaurant gainers
     assert not any("BURGR" in u for u in chart_calls)
     assert len(sigs) == 1 and len(cats) == 1
     c = cats[0]
     assert c.ticker == "PHOTX"
     assert "vs SMH" in c.label
-    # Fix 6: intraday partial-day volume pace normalized (5M at 10:30 AM -> ~1.96x)
     assert c.rel_volume is not None and c.rel_volume >= 1.9
     assert "vol pace" in c.label
-    # Fix 1: live Yahoo headline appears inside summary[:220] and ExternalSignal.match_text()
     assert "Photonix ships 200G EML silicon photonics lasers" in sigs[0].summary[:220]
     assert "Photonix ships 200G EML silicon photonics lasers" in sigs[0].match_text()
     assert "photonix optical" in c.entity_aliases or "photonix optical systems" in c.entity_aliases
     assert "silicon photonics" in c.domain_keywords
     assert sigs[0].platform == "market_anomaly"
 
-    # Opening-bell floor (0.20) prevents first-5m opening-auction inflation; post-close returns 1.0
     open_5m = datetime(2026, 12, 14, 14, 35, 0, tzinfo=timezone.utc)
     assert (
         _estimate_intraday_volume_fraction(
@@ -351,6 +343,79 @@ def test_dynamic_market_wide_discovery_beta_adjustment_tech_budget_and_headline_
         )
         == 1.0
     )
+
+
+def test_shrunk_ols_beta_suppresses_high_beta_macro_move_and_aligns_non_us_asia_dates() -> None:
+    """1) Empirical-Bayes shrunk OLS beta suppresses a 2.2-beta stock moving -6.1% on a -3.0% benchmark day
+    while preserving a true -10.5% idiosyncratic shock on the same beta.
+    2) Non-US Asia symbols (`2330.TW`, `6857.T`) closing on Thu Dec 24 align to Wed Dec 23 US SMH close
+    rather than silently turning off excess-return filtering."""
+    now = datetime(2026, 12, 14, 22, 0, 0, tzinfo=timezone.utc)
+    ts_21 = [int((now - timedelta(days=20 - i)).timestamp()) for i in range(21)]
+    smh_rets = [1.8, -1.5, 2.2, -1.9, 1.4, -2.1, 1.7, -1.2, 2.5, -1.8, 1.6, -2.0, 1.3, -1.7, 2.1, -1.4, 1.9, -1.6, 1.5, -3.0]
+    smh_closes = [100.0]
+    for r in smh_rets:
+        smh_closes.append(smh_closes[-1] * (1.0 + r / 100.0))
+
+    # HIGHB tracks 2.2x benchmark every day; today drops -6.1% on -3.0% benchmark -> pure beta, NOT a shock
+    hb_closes = [100.0]
+    for r in smh_rets[:-1]:
+        hb_closes.append(hb_closes[-1] * (1.0 + (2.2 * r) / 100.0))
+    hb_closes.append(hb_closes[-1] * (1.0 - 0.061))
+
+    # SHOCKB has the same 2.2x beta history, but drops -10.5% today -> genuine idiosyncratic shock
+    sb_closes = list(hb_closes[:-1]) + [hb_closes[-2] * (1.0 - 0.105)]
+    vols = [10_000_000] * 20 + [22_000_000]
+
+    class BetaSession:
+        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 10) -> _DummyResponse:
+            if "/v8/finance/chart/QQQ" in url or "/v8/finance/chart/SMH" in url:
+                return _DummyResponse(200, _chart_payload(ts_21, smh_closes, vols, "ETF"))
+            if "/v8/finance/chart/HIGHB" in url:
+                return _DummyResponse(200, _chart_payload(ts_21, hb_closes, vols))
+            if "/v8/finance/chart/SHOCKB" in url:
+                return _DummyResponse(200, _chart_payload(ts_21, sb_closes, vols))
+            return _DummyResponse(200, {"quotes": [], "news": []})
+
+    _, bcats, _ = collect_market_ticker_anomalies(
+        BetaSession(),  # type: ignore[arg-type]
+        tickers=["HIGHB", "SHOCKB"],
+        discover_market_wide=False,
+        now_utc=now,
+    )
+    assert [c.ticker for c in bcats] == ["SHOCKB"]
+    assert "β=" in bcats[0].label and "β=" in bcats[0].summary
+
+    # Non-US Asia session (Thu Dec 24 05:30 UTC) vs prior US SMH close (Wed Dec 23 21:00 UTC)
+    asia_now = datetime(2026, 12, 24, 9, 30, 0, tzinfo=timezone.utc)
+    us_ts = [int((datetime(2026, 12, 23, 21, 0, 0, tzinfo=timezone.utc) - timedelta(days=19 - i)).timestamp()) for i in range(20)]
+    us_closes = [100.0]
+    for i in range(18):
+        us_closes.append(us_closes[-1] * (1.008 if i % 2 == 0 else 0.992))
+    us_closes.append(us_closes[-1] * 0.962)  # SMH -3.8% on Wed Dec 23
+
+    tw_ts = [int((datetime(2026, 12, 24, 5, 30, 0, tzinfo=timezone.utc) - timedelta(days=19 - i)).timestamp()) for i in range(20)]
+    tw_macro = list(us_closes[:-1]) + [us_closes[-2] * 0.960]  # -4.0% mirroring SMH -3.8% -> suppressed
+    jp_shock = list(us_closes[:-1]) + [us_closes[-2] * 1.045]  # +4.5% vs SMH -3.8% -> +8.3% excess -> fires
+
+    class AsiaAlignSession:
+        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 10) -> _DummyResponse:
+            if "/chart/QQQ" in url or "/chart/SMH" in url:
+                return _DummyResponse(200, _chart_payload(us_ts, us_closes, [10_000_000] * 20, "ETF"))
+            if "/chart/2330.TW" in url:
+                return _DummyResponse(200, _chart_payload(tw_ts, tw_macro, [10_000_000] * 19 + [25_000_000]))
+            if "/chart/6857.T" in url:
+                return _DummyResponse(200, _chart_payload(tw_ts, jp_shock, [10_000_000] * 19 + [25_000_000]))
+            return _DummyResponse(200, {"quotes": [], "news": []})
+
+    _, acats, _ = collect_market_ticker_anomalies(
+        AsiaAlignSession(),  # type: ignore[arg-type]
+        tickers=["2330.TW", "6857.T"],
+        discover_market_wide=False,
+        now_utc=asia_now,
+    )
+    assert [c.ticker for c in acats] == ["6857.T"]
+    assert "vs SMH" in acats[0].label
 
 
 def test_screener_403_auth_block_still_merges_fallback_bellwethers_alongside_trending() -> None:
@@ -400,8 +465,9 @@ def test_screener_403_auth_block_still_merges_fallback_bellwethers_alongside_tre
     assert cats[0].ticker == "ASML"
 
 
-def test_weekend_stale_benchmark_short_circuits_without_polling_us_stocks() -> None:
-    """When QQQ's latest bar is >36h old (weekend/holiday), skip polling US equities cleanly."""
+def test_weekend_stale_benchmark_short_circuits_in_one_call_before_screeners() -> None:
+    """When QQQ's latest bar is >36h old (weekend/holiday) and no non-US tickers are pinned,
+    short-circuit immediately in 1 HTTP call without polling screeners, trending/US, SMH, or US stocks."""
     now = datetime(2026, 12, 13, 15, 0, 0, tzinfo=timezone.utc)
     old_ts = [int((now - timedelta(days=23 - i)).timestamp()) for i in range(20)] + [
         int((now - timedelta(hours=48)).timestamp())
@@ -413,19 +479,15 @@ def test_weekend_stale_benchmark_short_circuits_without_polling_us_stocks() -> N
     class WeekendYahooSession:
         def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 10) -> _DummyResponse:
             called_urls.append(url)
-            if "/trending/US" in url:
-                return _DummyResponse(200, {"finance": {"result": [{"quotes": [{"symbol": "NVDA"}]}]}})
-            if "/screener/" in url:
-                return _DummyResponse(200, {"finance": {"result": [{"quotes": []}]}})
-            if "/chart/QQQ" in url or "/chart/SMH" in url:
+            if "/chart/QQQ" in url:
                 return _DummyResponse(200, _chart_payload(old_ts, closes, vols, "ETF"))
-            return _DummyResponse(200, _chart_payload(old_ts, closes, vols))
+            raise AssertionError(f"Should not call {url} after QQQ is detected stale!")
 
     sigs, cats, st = collect_market_ticker_anomalies(WeekendYahooSession(), now_utc=now)  # type: ignore[arg-type]
     assert st.status == "ok"
     assert sigs == [] and cats == []
     assert "market_closed_stale_benchmark" in st.detail
-    assert not any("/chart/NVDA" in u for u in called_urls)
+    assert len(called_urls) == 1 and called_urls[0].endswith("/QQQ")
 
 
 def test_dynamic_aliases_block_short_ambiguous_tokens_and_dedicated_catalyst_llm_prompt() -> None:
@@ -437,7 +499,6 @@ def test_dynamic_aliases_block_short_ambiguous_tokens_and_dedicated_catalyst_llm
     assert "arm" not in arm_aliases
     assert "arm holdings" in arm_aliases
 
-    # Short/ambiguous fallback names must return [] rather than leaking "ai", "on", or "block"
     for sym, raw_name in [("AI", ""), ("ON", ""), ("SQ", "Block"), ("XYZ", "Block, Inc.")]:
         _, bad_aliases, _ = _derive_dynamic_company_aliases(sym, raw_name)
         assert bad_aliases == []
@@ -446,7 +507,6 @@ def test_dynamic_aliases_block_short_ambiguous_tokens_and_dedicated_catalyst_llm
     fresh_10h = (now - timedelta(hours=10)).isoformat()
     stale_100h = (now - timedelta(hours=100)).isoformat()
 
-    # Defense-in-depth: even if a catalyst manually lists short/ambiguous aliases, never match bare prose
     bad_cat = MarketCatalyst(
         catalyst_id="cat_ai",
         catalyst_type="ticker_anomaly",
@@ -548,11 +608,10 @@ def test_dynamic_aliases_block_short_ambiguous_tokens_and_dedicated_catalyst_llm
     assert "is_true_catalyst_context" in captured_prompts[0]
 
 
-def test_polymarket_events_tag_queries_bypass_sports_bloat_and_filter_closed_submarkets() -> None:
-    """Querying Gamma `/events` with tag_slug=('tech', 'ai', 'science') + global sweep must surface
-    $20k-$80k AI/chip contracts even when global rankings are flooded with 150 NBA/NFL games, skip
-    sports-tagged events early, filter closed sub-markets inside active parent events, and inherit
-    parent event descriptions into summary[:220]."""
+def test_polymarket_events_tag_queries_theta_decay_and_non_binary_outcome_labels() -> None:
+    """Verify Gamma `/events` + tag lanes bypass sports pagination bloat, skip closed sub-markets
+    and near-settled deadline theta decay (0.10->0.001, 0.91->0.999) while keeping genuine >=35pp
+    resolution surprises, and explicitly label non-binary head-to-head contracts with outcomes[0]."""
     now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
     seen_calls: list[tuple[str, dict[str, Any]]] = []
 
@@ -585,6 +644,26 @@ def test_polymarket_events_tag_queries_bypass_sports_bloat_and_filter_closed_sub
                                     "volume24hr": 90000.0,
                                 },
                                 {
+                                    "id": "m_theta_low",
+                                    "question": "Will OpenAI release GPT-6 before Dec 14?",
+                                    "slug": "openai-gpt6-theta-low",
+                                    "closed": False,
+                                    "active": True,
+                                    "outcomePrices": '["0.001", "0.999"]',
+                                    "oneDayPriceChange": -0.099,
+                                    "volume24hr": 50000.0,
+                                },
+                                {
+                                    "id": "m_theta_hi",
+                                    "question": "Will NVIDIA lead AI GPU share in 2026?",
+                                    "slug": "nvidia-share-theta-hi",
+                                    "closed": False,
+                                    "active": True,
+                                    "outcomePrices": '["0.999", "0.001"]',
+                                    "oneDayPriceChange": 0.089,
+                                    "volume24hr": 70000.0,
+                                },
+                                {
                                     "id": "m_open",
                                     "question": "Will DeepSeek release DeepSeek V4.2 open weights before Jan 2027?",
                                     "slug": "deepseek-v42-jan-2027",
@@ -593,6 +672,27 @@ def test_polymarket_events_tag_queries_bypass_sports_bloat_and_filter_closed_sub
                                     "outcomePrices": '["0.74", "0.26"]',
                                     "oneDayPriceChange": 0.18,
                                     "volume24hr": 38000.0,
+                                },
+                                {
+                                    "id": "m_h2h",
+                                    "question": "Which AI lab tops Chatbot Arena in Jan 2027?",
+                                    "slug": "chatbot-arena-openai-vs-google",
+                                    "closed": False,
+                                    "active": True,
+                                    "outcomes": '["OpenAI", "Google"]',
+                                    "outcomePrices": '["0.68", "0.32"]',
+                                    "oneDayPriceChange": 0.14,
+                                    "volume24hr": 52000.0,
+                                },
+                                {
+                                    "id": "m_surprise",
+                                    "question": "Will Anthropic ship Claude 5 before Jan 2027?",
+                                    "slug": "claude5-surprise-launch",
+                                    "closed": False,
+                                    "active": True,
+                                    "outcomePrices": '["0.99", "0.01"]',
+                                    "oneDayPriceChange": 0.69,  # Genuine +69pp surprise announcement
+                                    "volume24hr": 95000.0,
                                 },
                             ],
                         }
@@ -627,7 +727,6 @@ def test_polymarket_events_tag_queries_bypass_sports_bloat_and_filter_closed_sub
             if tag == "science":
                 return _DummyResponse(200, [])
             if tag is None:
-                # Global `/events` completely flooded with 50 NBA games per page ($500k vol each)
                 games = [
                     {
                         "id": f"ev_nba_{offset}_{i}",
@@ -656,11 +755,19 @@ def test_polymarket_events_tag_queries_bypass_sports_bloat_and_filter_closed_sub
     assert all(u.endswith("/events") for u, _ in seen_calls)
     tags_called = [p.get("tag_slug") for _, p in seen_calls]
     assert "tech" in tags_called and "ai" in tags_called and "science" in tags_called and None in tags_called
-    assert len(sigs) == 2 and len(cats) == 2
+    assert len(sigs) == 4 and len(cats) == 4
     urls = [c.url for c in cats]
-    assert "https://polymarket.com/event/best-ai-model-2027?market=deepseek-v42-jan-2027" in urls
-    assert "https://polymarket.com/event/us-asml-euv-export-curbs" in urls
     assert not any("nov-2026" in u for u in urls)
+    assert not any("theta-low" in u or "theta-hi" in u for u in urls)
+    assert any("claude5-surprise-launch" in u for u in urls)
+    assert any("deepseek-v42-jan-2027" in u for u in urls)
+    assert any("us-asml-euv-export-curbs" in u for u in urls)
+
+    h2h_cat = next(c for c in cats if "chatbot-arena-openai-vs-google" in c.url)
+    assert "OpenAI 68%" in h2h_cat.label
+    assert _format_catalyst_metric(h2h_cat) == "OpenAI 68%, +14pp/24h"
+    assert "openai" in h2h_cat.entity_aliases
+
     ds_sig = next(s for s in sigs if "DeepSeek" in s.title)
     assert "Resolves based on verified open-weight" in ds_sig.summary[:220]
 
@@ -687,7 +794,7 @@ def test_polymarket_shocks_keeps_tech_repricing_multi_outcome_submarkets_and_exc
                         "id": "m2",
                         "question": "Will Anthropic release Claude 5 before January 2027?",
                         "slug": "anthropic-claude-5-before-jan-2027",
-                        "events": [{"slug": "best-ai-model-2027"}],  # Same parent event_slug! Must NOT collide!
+                        "events": [{"slug": "best-ai-model-2027"}],
                         "description": "Resolves Yes if Anthropic releases Claude 5.",
                         "outcomePrices": '["0.58", "0.42"]',
                         "oneDayPriceChange": 0.14,
@@ -715,7 +822,7 @@ def test_polymarket_shocks_keeps_tech_repricing_multi_outcome_submarkets_and_exc
                         "slug": "nvidia-rubin-low-vol",
                         "outcomePrices": '["0.60", "0.40"]',
                         "oneDayPriceChange": 0.15,
-                        "volume24hr": 2000.0,  # Below $15k liquidity floor
+                        "volume24hr": 2000.0,
                     },
                     {
                         "id": "m6",
@@ -734,7 +841,6 @@ def test_polymarket_shocks_keeps_tech_repricing_multi_outcome_submarkets_and_exc
     assert len(sigs) == 2 and len(cats) == 2
     assert all(c.platform == "polymarket" for c in cats)
     assert all(s.age_hours == 24.0 for s in sigs)
-    # Fix 1: Polymarket description leads summary so ExternalSignal.match_text() (`summary[:220]`) retains it
     assert "FP8 MoE open weights on Hugging Face" in sigs[0].summary[:220]
     assert "FP8 MoE open weights on Hugging Face" in sigs[0].match_text()
     labels = [c.label for c in cats]
@@ -842,10 +948,9 @@ def test_entity_catalyst_reverse_retrieval_respects_context_guards_exclusions_co
     )
     ids = {m["db_item_id"] for m in matches}
     assert ids == {1, 3}
-    assert 2 not in ids  # Robotic arm must NOT match $ARM
-    assert 4 not in ids  # Already-matched Track 2A URL excluded
+    assert 2 not in ids
+    assert 4 not in ids
 
-    # Repeat daemon cycle 30m later must NOT re-alert identical catalyst matches
     repeat_matches = retrieve_catalyst_db_context(
         catalysts=catalysts,
         db_items=db_items,
@@ -856,7 +961,6 @@ def test_entity_catalyst_reverse_retrieval_respects_context_guards_exclusions_co
     )
     assert repeat_matches == []
 
-    # LLM rejection gate drops false-positive catalyst context cleanly
     class RejectDeepSeekSession:
         def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
             prompt = json["messages"][1]["content"]
@@ -899,7 +1003,6 @@ def test_specialist_convergence_detects_independent_multi_venue_waves_and_reject
     now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
     fresh_6h = (now - timedelta(hours=6)).isoformat()
 
-    # Non-GitHub URL whose source mentions "GitHub" must use its actual host, not `github:<path>`
     blog_with_gh_src = BotDBItem(
         "ai_software_stack", 99, "ai_software_stack:99",
         "https://blog.example.com/posts/fp4-kernel",
@@ -909,7 +1012,6 @@ def test_specialist_convergence_detects_independent_multi_venue_waves_and_reject
     assert _publisher_family_key(blog_with_gh_src) == "blog.example.com"
 
     items = [
-        # True 2-publisher cross-bot convergence on HBM4 hybrid bonding yield cliff
         BotDBItem(
             "ai_hardware", 10, "ai_hardware:10", "https://semiengineering.com/hbm4-hybrid-bonding-yield",
             "HBM4 16-Hi Hybrid Bonding Micro-Bump Warpage Cuts Yield 22%",
@@ -924,7 +1026,6 @@ def test_specialist_convergence_detects_independent_multi_venue_waves_and_reject
             "HBM4 16-Hi hybrid bonding warpage yield ceiling", "HBM4 16-Hi hybrid bonding",
             9.1, "Tightens AI GPU HBM4 memory bandwidth availability.", "Thesis.", "", fresh_6h,
         ),
-        # Trap #1: Exact same arXiv paper (/abs vs /pdf) ingested by TWO bots -> MUST NOT FIRE
         BotDBItem(
             "ai_hardware", 20, "ai_hardware:20", "https://arxiv.org/abs/2612.55555",
             "Cryogenic Superconducting Josephson Junction Flux Noise Study",
@@ -937,7 +1038,6 @@ def test_specialist_convergence_detects_independent_multi_venue_waves_and_reject
             "arXiv / cond-mat", "research", fresh_6h, "Quantum",
             "Flux noise coherence", "Josephson junction", 8.9, "Coherence limit.", "Thesis.", "", fresh_6h,
         ),
-        # Trap #2: Two articles from the SAME publisher domain (digitimes.com) -> MUST NOT FIRE
         BotDBItem(
             "ai_hardware", 30, "ai_hardware:30", "https://www.digitimes.com/news/a20261214VL001/glass-a.html",
             "TGV Glass Core Substrate Cracking Analysis Part 1",
@@ -970,7 +1070,6 @@ def test_specialist_convergence_detects_independent_multi_venue_waves_and_reject
     assert c0["already_in_output1"] is False
     assert c0["convergence_score"] >= 60.0
 
-    # Repeat daemon cycle 30m later with unchanged publisher count -> suppressed by cooldown
     repeat = detect_specialist_convergence(
         db_items=items,
         external_trends=[],
@@ -981,7 +1080,6 @@ def test_specialist_convergence_detects_independent_multi_venue_waves_and_reject
     )
     assert repeat == []
 
-    # When Output 1 covers the exact same URL even with a paraphrased title, tag `already_in_output1=True`
     ext_paraphrased_url = ExternalTrendCluster(
         cluster_id="ext_hbm4_url",
         label="Completely different headline discussing memory stacks",
@@ -1095,13 +1193,11 @@ def test_phase2_end_to_end_pipeline_zero_circular_leakage_and_telegram_rendering
         trigger_reason="test_phase2",
     )
 
-    # Zero circular leakage: Output 1 and Track 2A remain strictly empty
     assert payload["output_1_external_trends"] == []
     out2 = payload["output_2_database_viral_matches"]
     assert out2["has_viral_db_matches"] == "NO"
     assert out2["matched_count"] == 0
 
-    # Phase 2 Catalyst Context and Specialist Convergence both populated cleanly
     assert out2["catalyst_context_count"] >= 1
     assert out2["specialist_convergence_count"] == 1
     assert "Output 2A-Catalyst" in md
