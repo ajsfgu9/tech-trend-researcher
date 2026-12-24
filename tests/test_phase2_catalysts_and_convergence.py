@@ -1,5 +1,5 @@
-"""Regression tests for Phase 2: Market/Polymarket Catalyst Triggers, Entity-Catalyst Reverse
-Retrieval, and Isolated Cross-Bot Specialist Convergence Radar."""
+"""Regression tests for Phase 2: Dynamic Market-Wide Valuation Shocks, Polymarket Catalyst
+Triggers, Entity-Catalyst Reverse Retrieval, and Isolated Cross-Bot Specialist Convergence Radar."""
 
 from __future__ import annotations
 
@@ -10,6 +10,9 @@ from typing import Any
 
 from src.llm_client import DualLLMClient
 from src.market_catalysts import (
+    DEFAULT_MARKET_TICKERS,
+    _catalyst_embedding_text,
+    _derive_dynamic_company_aliases,
     collect_market_ticker_anomalies,
     collect_polymarket_shocks,
     retrieve_catalyst_db_context,
@@ -39,6 +42,25 @@ class _DummyResponse:
 
     def json(self) -> Any:
         return self._payload
+
+
+def _chart_payload(
+    ts: list[int],
+    closes: list[float],
+    vols: list[float],
+    inst_type: str = "EQUITY",
+) -> dict[str, Any]:
+    return {
+        "chart": {
+            "result": [
+                {
+                    "meta": {"instrumentType": inst_type},
+                    "timestamp": ts,
+                    "indicators": {"quote": [{"close": closes, "volume": vols}]},
+                }
+            ]
+        }
+    }
 
 
 def test_ticker_validator_and_market_anomaly_collector_filters_normal_and_stale_bars() -> None:
@@ -109,6 +131,316 @@ def test_ticker_validator_and_market_anomaly_collector_filters_normal_and_stale_
     assert sigs[0].platform == "market_anomaly"
     # Rate-limit short-circuit on MU prevents calling AMD
     assert not any(u.endswith("/AMD") for u in called_urls)
+
+
+def test_dynamic_market_wide_discovery_beta_adjustment_and_news_enrichment() -> None:
+    """Market-wide Yahoo screener discovery catches novel tech movers outside any static watchlist,
+    suppresses macro-beta drops against SMH, blocks non-tech/ETF/microcap/penny stocks, and packs
+    live Yahoo news headlines into ExternalSignal.summary."""
+    assert DEFAULT_MARKET_TICKERS == ()
+    now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
+    base_ts = [int((now - timedelta(days=22 - i)).timestamp()) for i in range(20)]
+    today_ts = int((now - timedelta(hours=2)).timestamp())
+    ts_all = base_ts + [today_ts]
+    base_closes = [100.0 + (0.6 if i % 2 == 0 else -0.5) for i in range(20)]
+    base_vols = [10_000_000] * 20
+
+    class FakeDynamicYahooSession:
+        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 10) -> _DummyResponse:
+            params = params or {}
+            if "/screener/predefined/saved" in url:
+                scr = params.get("scrIds")
+                if scr == "day_gainers":
+                    return _DummyResponse(
+                        200,
+                        {
+                            "finance": {
+                                "result": [
+                                    {
+                                        "quotes": [
+                                            {
+                                                "symbol": "PHOTX",
+                                                "quoteType": "EQUITY",
+                                                "longName": "Photonix Optical Systems Inc.",
+                                                "sector": "Technology",
+                                                "industry": "Semiconductors",
+                                                "marketCap": 6_500_000_000,
+                                                "regularMarketChangePercent": 11.4,
+                                                "regularMarketTime": today_ts,
+                                            },
+                                            {
+                                                "symbol": "BURGR",
+                                                "quoteType": "EQUITY",
+                                                "longName": "Burger Fiesta Holdings Corp.",
+                                                "sector": "Consumer Cyclical",
+                                                "industry": "Restaurants",
+                                                "marketCap": 4_200_000_000,
+                                                "regularMarketChangePercent": 12.0,
+                                                "regularMarketTime": today_ts,
+                                            },
+                                            {
+                                                "symbol": "PNNY",
+                                                "quoteType": "EQUITY",
+                                                "longName": "Penny Quantum Corp.",
+                                                "sector": "Technology",
+                                                "industry": "Semiconductors",
+                                                "marketCap": 120_000_000,
+                                                "regularMarketChangePercent": 35.0,
+                                                "regularMarketTime": today_ts,
+                                            },
+                                            {
+                                                "symbol": "SOXL",
+                                                "quoteType": "ETF",
+                                                "longName": "Direxion Daily Semiconductor Bull 3X",
+                                                "marketCap": 9_000_000_000,
+                                                "regularMarketChangePercent": 10.0,
+                                                "regularMarketTime": today_ts,
+                                            },
+                                        ]
+                                    }
+                                ]
+                            }
+                        },
+                    )
+                if scr == "day_losers":
+                    return _DummyResponse(
+                        200,
+                        {
+                            "finance": {
+                                "result": [
+                                    {
+                                        "quotes": [
+                                            {
+                                                "symbol": "NVDA",
+                                                "quoteType": "EQUITY",
+                                                "longName": "NVIDIA Corporation",
+                                                "sector": "Technology",
+                                                "industry": "Semiconductors",
+                                                "marketCap": 3_200_000_000_000,
+                                                "regularMarketChangePercent": -4.2,
+                                                "regularMarketTime": today_ts,
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        },
+                    )
+                return _DummyResponse(200, {"finance": {"result": [{"quotes": []}]}})
+
+            if "/trending/US" in url:
+                return _DummyResponse(
+                    200,
+                    {"finance": {"result": [{"quotes": [{"symbol": "MICRO"}]}]}},
+                )
+
+            if "/v8/finance/chart/QQQ" in url:
+                return _DummyResponse(
+                    200,
+                    _chart_payload(ts_all, base_closes + [base_closes[-1] * 0.985], base_vols + [40_000_000], "ETF"),
+                )
+            if "/v8/finance/chart/SMH" in url:
+                return _DummyResponse(
+                    200,
+                    _chart_payload(ts_all, base_closes + [base_closes[-1] * 0.962], base_vols + [25_000_000], "ETF"),
+                )
+            if "/v8/finance/chart/PHOTX" in url:
+                return _DummyResponse(
+                    200,
+                    _chart_payload(ts_all, base_closes + [base_closes[-1] * 1.114], base_vols + [29_000_000]),
+                )
+            if "/v8/finance/chart/BURGR" in url:
+                return _DummyResponse(
+                    200,
+                    _chart_payload(ts_all, base_closes + [base_closes[-1] * 1.120], base_vols + [26_000_000]),
+                )
+            if "/v8/finance/chart/NVDA" in url:
+                # Drops -4.2% while SMH drops -3.8% -> only -0.4% idiosyncratic excess -> suppressed
+                return _DummyResponse(
+                    200,
+                    _chart_payload(ts_all, base_closes + [base_closes[-1] * 0.958], base_vols + [22_000_000]),
+                )
+            if "/v8/finance/chart/MICRO" in url:
+                # Penny stock ($2.50, low dollar volume) -> suppressed by liquidity guard
+                return _DummyResponse(200, _chart_payload(ts_all, [2.0] * 20 + [2.5], [100_000] * 20 + [400_000]))
+
+            if "/v1/finance/search" in url:
+                q = params.get("q")
+                if q == "PHOTX":
+                    return _DummyResponse(
+                        200,
+                        {
+                            "quotes": [
+                                {
+                                    "symbol": "PHOTX",
+                                    "longname": "Photonix Optical Systems Inc.",
+                                    "sector": "Technology",
+                                    "industry": "Semiconductors",
+                                    "quoteType": "EQUITY",
+                                }
+                            ],
+                            "news": [
+                                {
+                                    "title": "Photonix ships 200G EML silicon photonics lasers for 1.6T optical transceivers",
+                                    "providerPublishTime": today_ts,
+                                }
+                            ],
+                        },
+                    )
+                if q == "BURGR":
+                    return _DummyResponse(
+                        200,
+                        {
+                            "quotes": [
+                                {
+                                    "symbol": "BURGR",
+                                    "longname": "Burger Fiesta Holdings Corp.",
+                                    "sector": "Consumer Cyclical",
+                                    "industry": "Restaurants",
+                                    "quoteType": "EQUITY",
+                                }
+                            ],
+                            "news": [{"title": "Burger Fiesta opens 12 new franchises", "providerPublishTime": today_ts}],
+                        },
+                    )
+            return _DummyResponse(404)
+
+    sigs, cats, st = collect_market_ticker_anomalies(
+        FakeDynamicYahooSession(),  # type: ignore[arg-type]
+        now_utc=now,
+    )
+    assert st.status == "ok"
+    assert len(sigs) == 1 and len(cats) == 1
+    c = cats[0]
+    assert c.ticker == "PHOTX"
+    assert "vs SMH" in c.label
+    assert "Photonix ships 200G EML silicon photonics lasers" in c.summary
+    assert "photonix optical" in c.entity_aliases or "photonix optical systems" in c.entity_aliases
+    assert "silicon photonics" in c.domain_keywords
+    assert sigs[0].platform == "market_anomaly"
+
+
+def test_weekend_stale_benchmark_short_circuits_without_polling_us_stocks() -> None:
+    """When QQQ's latest bar is >36h old (weekend/holiday), skip polling US equities cleanly."""
+    now = datetime(2026, 12, 13, 15, 0, 0, tzinfo=timezone.utc)
+    old_ts = [int((now - timedelta(days=23 - i)).timestamp()) for i in range(20)] + [
+        int((now - timedelta(hours=48)).timestamp())
+    ]
+    closes = [100.0] * 20 + [108.0]
+    vols = [10_000_000] * 21
+    called_urls: list[str] = []
+
+    class WeekendYahooSession:
+        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 10) -> _DummyResponse:
+            called_urls.append(url)
+            if "/trending/US" in url:
+                return _DummyResponse(200, {"finance": {"result": [{"quotes": [{"symbol": "NVDA"}]}]}})
+            if "/screener/" in url:
+                return _DummyResponse(200, {"finance": {"result": [{"quotes": []}]}})
+            if "/chart/QQQ" in url or "/chart/SMH" in url:
+                return _DummyResponse(200, _chart_payload(old_ts, closes, vols, "ETF"))
+            return _DummyResponse(200, _chart_payload(old_ts, closes, vols))
+
+    sigs, cats, st = collect_market_ticker_anomalies(WeekendYahooSession(), now_utc=now)  # type: ignore[arg-type]
+    assert st.status == "ok"
+    assert sigs == [] and cats == []
+    assert "market_closed_stale_benchmark" in st.detail
+    assert not any("/chart/NVDA" in u for u in called_urls)
+
+
+def test_dynamic_aliases_cache_stable_embedding_and_dedicated_catalyst_llm_prompt() -> None:
+    """Verify safe alias derivation, cache-stable embedding strings, 72h equity lookback, and
+    the dedicated catalyst-causality LLM verifier passing full live headline context."""
+    _, aliases, _ = _derive_dynamic_company_aliases(
+        "ARM", "Arm Holdings plc", "Semiconductors", ["Arm Neoverse V3 server CPU wins hyperscaler deal"]
+    )
+    assert "arm" not in aliases
+    assert "arm holdings" in aliases
+
+    now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
+    fresh_10h = (now - timedelta(hours=10)).isoformat()
+    stale_100h = (now - timedelta(hours=100)).isoformat()
+
+    cat1 = MarketCatalyst(
+        catalyst_id="cat_photx",
+        catalyst_type="ticker_anomaly",
+        platform="market_anomaly",
+        label="$PHOTX (Photonix Optical Systems Inc.) surges +11.4% (+15.2% vs SMH, z=+4.1σ, 2.9x vol)",
+        url="https://finance.yahoo.com/quote/PHOTX?anomaly=20261214",
+        observed_at_utc=now.isoformat(),
+        ticker="PHOTX",
+        company_name="Photonix Optical Systems Inc.",
+        entity_aliases=["photonix optical", "photonix optical systems"],
+        domain_keywords=["silicon photonics", "optical transceiver"],
+        pct_change=11.4,
+        return_z_score=4.1,
+        rel_volume=2.9,
+        catalyst_strength=92.0,
+        summary="Market shock on $PHOTX: +11.4% move. Live Yahoo headlines: Photonix ships 200G EML silicon photonics lasers.",
+    )
+    cat2 = MarketCatalyst(
+        **{
+            **cat1.to_dict(),
+            "label": "$PHOTX (Photonix Optical Systems Inc.) surges +12.9% (+16.7% vs SMH, z=+4.6σ, 3.3x vol)",
+        }
+    )
+    assert _catalyst_embedding_text(cat1) == _catalyst_embedding_text(cat2)
+    assert "11.4%" not in _catalyst_embedding_text(cat1)
+
+    items = [
+        BotDBItem(
+            "ai_hardware", 1, "ai_hardware:1", "https://semiengineering.com/photonix-200g-eml",
+            "Photonix Optical Breaks 200G EML Laser Yield Bottleneck for 1.6T Transceivers",
+            "Semiconductor Engineering", "specialist_rss", fresh_10h, "Optical Interconnects",
+            "200G InP EML laser yield", "Photonix Optical 200G EML", 9.4,
+            "Unlocks 1.6T AI cluster optics.", "Thesis.", "", fresh_10h,
+        ),
+        BotDBItem(
+            "ai_hardware", 2, "ai_hardware:2", "https://semiengineering.com/photonix-old",
+            "Photonix Optical Historical Packaging Background Survey",
+            "Semiconductor Engineering", "specialist_rss", stale_100h, "Optical Interconnects",
+            "Old survey", "Photonix Optical", 9.0, "Background.", "Thesis.", "", stale_100h,
+        ),
+    ]
+
+    captured_prompts: list[str] = []
+
+    class CatalystLLMVerifier:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+            captured_prompts.append(json["messages"][1]["content"])
+            return _DummyResponse(
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"is_true_catalyst_context": true, "match_type": "direct", "rationale": "200G EML breakthrough directly explains valuation surge."}'
+                            }
+                        }
+                    ]
+                },
+            )
+
+    llm = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=CatalystLLMVerifier(),  # type: ignore[arg-type]
+        max_retries=1,
+    )
+    matches = retrieve_catalyst_db_context(
+        catalysts=[cat1],
+        db_items=items,
+        llm_client=llm,
+        lookback_hours=168,
+        ticker_lookback_hours=72,
+        now_utc=now,
+    )
+    assert [m["db_item_id"] for m in matches] == [1]
+    assert matches[0]["llm_verified"] is True
+    assert "+15.2% vs SMH" in matches[0]["catalyst_metric"]
+    assert len(captured_prompts) == 1
+    assert "Live Yahoo headlines: Photonix ships 200G EML" in captured_prompts[0]
+    assert "is_true_catalyst_context" in captured_prompts[0]
 
 
 def test_polymarket_shocks_keeps_tech_repricing_multi_outcome_submarkets_and_excludes_noise() -> None:
@@ -311,9 +643,9 @@ def test_entity_catalyst_reverse_retrieval_respects_context_guards_exclusions_co
                         {
                             "message": {
                                 "content": (
-                                    '{"is_true_match": true, "match_type": "direct", "rationale": "Direct ASML link."}'
+                                    '{"is_true_catalyst_context": true, "match_type": "direct", "rationale": "Direct ASML link."}'
                                     if accept
-                                    else '{"is_true_match": false, "match_type": "none", "rationale": "Unrelated."}'
+                                    else '{"is_true_catalyst_context": false, "match_type": "none", "rationale": "Unrelated."}'
                                 )
                             }
                         }
