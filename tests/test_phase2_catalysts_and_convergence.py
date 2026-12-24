@@ -548,6 +548,123 @@ def test_dynamic_aliases_block_short_ambiguous_tokens_and_dedicated_catalyst_llm
     assert "is_true_catalyst_context" in captured_prompts[0]
 
 
+def test_polymarket_events_tag_queries_bypass_sports_bloat_and_filter_closed_submarkets() -> None:
+    """Querying Gamma `/events` with tag_slug=('tech', 'ai', 'science') + global sweep must surface
+    $20k-$80k AI/chip contracts even when global rankings are flooded with 150 NBA/NFL games, skip
+    sports-tagged events early, filter closed sub-markets inside active parent events, and inherit
+    parent event descriptions into summary[:220]."""
+    now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
+    seen_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class SportsFloodEventsSession:
+        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 15) -> _DummyResponse:
+            p = dict(params or {})
+            seen_calls.append((url, p))
+            tag = p.get("tag_slug")
+            offset = int(p.get("offset") or 0)
+            if tag == "ai" and offset == 0:
+                return _DummyResponse(
+                    200,
+                    [
+                        {
+                            "id": "ev_ai_1",
+                            "slug": "best-ai-model-2027",
+                            "title": "Top Frontier AI Model Releases 2027",
+                            "description": "Resolves based on verified open-weight or API frontier launches.",
+                            "volume24hr": 120000.0,
+                            "tags": [{"slug": "ai"}, {"slug": "tech"}],
+                            "markets": [
+                                {
+                                    "id": "m_closed",
+                                    "question": "Will DeepSeek release DeepSeek V4.2 before Nov 2026?",
+                                    "slug": "deepseek-v42-nov-2026",
+                                    "closed": True,
+                                    "active": True,
+                                    "outcomePrices": '["0.0", "1.0"]',
+                                    "oneDayPriceChange": -0.50,
+                                    "volume24hr": 90000.0,
+                                },
+                                {
+                                    "id": "m_open",
+                                    "question": "Will DeepSeek release DeepSeek V4.2 open weights before Jan 2027?",
+                                    "slug": "deepseek-v42-jan-2027",
+                                    "closed": False,
+                                    "active": True,
+                                    "outcomePrices": '["0.74", "0.26"]',
+                                    "oneDayPriceChange": 0.18,
+                                    "volume24hr": 38000.0,
+                                },
+                            ],
+                        }
+                    ],
+                )
+            if tag == "tech" and offset == 0:
+                return _DummyResponse(
+                    200,
+                    [
+                        {
+                            "id": "ev_chip_1",
+                            "slug": "us-asml-euv-export-curbs",
+                            "title": "Will the US tighten ASML EUV lithography export curbs?",
+                            "description": "Resolves Yes if BIS publishes new High-NA EUV semiconductor export controls.",
+                            "volume24hr": 45000.0,
+                            "tags": [{"slug": "tech"}],
+                            "markets": [
+                                {
+                                    "id": "m_asml",
+                                    "question": "Will US tighten ASML EUV export controls before Q2 2027?",
+                                    "slug": "us-asml-euv-export-curbs",
+                                    "closed": False,
+                                    "active": True,
+                                    "outcomePrices": '["0.61", "0.39"]',
+                                    "oneDayPriceChange": 0.14,
+                                    "volume24hr": 45000.0,
+                                }
+                            ],
+                        }
+                    ],
+                )
+            if tag == "science":
+                return _DummyResponse(200, [])
+            if tag is None:
+                # Global `/events` completely flooded with 50 NBA games per page ($500k vol each)
+                games = [
+                    {
+                        "id": f"ev_nba_{offset}_{i}",
+                        "slug": f"nba-game-{offset}-{i}",
+                        "title": f"NBA Game {offset}-{i} Spread & Totals",
+                        "volume24hr": 500000.0,
+                        "tags": [{"slug": "sports"}, {"slug": "nba"}],
+                        "markets": [
+                            {
+                                "id": f"m_nba_{offset}_{i}",
+                                "question": f"Will AI-powered analytics pick NBA Game {i}?",
+                                "slug": f"nba-{offset}-{i}",
+                                "outcomePrices": '["0.50", "0.50"]',
+                                "oneDayPriceChange": 0.25,
+                                "volume24hr": 500000.0,
+                            }
+                        ],
+                    }
+                    for i in range(50)
+                ]
+                return _DummyResponse(200, games)
+            return _DummyResponse(200, [])
+
+    sigs, cats, st = collect_polymarket_shocks(SportsFloodEventsSession(), now_utc=now)  # type: ignore[arg-type]
+    assert st.status == "ok"
+    assert all(u.endswith("/events") for u, _ in seen_calls)
+    tags_called = [p.get("tag_slug") for _, p in seen_calls]
+    assert "tech" in tags_called and "ai" in tags_called and "science" in tags_called and None in tags_called
+    assert len(sigs) == 2 and len(cats) == 2
+    urls = [c.url for c in cats]
+    assert "https://polymarket.com/event/best-ai-model-2027?market=deepseek-v42-jan-2027" in urls
+    assert "https://polymarket.com/event/us-asml-euv-export-curbs" in urls
+    assert not any("nov-2026" in u for u in urls)
+    ds_sig = next(s for s in sigs if "DeepSeek" in s.title)
+    assert "Resolves based on verified open-weight" in ds_sig.summary[:220]
+
+
 def test_polymarket_shocks_keeps_tech_repricing_multi_outcome_submarkets_and_excludes_noise() -> None:
     now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
 

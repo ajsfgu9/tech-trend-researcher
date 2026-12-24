@@ -30,13 +30,17 @@ and strictly external (zero circular leakage from upstream bot SQLite databases)
      `block`), and puts live headlines FIRST in `ExternalSignal.summary` so `summary[:220]` in
      Output 1 `match_text()` clusters valuation shocks directly with HN, GitHub, and Techmeme.
 2. Polymarket Tech/AI Odds-Shock Detector (`collect_polymarket_shocks`):
-   - Queries Polymarket public Gamma API (`https://gamma-api.polymarket.com/markets`),
-     paginating past high-volume sports/crypto markets (up to 300 active contracts).
-   - Filters strictly to technology, AI, semiconductors, space, energy, robotics, quantum,
-     and biotech contracts (excluding sports, politics, pop culture, and bare crypto price bets).
-   - Fires ONLY on genuine 24h odds repricing shocks (|prob_delta_24h| >= 8pp AND
-     volume24hr >= $15k), deduplicates per sub-market slug/id, and leads `ExternalSignal.summary`
-     with the market description before repricing stats so `summary[:220]` keeps semantic text.
+   - Queries Polymarket public Gamma `/events` endpoint (`https://gamma-api.polymarket.com/events`)
+     using targeted tag-filtered lanes (`POLYMARKET_TAG_SLUGS`, default `tech,ai,science`) plus
+     a global `/events` sweep (1 event per sports game instead of 5–10 sub-markets), avoiding
+     sports sub-market pagination bloat so $15k–$80k AI/chip contracts are never pushed past the
+     pagination window on busy sports days.
+   - Unpacks nested open sub-markets (`closed=false`, `active=true`, `archived=false`), skips
+     sports/crypto-price tagged events early, filters strictly to AI, semiconductors, space,
+     energy, robotics, quantum, and biotech contracts, fires ONLY on genuine 24h odds repricing
+     shocks (|prob_delta_24h| >= 8pp AND volume24hr >= $15k), deduplicates per sub-market
+     slug/id, and leads `ExternalSignal.summary` with the market description before repricing
+     stats so `summary[:220]` preserves semantic text.
 3. Entity-Catalyst Reverse Retrieval (`retrieve_catalyst_db_context`):
    - Matches active L3 market/Polymarket shocks against fresh high-conviction DB research
      (default <=72h for daily equity shocks with 24h recency half-life; <=168h for Polymarket),
@@ -165,6 +169,20 @@ TICKER_ENTITY_PROFILES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] 
 # Curated short (<4 char) technical acronyms safe for entity boundary matching
 _SAFE_SHORT_TECH_ALIASES = frozenset(
     {"amd", "tsm", "kla", "euv", "tpu", "aws", "hbm", "n2", "xpu", "smr"}
+)
+
+# Targeted Polymarket Gamma `/events` tag slugs queried ahead of the global `/events` sweep
+# so $15k-$80k AI/tech/science contracts are never drowned out by NBA/NFL/soccer sub-markets.
+DEFAULT_POLYMARKET_TAG_SLUGS: tuple[str, ...] = ("tech", "ai", "science")
+_POLYMARKET_TAG_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,48}$")
+_POLYMARKET_SPORTS_TAG_SLUGS = frozenset(
+    {
+        "sports", "nba", "nfl", "mlb", "nhl", "ufc", "mma", "soccer", "football",
+        "tennis", "golf", "cricket", "boxing", "esports", "ncaa", "college-basketball",
+        "college-football", "premier-league", "champions-league", "la-liga", "serie-a",
+        "bundesliga", "f1", "formula-1", "nascar", "olympics", "baseball", "basketball",
+        "hockey", "crypto-prices",
+    }
 )
 
 # Yahoo Finance industries that directly map to core AI/hardware/deep-tech verticals
@@ -1498,59 +1516,182 @@ def _parse_yes_probability(raw_prices: Any) -> float | None:
     return None
 
 
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in {"1", "true", "yes"}
+
+
+def _is_excluded_polymarket_event_tags(event: dict[str, Any]) -> bool:
+    """Return True when a Gamma `/events` record carries unmistakable sports or crypto-price tags."""
+    tags = event.get("tags")
+    if not isinstance(tags, list):
+        return False
+    for t in tags:
+        if isinstance(t, dict):
+            slug = str(t.get("slug") or t.get("label") or "").strip().lower()
+        elif isinstance(t, str):
+            slug = t.strip().lower()
+        else:
+            continue
+        if slug in _POLYMARKET_SPORTS_TAG_SLUGS:
+            return True
+    return False
+
+
+def _unpack_gamma_event_markets(
+    payload_items: list[dict[str, Any]],
+    seen_event_ids: set[str],
+) -> tuple[list[dict[str, Any]], int]:
+    """Unpack Gamma `/events` payloads (nested `markets[]`) or flat market dicts cleanly.
+
+    Skips sports/crypto-price tagged events early, deduplicates events across tag lanes,
+    filters out closed/archived/inactive sub-markets inside multi-date active events, and
+    inherits parent event slug/title/description when missing on the sub-market.
+    """
+    unpacked: list[dict[str, Any]] = []
+    events_seen = 0
+    for obj in payload_items:
+        if not isinstance(obj, dict):
+            continue
+        nested = obj.get("markets")
+        if isinstance(nested, list):
+            ev_id = str(obj.get("id") or obj.get("slug") or "").strip()
+            if ev_id and ev_id in seen_event_ids:
+                continue
+            if ev_id:
+                seen_event_ids.add(ev_id)
+            events_seen += 1
+            if _is_excluded_polymarket_event_tags(obj):
+                continue
+            ev_slug = str(obj.get("slug") or "").strip().strip("/")
+            ev_title = str(obj.get("title") or "").strip()
+            ev_desc = str(obj.get("description") or "").strip()
+            for mkt in nested:
+                if not isinstance(mkt, dict):
+                    continue
+                if _is_truthy_flag(mkt.get("closed")) or _is_truthy_flag(mkt.get("archived")):
+                    continue
+                if "active" in mkt and mkt["active"] is not None and not _is_truthy_flag(mkt["active"]):
+                    continue
+                row = dict(mkt)
+                if ev_slug and not row.get("events"):
+                    row["events"] = [{"slug": ev_slug}]
+                if ev_title and not row.get("_event_title"):
+                    row["_event_title"] = ev_title
+                if ev_desc and not str(row.get("description") or "").strip():
+                    row["description"] = ev_desc
+                unpacked.append(row)
+        else:
+            if _is_truthy_flag(obj.get("closed")) or _is_truthy_flag(obj.get("archived")):
+                continue
+            if "active" in obj and obj["active"] is not None and not _is_truthy_flag(obj["active"]):
+                continue
+            unpacked.append(obj)
+    return unpacked, events_seen
+
+
 def collect_polymarket_shocks(
     session: requests.Session,
     min_prob_shift: float = 0.08,
     min_volume_24h: float = 15000.0,
     max_items: int = 12,
     max_pages: int = 3,
+    tag_slugs: list[str] | tuple[str, ...] | None = None,
+    include_global_events: bool = True,
     now_utc: datetime | None = None,
 ) -> tuple[list[ExternalSignal], list[MarketCatalyst], CollectorStatus]:
-    """Detect real-money 24h odds repricing shocks on AI/tech/semiconductor/deep-tech Polymarket contracts (Layer L3)."""
+    """Detect real-money 24h odds repricing shocks on AI/tech/semiconductor/deep-tech Polymarket contracts (Layer L3).
+
+    Queries Gamma's `/events` endpoint using targeted tag-filtered lanes (`tech`, `ai`, `science`)
+    followed by a global `/events` sweep so sports sub-markets (5-10 markets per game on `/markets`)
+    cannot push $15k-$80k AI/semiconductor contracts past the pagination ceiling.
+    """
     now = now_utc or datetime.now(timezone.utc)
     now_iso = now.isoformat()
 
+    if tag_slugs is None:
+        raw_tags = os.getenv("POLYMARKET_TAG_SLUGS")
+        if raw_tags is not None:
+            resolved_tags = [
+                t.strip().lower()
+                for t in raw_tags.split(",")
+                if t.strip() and _POLYMARKET_TAG_SLUG_RE.fullmatch(t.strip().lower())
+            ]
+        else:
+            resolved_tags = list(DEFAULT_POLYMARKET_TAG_SLUGS)
+    else:
+        resolved_tags = [
+            str(t).strip().lower()
+            for t in tag_slugs
+            if str(t).strip() and _POLYMARKET_TAG_SLUG_RE.fullmatch(str(t).strip().lower())
+        ]
+    resolved_tags = list(dict.fromkeys(resolved_tags))
+
+    query_lanes: list[tuple[str | None, int]] = [
+        (tslug, min(2, max(1, int(max_pages)))) for tslug in resolved_tags
+    ]
+    if include_global_events or not query_lanes:
+        query_lanes.append((None, max(1, int(max_pages))))
+
     markets: list[dict[str, Any]] = []
-    page_size = 100
-    for page_idx in range(max(1, int(max_pages))):
-        try:
-            resp = session.get(
-                "https://gamma-api.polymarket.com/markets",
-                params={
-                    "active": "true",
-                    "closed": "false",
-                    "archived": "false",
-                    "order": "volume24hr",
-                    "ascending": "false",
-                    "limit": page_size,
-                    "offset": page_idx * page_size,
-                },
-                timeout=15,
-            )
-            if resp.status_code != 200:
-                msg = redact_secrets(f"HTTP {resp.status_code}: {resp.text[:140]}")
-                log.warning("Polymarket collector failed (page %d): %s", page_idx, msg)
-                if not markets:
-                    return [], [], CollectorStatus("polymarket", True, "error", 0, msg)
+    seen_event_ids: set[str] = set()
+    events_scanned = 0
+    successful_requests = 0
+    errors: list[str] = []
+    page_size = 50  # Matches Gamma `/events` 50-row uncompressed response threshold
+
+    for tslug, lane_pages in query_lanes:
+        for page_idx in range(lane_pages):
+            params: dict[str, Any] = {
+                "active": "true",
+                "closed": "false",
+                "archived": "false",
+                "order": "volume24hr",
+                "ascending": "false",
+                "limit": page_size,
+                "offset": page_idx * page_size,
+            }
+            if tslug is not None:
+                params["tag_slug"] = tslug
+            try:
+                resp = session.get(
+                    "https://gamma-api.polymarket.com/events",
+                    params=params,
+                    timeout=15,
+                )
+                if resp.status_code != 200:
+                    msg = redact_secrets(f"{tslug or 'global'} HTTP {resp.status_code}: {resp.text[:120]}")
+                    log.warning("Polymarket /events query failed (%s page %d): %s", tslug or "global", page_idx, msg)
+                    errors.append(msg)
+                    break
+
+                successful_requests += 1
+                payload = resp.json()
+                page_items = [m for m in payload if isinstance(m, dict)] if isinstance(payload, list) else []
+                unpacked, ev_cnt = _unpack_gamma_event_markets(page_items, seen_event_ids)
+                markets.extend(unpacked)
+                events_scanned += ev_cnt
+
+                if len(page_items) < page_size:
+                    break
+                raw_last_vol = page_items[-1].get("volume24hr")
+                if raw_last_vol is None:
+                    raw_last_vol = page_items[-1].get("volume24hrClob")
+                if raw_last_vol is not None:
+                    try:
+                        if float(raw_last_vol) < float(min_volume_24h):
+                            break
+                    except (TypeError, ValueError):
+                        pass
+            except Exception as exc:
+                safe_exc = redact_secrets(repr(exc))
+                log.warning("Polymarket /events exception (%s): %s", tslug or "global", safe_exc)
+                errors.append(safe_exc)
                 break
 
-            payload = resp.json()
-            page_items = [m for m in payload if isinstance(m, dict)] if isinstance(payload, list) else []
-            markets.extend(page_items)
-            if len(page_items) < page_size:
-                break
-            try:
-                last_vol = float(page_items[-1].get("volume24hr") or page_items[-1].get("volume24hrClob") or 0.0)
-                if last_vol < float(min_volume_24h):
-                    break
-            except (TypeError, ValueError):
-                pass
-        except Exception as exc:
-            safe_exc = redact_secrets(repr(exc))
-            log.warning("Polymarket collector exception: %s", safe_exc)
-            if not markets:
-                return [], [], CollectorStatus("polymarket", True, "error", 0, safe_exc)
-            break
+    if successful_requests == 0 and errors:
+        return [], [], CollectorStatus("polymarket", True, "error", 0, "; ".join(errors[:2]))
 
     signals: list[ExternalSignal] = []
     catalysts: list[MarketCatalyst] = []
@@ -1562,7 +1703,8 @@ def collect_polymarket_shocks(
             continue
 
         desc = " ".join(str(mkt.get("description") or "").split()).strip()
-        check_text = f"{question} {desc[:240]}"
+        ev_title = str(mkt.get("_event_title") or "").strip()
+        check_text = f"{question} {ev_title} {desc[:240]}"
         if _POLYMARKET_EXCLUDE_RE.search(check_text):
             continue
         if not _POLYMARKET_TECH_RE.search(check_text):
@@ -1678,7 +1820,8 @@ def collect_polymarket_shocks(
     )[:max_items]
     catalysts = [p[0] for p in paired]
     signals = [p[1] for p in paired]
-    return signals, catalysts, CollectorStatus("polymarket", True, "ok", len(signals), f"shocks={len(catalysts)}")
+    detail = f"events={events_scanned}, shocks={len(catalysts)}"
+    return signals, catalysts, CollectorStatus("polymarket", True, "ok", len(signals), detail)
 
 
 def _match_catalyst_entities_in_item(
