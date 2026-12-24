@@ -46,7 +46,7 @@ def _safe_html_link(url: str, label_escaped: str) -> str:
 
 
 def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "scheduled") -> str:
-    """Format a compact discovery & pre-viral X digest (Part 1 + Part 2A + Part 2B) as valid Telegram HTML."""
+    """Format a compact discovery & pre-viral X digest (Part 1 + Part 2A/Catalyst + Part 2B + Part 2C) as valid Telegram HTML."""
     gen_at = _esc(payload.get("generated_at_utc", datetime.now(timezone.utc).isoformat()))
     out1 = payload.get("output_1_external_trends", [])
     out2 = payload.get("output_2_database_viral_matches", {})
@@ -151,6 +151,26 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
                 lines.append(f"• {_esc(overview)}")
             lines.append("")
 
+    catalyst_matches = out2.get("catalyst_context_matches") or []
+    if catalyst_matches:
+        lines.append("📈 <b>MARKET / POLYMARKET CATALYST CONTEXT</b>")
+        for cm in catalyst_matches[:4]:
+            url = str(cm.get("url") or "")
+            title = _esc(_truncate(str(cm.get("title") or ""), 95))
+            title_link = _safe_html_link(url, title)
+            metric = _esc(str(cm.get("catalyst_metric") or ""))
+            age_v = cm.get("published_age_hours")
+            age_part = f" | <code>{age_v:.0f}h</code>" if isinstance(age_v, (int, float)) else ""
+            lines.append(
+                f"⚡ <b>[{metric}] {title_link}</b>\n"
+                f"• Score: <code>{cm.get('context_score', 0):.1f}</code> | "
+                f"<code>{_esc(cm.get('bot_name'))} #{cm.get('db_item_id')}</code>{age_part}"
+            )
+            overview = _brief_overview(cm.get("why_it_matters"), cm.get("bottleneck_addressed"), max_len=120)
+            if overview:
+                lines.append(f"• {_esc(overview)}")
+            lines.append("")
+
     previral_picks = out2.get("previral_standalone_picks") or []
     lines.extend(
         [
@@ -187,6 +207,31 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
                 ", ".join(p.get("virality_drivers") or []),
                 max_len=120,
             )
+            if overview:
+                lines.append(f"• {_esc(overview)}")
+            lines.append("")
+
+    conv_clusters = out2.get("specialist_convergence") or []
+    if conv_clusters:
+        lines.extend(
+            [
+                "━━━━━━━━━━━━━━━━━━━━",
+                "🔬 <b>PART 2C: SPECIALIST CONVERGENCE (&lt;=48h)</b>",
+                "━━━━━━━━━━━━━━━━━━━━",
+            ]
+        )
+        for cc in conv_clusters[:4]:
+            lead_url = str(cc.get("lead_url") or "")
+            label = _esc(_truncate(str(cc.get("label") or ""), 95))
+            title_link = _safe_html_link(lead_url, label)
+            stage_tag = "CONFIRMED" if cc.get("already_in_output1") else "EARLY"
+            pubs = _esc(", ".join(cc.get("publishers") or [])[:70])
+            lines.append(
+                f"🧩 <b>[{stage_tag} | {cc.get('independent_publishers', 0)} venues] {title_link}</b>\n"
+                f"• Score: <code>{cc.get('convergence_score', 0):.1f}</code> | "
+                f"<code>{cc.get('newest_age_hours', 0):.0f}h</code> | <code>{pubs}</code>"
+            )
+            overview = _brief_overview(cc.get("lead_why_it_matters"), max_len=120)
             if overview:
                 lines.append(f"• {_esc(overview)}")
             lines.append("")
