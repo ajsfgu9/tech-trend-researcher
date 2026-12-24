@@ -8,28 +8,35 @@ and strictly external (zero circular leakage from upstream bot SQLite databases)
      screeners (`day_gainers`, `day_losers`, `most_actives`, `growth_technology_stocks`) and
      trending tickers (`v1/finance/trending/US`) instead of relying on a hardcoded 24-stock
      watchlist (while optionally merging user-pinned `MARKET_TICKERS`, e.g. non-US symbols).
+   - Pre-filters confirmed non-tech screener movers (restaurants, retail, banks, REITs, etc.)
+     at discovery time and prioritizes confirmed tech/deep-tech equities ahead of unclassified
+     trending symbols so the chart-check budget is never burned on non-tech noise.
+   - Automatically merges `FALLBACK_BELLWETHER_TICKERS` whenever ALL predefined Yahoo screeners
+     fail (e.g. HTTP 401/403 auth block), even if `trending/US` still returned retail tickers.
    - Enforces an institutional market-cap floor (`MARKET_MIN_MARKET_CAP`, default $1B), a
      price/liquidity guard (`>= $5`, `>= $5M` median daily dollar volume when marketCap is
      absent on `trending/US`), and `quoteType == "EQUITY"` to block penny stocks, ETFs, and
      warrants.
    - Fetches sector benchmarks (`QQQ` broad tech, `SMH` semiconductors) once per cycle,
-     short-circuits cleanly on weekends/holidays when US bars are stale, and computes
-     beta-adjusted idiosyncratic excess return (`stock_pct - bench_pct`) plus trailing 20-day
-     excess-return z-score (strictly excluding the latest bar from its own baseline) and
-     median-normalized relative volume. Macro/CPI/Fed selloff days stay quiet; genuine
-     single-company valuation shocks fire.
+     short-circuits cleanly on weekends/holidays when US bars are stale, computes beta-adjusted
+     idiosyncratic excess return (`stock_pct - bench_pct`) + trailing 20-day excess-return
+     z-score (strictly excluding the latest bar from its own baseline), and normalizes intraday
+     partial-day `rel_vol` against a U-curve session volume-progress floor (`[0.20, 1.00]`) so
+     early-session institutional shocks are neither suppressed nor inflated by opening auctions.
    - Enriches confirmed movers via Yahoo Finance `v1/finance/search` (company metadata,
      sector/industry, and live news headlines), dynamically filters to AI/semiconductor/
      hardware/photonics/power/robotics/quantum/space/biotech equities, derives safe entity
-     aliases automatically, and packs live headlines into `ExternalSignal.summary` so Output 1
-     can cluster valuation shocks directly with HN, GitHub, and Techmeme stories.
+     aliases (never falling back to ambiguous/short ticker tokens like `ai`, `on`, `be`, or
+     `block`), and puts live headlines FIRST in `ExternalSignal.summary` so `summary[:220]` in
+     Output 1 `match_text()` clusters valuation shocks directly with HN, GitHub, and Techmeme.
 2. Polymarket Tech/AI Odds-Shock Detector (`collect_polymarket_shocks`):
    - Queries Polymarket public Gamma API (`https://gamma-api.polymarket.com/markets`),
      paginating past high-volume sports/crypto markets (up to 300 active contracts).
    - Filters strictly to technology, AI, semiconductors, space, energy, robotics, quantum,
      and biotech contracts (excluding sports, politics, pop culture, and bare crypto price bets).
    - Fires ONLY on genuine 24h odds repricing shocks (|prob_delta_24h| >= 8pp AND
-     volume24hr >= $15k) and deduplicates per sub-market slug/id.
+     volume24hr >= $15k), deduplicates per sub-market slug/id, and leads `ExternalSignal.summary`
+     with the market description before repricing stats so `summary[:220]` keeps semantic text.
 3. Entity-Catalyst Reverse Retrieval (`retrieve_catalyst_db_context`):
    - Matches active L3 market/Polymarket shocks against fresh high-conviction DB research
      (default <=72h for daily equity shocks with 24h recency half-life; <=168h for Polymarket),
@@ -91,8 +98,8 @@ DEFAULT_YAHOO_SCREENERS: tuple[str, ...] = (
     "growth_technology_stocks",
 )
 
-# Safety-net fallback bellwethers ONLY used if ALL Yahoo screener AND trending endpoints fail
-# with HTTP/network errors and no custom pinned tickers were configured.
+# Safety-net fallback bellwethers merged ONLY when ALL Yahoo screener endpoints fail
+# (e.g. HTTP 401/403 crumb/auth block or network outage) and no custom pinned tickers are set.
 FALLBACK_BELLWETHER_TICKERS: tuple[str, ...] = (
     "NVDA",
     "TSM",
@@ -154,6 +161,11 @@ TICKER_ENTITY_PROFILES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] 
     "RKLB": ("Rocket Lab", ("rocket lab", "neutron"), ("launch", "aerospace", "satellite", "space")),
     "CRSP": ("CRISPR Therapeutics", ("crispr therapeutics",), ("crispr", "gene editing", "biotech")),
 }
+
+# Curated short (<4 char) technical acronyms safe for entity boundary matching
+_SAFE_SHORT_TECH_ALIASES = frozenset(
+    {"amd", "tsm", "kla", "euv", "tpu", "aws", "hbm", "n2", "xpu", "smr"}
+)
 
 # Yahoo Finance industries that directly map to core AI/hardware/deep-tech verticals
 _DIRECT_TECH_INDUSTRIES = frozenset(
@@ -373,7 +385,9 @@ def _derive_dynamic_company_aliases(
     """Dynamically build `(display_name, entity_aliases, domain_keywords)` for ANY public company.
 
     Works with zero hardcoded watchlist entries while still merging optional curated product
-    codenames when the discovered ticker exists in `TICKER_ENTITY_PROFILES`.
+    codenames when the discovered ticker exists in `TICKER_ENTITY_PROFILES`. Never emits
+    short (<4 char) or ambiguous single-word English tokens as bare aliases (ticker cashtag
+    matching `$SYM` still runs safely in `_match_catalyst_entities_in_item`).
     """
     profile = TICKER_ENTITY_PROFILES.get(sym)
     clean_name = " ".join((company_name or "").split()).strip()
@@ -385,16 +399,17 @@ def _derive_dynamic_company_aliases(
     aliases: list[str] = []
     seen_alias: set[str] = set()
 
-    def _add_alias(candidate: str) -> None:
+    def _add_alias(candidate: str) -> bool:
         a = " ".join(candidate.lower().split()).strip(" ,.-")
         if not a or a in seen_alias:
-            return
+            return False
         words = a.split()
         if len(words) == 1:
             if len(a) < 4 or a in _AMBIGUOUS_SINGLE_WORD_ALIASES:
-                return
+                return False
         seen_alias.add(a)
         aliases.append(a)
+        return True
 
     # 1. Derive clean company aliases by iteratively stripping legal/share-class suffixes
     base = clean_name
@@ -404,13 +419,15 @@ def _derive_dynamic_company_aliases(
             break
         base = stripped
 
+    base_accepted = False
     if base and base.lower() != sym.lower():
-        _add_alias(base)
+        base_accepted = _add_alias(base)
         parts = base.split()
         if len(parts) >= 2 and parts[-1].lower() in _AMBIGUOUS_SINGLE_WORD_ALIASES:
             _add_alias(" ".join(parts[:-1]))
 
-    if clean_name.lower() != base.lower() and clean_name.lower() != sym.lower():
+    # Only include the full legal name if the stripped base itself was non-ambiguous
+    if base_accepted and clean_name.lower() != base.lower() and clean_name.lower() != sym.lower():
         _add_alias(clean_name)
 
     # 2. Merge optional curated product codenames (e.g., NVDA -> blackwell/cuda, TSM -> cowos)
@@ -450,10 +467,42 @@ def _derive_dynamic_company_aliases(
             if len(domain_kws) >= 10:
                 break
 
-    if not aliases:
-        aliases.append(clean_name.lower())
-
     return clean_name, aliases[:10], domain_kws[:10]
+
+
+def _screener_tech_tier(
+    sym: str,
+    company_name: str,
+    sector: str,
+    industry: str,
+    sources: set[str] | None = None,
+) -> int:
+    """Classify a discovery candidate into priority tiers before spending `/v8/finance/chart` calls.
+
+    Returns:
+    - `2`: Confirmed direct tech/semiconductor/deep-tech equity (highest chart-check priority)
+    - `1`: Conditional-tech industry or unclassified metadata (e.g. `trending_us`; needs lookup)
+    - `0`: Confirmed non-tech sector/industry (dropped immediately without burning chart budget)
+    """
+    src_set = sources or set()
+    if sym in TICKER_ENTITY_PROFILES or sym in _SEMI_BENCHMARK_KNOWN_TICKERS:
+        return 2
+    if "growth_technology_stocks" in src_set or "fallback_bellwether" in src_set:
+        return 2
+
+    ind_low = (industry or "").strip().lower()
+    sec_low = (sector or "").strip().lower()
+    text = f"{company_name} {industry}"
+
+    if ind_low in _DIRECT_TECH_INDUSTRIES or sec_low == "technology":
+        return 2
+    if _TECH_DEEPTECH_TEXT_RE.search(text):
+        return 2
+    if ind_low in _CONDITIONAL_TECH_INDUSTRIES:
+        return 1
+    if not ind_low and not sec_low:
+        return 1
+    return 0
 
 
 def _is_tech_or_deeptech_equity(
@@ -552,6 +601,56 @@ def _bars_to_daily_return_map(bars: list[tuple[int, str, float, float]]) -> dict
     return out
 
 
+def _estimate_intraday_volume_fraction(
+    chart_meta: dict[str, Any],
+    latest_bar_ts: int,
+    now_utc: datetime,
+) -> float:
+    """Estimate expected cumulative daily volume fraction `[0.20, 1.00]` for in-progress intraday bars.
+
+    When Yahoo `/v8/finance/chart` is queried mid-session (e.g. 10:30 AM ET), `bars[-1]` contains
+    partial-day cumulative volume against full-day historical medians. Uses `currentTradingPeriod.regular`
+    with an empirical U-curve floor (`max(0.20, 0.12 + 0.88 * elapsed_frac)`) so:
+    - Mid-morning institutional surges aren't suppressed by partial-day volume totals.
+    - Routine opening-bell auctions (first 15m) cannot over-inflate `rel_vol`.
+    - Yesterday's completed bars, after-hours bars, or fixtures without `currentTradingPeriod` return `1.0`.
+    """
+    ctp = chart_meta.get("currentTradingPeriod")
+    reg = ctp.get("regular") if isinstance(ctp, dict) else None
+    if not isinstance(reg, dict):
+        return 1.0
+    try:
+        reg_start = int(reg.get("start") or 0)
+        reg_end = int(reg.get("end") or 0)
+    except (TypeError, ValueError):
+        return 1.0
+    session_len = reg_end - reg_start
+    if reg_start <= 0 or session_len <= 0:
+        return 1.0
+
+    now_ts = int(now_utc.timestamp())
+    if now_ts >= reg_end or now_ts <= reg_start:
+        return 1.0
+
+    # Only normalize if the latest bar actually belongs to the active trading session
+    if int(latest_bar_ts) < reg_start - 3600:
+        return 1.0
+
+    raw_obs = chart_meta.get("regularMarketTime")
+    try:
+        obs_ts = int(raw_obs) if raw_obs is not None else now_ts
+    except (TypeError, ValueError):
+        obs_ts = now_ts
+
+    if obs_ts <= reg_start:
+        obs_ts = now_ts
+    if obs_ts >= reg_end:
+        return 1.0
+
+    elapsed_frac = max(0.0, min(1.0, (obs_ts - reg_start) / float(session_len)))
+    return max(0.20, min(1.0, 0.12 + 0.88 * elapsed_frac))
+
+
 def discover_yahoo_market_movers(
     session: requests.Session,
     screener_ids: tuple[str, ...] = DEFAULT_YAHOO_SCREENERS,
@@ -560,17 +659,19 @@ def discover_yahoo_market_movers(
     min_pct_move: float = 3.5,
     max_bar_age_hours: float = 36.0,
     now_utc: datetime | None = None,
-) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
+) -> tuple[dict[str, dict[str, Any]], list[str], bool, bool]:
     """Discover equity valuation movers market-wide via Yahoo Finance screeners + trending US.
 
-    Returns `(candidates_by_symbol, errors, rate_limited)`.
-    Zero hardcoded ticker universe: any $1B+ equity moving sharply enters candidate verification.
+    Returns `(candidates_by_symbol, errors, rate_limited, screeners_ok)`.
+    Pre-filters confirmed non-tech screener movers before returning so chart budget goes to
+    tech/deep-tech equities first.
     """
     now = now_utc or datetime.now(timezone.utc)
     candidates: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     rate_limited = False
     screener_auth_blocked = False
+    screener_ok_count = 0
 
     def _merge_candidate(
         sym: str,
@@ -651,6 +752,7 @@ def discover_yahoo_market_movers(
             if not res_list or not isinstance(res_list[0], dict):
                 continue
 
+            screener_ok_count += 1
             quotes = res_list[0].get("quotes") or []
             for q in quotes:
                 if not isinstance(q, dict):
@@ -693,11 +795,8 @@ def discover_yahoo_market_movers(
                 sector = str(q.get("sectorDisp") or q.get("sector") or "").strip()
                 industry = str(q.get("industryDisp") or q.get("industry") or "").strip()
 
-                if (
-                    sector.lower() in _EXCLUDED_NON_TECH_SECTORS
-                    and sym not in TICKER_ENTITY_PROFILES
-                    and not _TECH_DEEPTECH_TEXT_RE.search(f"{company} {industry}")
-                ):
+                # Drop confirmed non-tech screener movers BEFORE spending any chart API budget
+                if _screener_tech_tier(sym, company, sector, industry, {scr_id}) == 0:
                     continue
 
                 rel_vol_est: float | None = None
@@ -761,7 +860,7 @@ def discover_yahoo_market_movers(
             log.warning("Yahoo trending/US exception: %s", safe_exc)
             errors.append(safe_exc)
 
-    return candidates, errors, rate_limited
+    return candidates, errors, rate_limited, (screener_ok_count > 0)
 
 
 def _enrich_ticker_via_yahoo_search(
@@ -833,8 +932,13 @@ def _compute_anomaly_stats(
     bars: list[tuple[int, str, float, float]],
     bench_returns: dict[str, float] | None,
     min_std_floor: float,
+    intraday_vol_frac: float = 1.0,
 ) -> tuple[float, float | None, float | None, float, float]:
-    """Compute `(pct_change, bench_pct, excess_pct, return_z, rel_vol)` strictly excluding latest bar."""
+    """Compute `(pct_change, bench_pct, excess_pct, return_z, rel_vol)` strictly excluding latest bar.
+
+    `intraday_vol_frac` normalizes partial-day cumulative volume to a full-day pace when
+    `bars[-1]` is an in-progress trading session bar.
+    """
     latest_date = bars[-1][1]
     last_close = bars[-1][2]
     last_vol = bars[-1][3]
@@ -869,7 +973,9 @@ def _compute_anomaly_stats(
 
     hist_vols = [b[3] for b in bars[:-1] if b[3] > 0.0]
     med_vol = _median(hist_vols) if hist_vols else 0.0
-    rel_vol = (last_vol / med_vol) if (med_vol > 0.0 and last_vol > 0.0) else 1.0
+    eff_vol_frac = max(0.20, min(1.0, float(intraday_vol_frac)))
+    projected_vol = (last_vol / eff_vol_frac) if last_vol > 0.0 else 0.0
+    rel_vol = (projected_vol / med_vol) if (med_vol > 0.0 and projected_vol > 0.0) else 1.0
 
     return pct_change, bench_pct, excess_pct, return_z, rel_vol
 
@@ -878,13 +984,17 @@ def _select_candidate_batch(
     candidates: dict[str, dict[str, Any]],
     max_checks: int,
 ) -> list[dict[str, Any]]:
-    """Prioritize dynamic market-wide movers while guaranteeing room for explicit user-pinned symbols."""
+    """Prioritize confirmed tech/deep-tech movers before unclassified trending symbols while
+    reserving room for explicit user-pinned symbols."""
     limit = max(1, int(max_checks))
     dynamic_cands = [c for c in candidates.values() if bool(c["sources"] - {"pinned"})]
     pinned_only = [c for c in candidates.values() if c["sources"] == {"pinned"}]
 
     dynamic_cands.sort(
         key=lambda c: (
+            _screener_tech_tier(
+                c["symbol"], c["company_name"], c["sector"], c["industry"], c["sources"]
+            ),
             1 if (c["screener_pct"] is not None) else 0,
             abs(c["screener_pct"] or 0.0) + 1.5 * len(c["sources"]),
             1 if c["pinned"] else 0,
@@ -973,11 +1083,13 @@ def collect_market_ticker_anomalies(
     Architecture:
     1. Discovers movers dynamically via Yahoo Finance screeners (`day_gainers`, `day_losers`,
        `most_actives`, `growth_technology_stocks`) + `v1/finance/trending/US` (no hardcoded
-       24-stock ceiling), optionally merging any user-pinned `tickers`.
+       24-stock ceiling), dropping confirmed non-tech movers immediately and merging optional
+       user-pinned `tickers` (or `FALLBACK_BELLWETHER_TICKERS` if ALL screeners failed).
     2. Benchmarks every move against `QQQ` (broad tech) or `SMH` (semiconductors/hardware)
-       so macro/CPI/Fed selloff days stay quiet while idiosyncratic shocks fire.
+       and normalizes intraday partial-day volume pace so macro selloff days stay quiet while
+       intraday single-company valuation shocks fire accurately.
     3. Enriches confirmed movers via `v1/finance/search` (sector, industry, live Yahoo news)
-       to dynamically filter to AI/semiconductor/deep-tech equities and power Output 1 clustering.
+       and leads `ExternalSignal.summary` with live headlines for Output 1 cross-platform clustering.
     """
     now = now_utc or datetime.now(timezone.utc)
     now_iso = now.isoformat()
@@ -1033,7 +1145,7 @@ def collect_market_ticker_anomalies(
 
     # Stage 1: Market-wide dynamic discovery
     if use_dynamic:
-        candidates, disc_errors, rate_limited = discover_yahoo_market_movers(
+        candidates, disc_errors, rate_limited, screeners_ok = discover_yahoo_market_movers(
             session=session,
             min_market_cap=eff_min_mcap,
             min_pct_move=min_pct_move,
@@ -1043,25 +1155,30 @@ def collect_market_ticker_anomalies(
         errors.extend(disc_errors)
         discovered_count = len(candidates)
 
-        if not candidates and disc_errors and not pinned_tickers and not rate_limited:
+        # Merge liquid bellwethers whenever ALL predefined screeners failed (e.g. HTTP 401/403
+        # auth block), even if `trending/US` returned retail symbols.
+        if (not screeners_ok) and disc_errors and not pinned_tickers and not rate_limited:
             log.warning(
-                "Dynamic Yahoo screener discovery returned 0 candidates with errors (%s); "
-                "falling back to %d liquid bellwethers.",
+                "All Yahoo screener endpoints failed (%s); merging %d liquid bellwethers alongside %d trending symbol(s).",
                 "; ".join(disc_errors[:2]),
                 len(FALLBACK_BELLWETHER_TICKERS),
+                len(candidates),
             )
             for fb_sym in FALLBACK_BELLWETHER_TICKERS:
-                candidates[fb_sym] = {
-                    "symbol": fb_sym,
-                    "company_name": "",
-                    "sector": "",
-                    "industry": "",
-                    "market_cap": None,
-                    "screener_pct": None,
-                    "screener_rel_vol": None,
-                    "sources": {"fallback_bellwether"},
-                    "pinned": False,
-                }
+                if fb_sym in candidates:
+                    candidates[fb_sym]["sources"].add("fallback_bellwether")
+                else:
+                    candidates[fb_sym] = {
+                        "symbol": fb_sym,
+                        "company_name": "",
+                        "sector": "",
+                        "industry": "",
+                        "market_cap": None,
+                        "screener_pct": None,
+                        "screener_rel_vol": None,
+                        "sources": {"fallback_bellwether"},
+                        "pinned": False,
+                    }
 
     for sym in pinned_tickers:
         if sym in candidates:
@@ -1171,6 +1288,8 @@ def collect_market_ticker_anomalies(
             if hist_dvols and _median(hist_dvols) < eff_min_dollar_vol:
                 continue
 
+        intraday_vol_frac = _estimate_intraday_volume_fraction(chart_meta, latest_ts, now)
+
         is_semi = (
             sym in _SEMI_BENCHMARK_KNOWN_TICKERS
             or cand["industry"].lower() in _SEMI_HARDWARE_INDUSTRIES
@@ -1190,6 +1309,7 @@ def collect_market_ticker_anomalies(
             bars=bars,
             bench_returns=bench_map,
             min_std_floor=min_std_floor,
+            intraday_vol_frac=intraday_vol_frac,
         )
         abs_pct = abs(pct_change)
         if abs_pct < float(min_pct_move):
@@ -1234,6 +1354,7 @@ def collect_market_ticker_anomalies(
                 bars=bars,
                 bench_returns=bench_maps[eff_semi_bench],
                 min_std_floor=min_std_floor,
+                intraday_vol_frac=intraday_vol_frac,
             )
             if excess_pct is not None and abs(excess_pct) < eff_min_excess:
                 continue
@@ -1268,34 +1389,37 @@ def collect_market_ticker_anomalies(
 
         day_tag = bar_dt.strftime("%Y%m%d")
         url = f"https://finance.yahoo.com/quote/{sym}?anomaly={day_tag}"
+        vol_suffix = "x vol pace" if intraday_vol_frac < 0.99 else "x vol"
         if excess_pct is not None and bench_sym:
             ex_sign = "+" if excess_pct > 0 else ""
             label = (
                 f"${sym} ({company}) {direction} {sign}{pct_change:.1f}% "
-                f"({ex_sign}{excess_pct:.1f}% vs {bench_sym}, z={return_z:+.1f}σ, {rel_vol:.1f}x vol)"
+                f"({ex_sign}{excess_pct:.1f}% vs {bench_sym}, z={return_z:+.1f}σ, {rel_vol:.1f}{vol_suffix})"
             )
             move_desc = (
                 f"{sign}{pct_change:.2f}% move ({ex_sign}{excess_pct:.2f}% vs {bench_sym}; "
-                f"20d excess z={return_z:+.2f}, relative volume {rel_vol:.2f}x)"
+                f"20d excess z={return_z:+.2f}, {rel_vol:.2f}{vol_suffix})"
             )
         else:
             label = (
                 f"${sym} ({company}) {direction} {sign}{pct_change:.1f}% "
-                f"(z={return_z:+.1f}σ, {rel_vol:.1f}x vol)"
+                f"(z={return_z:+.1f}σ, {rel_vol:.1f}{vol_suffix})"
             )
             move_desc = (
                 f"{sign}{pct_change:.2f}% move (20d z={return_z:+.2f}, "
-                f"relative volume {rel_vol:.2f}x)"
+                f"{rel_vol:.2f}{vol_suffix})"
             )
 
+        # Lead summary with highest-signal semantic content (live Yahoo headlines or technical focus)
+        # BEFORE move stats so `ExternalSignal.match_text()` (`summary[:220]`) clusters cleanly with HN/GH/Techmeme.
         meta_bits = [b for b in (industry or sector, _format_market_cap(cand["market_cap"])) if b]
         meta_clause = f" [{', '.join(meta_bits)}]" if meta_bits else ""
-        headlines_clause = (
-            f" Live Yahoo headlines: {' | '.join(news_titles[:3])}."
-            if news_titles
-            else f" Focus: {', '.join(list(aliases[:4]) + list(domain_kws[:4]))}."
-        )
-        summary = f"Market shock on ${sym} ({company}){meta_clause}: {move_desc}.{headlines_clause}"
+        if news_titles:
+            summary = f"{' | '.join(news_titles[:3])} — ${sym} ({company}){meta_clause}: {move_desc}."
+        else:
+            focus_terms = ", ".join(list(aliases[:4]) + list(domain_kws[:4]))
+            focus_lead = f"{company}{meta_clause}: {focus_terms}" if focus_terms else f"{company}{meta_clause}"
+            summary = f"{focus_lead} — ${sym}: {move_desc}."
 
         age_h = max(1.0, min(48.0, bar_age_h if bar_age_h > 0.0 else 1.0))
         eng_score = round(20.0 + driver_move * 8.0 + abs(return_z) * 12.0, 2)
@@ -1437,7 +1561,7 @@ def collect_polymarket_shocks(
         if not question:
             continue
 
-        desc = str(mkt.get("description") or "").strip()
+        desc = " ".join(str(mkt.get("description") or "").split()).strip()
         check_text = f"{question} {desc[:240]}"
         if _POLYMARKET_EXCLUDE_RE.search(check_text):
             continue
@@ -1498,10 +1622,15 @@ def collect_polymarket_shocks(
         )
 
         label = f"Polymarket ({prob_str}, {sign}{delta_pp:.0f}pp/24h, ${vol_k:.0f}k vol): {question}"[:200]
-        summary = (
-            f"Prediction-market repricing: {question} moved {sign}{delta_pp:.1f}pp in 24h "
-            f"to {prob_str} on ${vol_24h:,.0f} 24h volume. {desc[:300]}"
-        ).strip()
+        # Lead summary with Polymarket resolution description so `ExternalSignal.match_text()`
+        # (`summary[:220]`) preserves concrete technical terms instead of repeating `label`.
+        if desc:
+            summary = (
+                f"{desc[:300]} — Polymarket ({prob_str}, {sign}{delta_pp:.1f}pp/24h, "
+                f"${vol_24h:,.0f} vol): {question}"
+            )
+        else:
+            summary = f"{question} — Polymarket ({prob_str}, {sign}{delta_pp:.1f}pp/24h, ${vol_24h:,.0f} vol)"
 
         eng_score = round(abs(delta_pp) * 4.0 + math.log1p(vol_24h / 1000.0) * 12.0, 2)
         cat_id = _make_catalyst_id("polymarket", market_key)
@@ -1586,6 +1715,12 @@ def _match_catalyst_entities_in_item(
             ok_full = bool(_ARM_SILICON_CTX_RE.search(full_low))
             ok_prim = bool(_ARM_SILICON_CTX_RE.search(primary_low))
         else:
+            # Defense-in-depth guard: never match bare short/ambiguous single English words
+            if len(a.split()) == 1 and (
+                (len(a) < 4 and a not in _SAFE_SHORT_TECH_ALIASES)
+                or a in _AMBIGUOUS_SINGLE_WORD_ALIASES
+            ):
+                continue
             pat = rf"(?<![a-z0-9-]){re.escape(a)}(?![a-z0-9-])"
             ok_full = bool(re.search(pat, full_low))
             ok_prim = bool(re.search(pat, primary_low))
@@ -1630,9 +1765,11 @@ def _catalyst_embedding_text(catalyst: MarketCatalyst) -> str:
             " ".join(catalyst.entity_aliases),
             " ".join(catalyst.domain_keywords),
         ]
-        marker = "Live Yahoo headlines:"
-        if marker in (catalyst.summary or ""):
-            parts.append(catalyst.summary.split(marker, 1)[1].strip()[:300])
+        raw_sum = catalyst.summary or ""
+        if " — $" in raw_sum:
+            parts.append(raw_sum.split(" — $", 1)[0].strip()[:300])
+        elif "Live Yahoo headlines:" in raw_sum:
+            parts.append(raw_sum.split("Live Yahoo headlines:", 1)[1].strip()[:300])
         return " ".join(p for p in parts if p).strip()
 
     clean_q = _VOLATILE_LABEL_PREFIX_RE.sub("", catalyst.label or "").strip() or (catalyst.label or "")
@@ -1641,6 +1778,11 @@ def _catalyst_embedding_text(catalyst: MarketCatalyst) -> str:
         " ".join(catalyst.entity_aliases),
         " ".join(catalyst.domain_keywords),
     ]
+    raw_sum = catalyst.summary or ""
+    if " — Polymarket" in raw_sum:
+        lead_desc = raw_sum.split(" — Polymarket", 1)[0].strip()
+        if lead_desc and lead_desc.lower() != clean_q.lower():
+            parts.append(lead_desc[:240])
     return " ".join(p for p in parts if p).strip()
 
 
