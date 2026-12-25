@@ -33,8 +33,8 @@ Key guarantees:
 - Computes z-scores ONLY when `StateStore` has >= 10 real historical snapshots
   for that platform (no fabricated history arrays).
 - Clusters related signals via order-independent Average-Linkage Agglomerative
-  Clustering (UPGMA) over pairwise cosine similarity, eliminating arrival-order
-  and raw-speed seed bias.
+  Clustering (UPGMA) with a minimum pairwise cohesion guard (`min_link_threshold`) so
+  anisotropic dense embeddings cannot snowball unrelated AI/LLM items into one mega-cluster.
 - Attaches L2-normalized cluster centroids from Call #1 dense embeddings so Track 2A
   can reuse them directly without re-embedding external clusters.
 """
@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -375,13 +376,16 @@ def _compute_cluster_evidence_confidence(
 def _agglomerative_average_linkage(
     sim_matrix: np.ndarray,
     threshold: float,
+    min_link_threshold: float | None = None,
 ) -> list[list[int]]:
-    """Order-independent Average-Linkage Agglomerative Clustering (UPGMA).
+    """Order-independent Average-Linkage Agglomerative Clustering (UPGMA) with optional
+    complete-linkage cohesion guard (`min_link_threshold`).
 
     Repeatedly merges the globally closest pair of active clusters using the exact
     Lance-Williams UPGMA average-linkage update rule until no remaining pair meets
-    `threshold`. Because merges depend strictly on pairwise similarity rather than
-    arrival speed, high-volume platforms cannot trap borderline posts into early seeds.
+    `threshold` (and, when `min_link_threshold` is set, every pairwise link across
+    the merged cluster satisfies `>= min_link_threshold`, preventing unrelated items
+    from snowballing into mega-clusters via anisotropic dense embeddings).
     """
     n = int(sim_matrix.shape[0])
     if n == 0:
@@ -393,14 +397,23 @@ def _agglomerative_average_linkage(
     work = 0.5 * (work + work.T)
     np.fill_diagonal(work, -1.0)
 
+    min_work = work.copy() if min_link_threshold is not None else None
+
     clusters: dict[int, list[int]] = {i: [i] for i in range(n)}
     sizes: dict[int, int] = {i: 1 for i in range(n)}
     active = np.ones(n, dtype=bool)
 
     while len(clusters) > 1:
-        flat_idx = int(np.argmax(work))
-        a, b = divmod(flat_idx, n)
-        best_sim = float(work[a, b])
+        if min_work is not None and min_link_threshold is not None:
+            eligible = np.where(min_work >= float(min_link_threshold), work, -1.0)
+            flat_idx = int(np.argmax(eligible))
+            a, b = divmod(flat_idx, n)
+            best_sim = float(eligible[a, b])
+        else:
+            flat_idx = int(np.argmax(work))
+            a, b = divmod(flat_idx, n)
+            best_sim = float(work[a, b])
+
         if best_sim < threshold or a == b or not active[a] or not active[b]:
             break
 
@@ -416,9 +429,18 @@ def _agglomerative_average_linkage(
         work[:, a] = work[a, :]
         work[a, a] = -1.0
 
+        if min_work is not None:
+            new_min = np.minimum(min_work[a], min_work[b])
+            min_work[a, :] = np.where(active, new_min, -1.0)
+            min_work[:, a] = min_work[a, :]
+            min_work[a, a] = -1.0
+
         active[b] = False
         work[b, :] = -1.0
         work[:, b] = -1.0
+        if min_work is not None:
+            min_work[b, :] = -1.0
+            min_work[:, b] = -1.0
 
         clusters[a].extend(clusters.pop(b))
         sizes[a] = s_new
@@ -476,11 +498,12 @@ def detect_external_trends(
     state_store: StateStore,
     embedding_engine: EmbeddingEngine | None = None,
     similarity_threshold: float = 0.28,
+    dense_cluster_threshold: float | None = None,
     top_n: int | None = 12,
 ) -> list[ExternalTrendCluster]:
     """Enrich external signals with platform-normalized velocity & dependence-discounted
-    Empirical-Bayes confidence, link exact artifacts, cluster via UPGMA, score cross-layer
-    causal propagation (L1/L2/L3), and rank."""
+    Empirical-Bayes confidence, link exact artifacts, cluster via cohesion-guarded UPGMA,
+    score cross-layer causal propagation (L1/L2/L3), and rank."""
     if not signals:
         return []
 
@@ -538,22 +561,34 @@ def detect_external_trends(
     if embedding_engine is not None:
         dense_mat, backend = embedding_engine.embed_texts(texts)
 
-    # Dense cosine similarity lives on a higher baseline scale (~0.72) than sparse TF-IDF (~0.28)
+    # Dense embeddings (e.g. qwen3-embedding-8b) place unrelated AI/LLM items around 0.72-0.77 cosine.
+    # Calibrate dense UPGMA at >= 0.80 with a 0.72 complete-linkage floor to prevent mega-cluster snowballing.
+    dense_floor = (
+        float(dense_cluster_threshold)
+        if dense_cluster_threshold is not None
+        else float(os.getenv("DENSE_CLUSTER_THRESHOLD", "0.80"))
+    )
     is_dense = dense_mat is not None and dense_mat.shape[0] == len(signals)
     if is_dense and dense_mat is not None:
         raw_sim_matrix = np.clip(dense_mat @ dense_mat.T, 0.0, 1.0)
-        eff_threshold = max(0.72, similarity_threshold)
+        eff_threshold = max(dense_floor, similarity_threshold)
+        min_link_floor = max(0.66, eff_threshold - 0.08)
     else:
         raw_sim_matrix = sparse_cosine_similarity_matrix(tfidf_sparse, tfidf_sparse)
         eff_threshold = similarity_threshold
+        min_link_floor = max(0.10, eff_threshold * 0.5)
         backend = "tfidf_bm25"
 
     # Guarantee cross-platform signals referencing the exact same URL or arXiv ID merge together
     # while preserving `raw_sim_matrix` for near-verbatim syndication detection.
     sim_matrix = _apply_exact_artifact_links(raw_sim_matrix, signals)
 
-    # Order-independent Average-Linkage Agglomerative Clustering (UPGMA)
-    cluster_indices = _agglomerative_average_linkage(sim_matrix, eff_threshold)
+    # Order-independent Average-Linkage Agglomerative Clustering (UPGMA) + pairwise cohesion guard
+    cluster_indices = _agglomerative_average_linkage(
+        sim_matrix,
+        eff_threshold,
+        min_link_threshold=min_link_floor,
+    )
 
     clusters: list[ExternalTrendCluster] = []
     for members in cluster_indices:
