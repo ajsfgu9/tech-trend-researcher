@@ -12,10 +12,10 @@ Architectural guarantees:
 - Enforces strict fail-closed freshness (`resolve_item_freshness_utc`) and excludes automated
   GitHub CI/nightly/RC tags (sharing `_AUTO_RELEASE_TAG_RE` from `external_collectors`).
 - Collapses exact artifact variants (`/abs/` vs `/pdf/`, `http`/`www`, `/index.html`),
-  LaTeX-formatted duplicate titles (`$\mathsf{AC}^0$` vs `AC^0`), high-overlap title mirrors,
-  and dual preprint archive uploads (`arxiv` + `eprint.iacr.org` / `openreview.net` / `ssrn.com`)
-  BEFORE counting independent publishers, so one paper uploaded to two archives NEVER triggers
-  a false 2-source convergence alert.
+  LaTeX-formatted duplicate titles (`$\mathsf{AC}^0$` vs `AC^0`, `$\mathbb{Z}_q$`),
+  high-overlap title mirrors, and dual preprint archive uploads (`arxiv` + `eprint.iacr.org`
+  / `openreview.net` / `ssrn.com`) BEFORE counting independent publishers, so one paper
+  uploaded to two archives NEVER triggers a false 2-source convergence alert.
 - Uses `StateStore` cooldown persistence so recurring daemon cycles do not re-alert unchanged
   convergence clusters unless additional independent publishers join.
 """
@@ -51,9 +51,9 @@ from src.trend_detector import (
 
 log = logging.getLogger(__name__)
 
-# Strips LaTeX formatting macros before title comparison so `$\mathsf{AC}^0$` matches `AC^0`
+# Strips LaTeX formatting macros before title comparison so `$\mathsf{AC}^0$` / `$\mathbb{Z}_q$` match plain text
 _LATEX_CMD_RE = re.compile(
-    r"\\(?:mathsf|mathrm|mathbf|mathcal|mathit|mathtt|textbf|textit|text|operatorname)\b",
+    r"\\(?:mathsf|mathrm|mathbf|mathcal|mathit|mathtt|mathbb|mathfrak|mathscr|textbf|textit|text|emph|operatorname)\b",
     re.IGNORECASE,
 )
 _PREPRINT_ARCHIVE_VENUES = frozenset(
@@ -253,7 +253,10 @@ def detect_specialist_convergence(
         tfidf_for_ext = tfidf_sparse
 
     ext_sat_thresh = 0.78 if (is_dense and ext_dense is not None) else 0.45
-    near_dup_thresh = 0.88 if is_dense else 0.82
+    # Keep non-preprint near-duplicate collapse at 0.93 dense so genuinely independent venues
+    # covering the exact same tight yield bottleneck (0.88-0.92 cosine) still surface cleanly,
+    # while dual-preprint mirrors stay strictly guarded by `preprint_mirror_thresh` + title Jaccard.
+    near_dup_thresh = 0.93 if is_dense else 0.84
     preprint_mirror_thresh = 0.82 if is_dense else 0.60
 
     clusters: list[tuple[str, SpecialistConvergenceCluster]] = []
