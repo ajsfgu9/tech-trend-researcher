@@ -184,18 +184,26 @@ _BSKY_TECH_HOSTS = frozenset(
         "intel.com", "tsmc.com", "asml.com", "vllm.ai",
     }
 )
+# Tightened tech/science signal matcher: supports C++ and cryptography while avoiding
+# everyday non-tech English leaks ("dog training", "chocolate chip", "broke my arm",
+# "NBA free agent", "album release", "wrapping paper", "airport security", "pink cloud").
 _BSKY_TECH_RE = re.compile(
-    r"\b(?:"
+    r"(?:(?<![a-z0-9_])c\+\+(?![a-z0-9_])"
+    r"|\b(?:"
     r"ai|ml|llm|llms|gpt|claude|gemini|deepseek|llama|qwen|mistral|openai|anthropic|deepmind"
-    r"|machine\s+learning|deep\s+learning|neural|transformer|diffusion|multimodal|agent|agents|mcp"
-    r"|inference|training|quantization|fp4|fp8|int4|kv[\s-]?cache|kernel|roofline|cuda|rocm|triton|vllm|sglang|pytorch|jax|onnx"
-    r"|semiconductor|silicon|chip|chips|gpu|gpus|tpu|npu|asic|fpga|cpu|foundry|wafer|lithography|euv|cowos|hbm\d?|dram|photonics|optics"
-    r"|nvidia|tsmc|asml|amd|intel|broadcom|micron|arm|riscv|risc-v"
-    r"|software|hardware|systems?|compiler|linux|rust|python|c\+\+|open[\s-]?source|open[\s-]?weight|github|arxiv|paper|benchmark|release|algorithm|cryptograph"
-    r"|quantum|qubit|robotics?|humanoid|autonomous|lidar|drone|aerospace|satellite|rocket|spacex|fusion|nuclear|reactor|battery|solar|grid"
-    r"|biotech|crispr|gene|genomic|mrna|vaccine|cancer|clinical\s+trial|tumor|protein|drug|fda|neuroscience|science|physics|chemistry|engineering|tech|technology"
-    r"|smart\s+glasses|cybersecurity|security|vulnerability|database|postgres|sqlite|browser|cloud|datacenter|data\s+center"
-    r")\b",
+    r"|machine\s+learning|deep\s+learning|neural|transformer|diffusion|multimodal|mcp"
+    r"|ai\s+agents?|coding\s+agents?|autonomous\s+agents?|agentic"
+    r"|inference|pre[\s-]?training|post[\s-]?training|model\s+training|fine[\s-]?tuning"
+    r"|quantization|fp4|fp8|int4|kv[\s-]?cache|kernel|roofline|cuda|rocm|triton|vllm|sglang|pytorch|jax|onnx"
+    r"|semiconductor|silicon|microchips?|chipmakers?|chiplets?|ai\s+chips?|gpu|gpus|tpu|npu|asic|fpga|cpu|foundry|wafer|lithography|euv|cowos|hbm\d?|dram|photonics|optics"
+    r"|nvidia|tsmc|asml|amd|intel|broadcom|micron|arm64|armv9|riscv|risc-v"
+    r"|arm\s+(?:cpu|cpus|core|cores|soc|chip|chips|isa|architecture|server|silicon|holdings)"
+    r"|software|hardware|systems?|compiler|linux|python|rustlang|rust\s+(?:lang|compiler|crate|cargo|\d+\.\d+)"
+    r"|open[\s-]?source|open[\s-]?weight|github|arxiv|preprint|research\s+paper|whitepaper|benchmark|algorithm|cryptograph\w*"
+    r"|quantum|qubit|robotics?|humanoid|autonomous|lidar|drone|aerospace|satellite|rocket|spacex|fusion|nuclear|reactor|battery|solar|power\s+grid|energy\s+grid"
+    r"|biotech|crispr|gene|genomic|mrna|vaccine|cancer|clinical\s+trial|tumor|protein|drug\s+discovery|fda\s+approv|neuroscience|science|physics|chemistry|engineering|tech|technology"
+    r"|smart\s+glasses|cybersecurity|infosec|zero[\s-]?day|cve-\d+|vulnerability|database|postgres|sqlite|browser|cloud\s+(?:computing|infra|infrastructure|gpu|gpus)|aws|gcp|azure|datacenter|data\s+center"
+    r")\b)",
     re.IGNORECASE,
 )
 _TECHMEME_SPONSORED_RE = re.compile(
