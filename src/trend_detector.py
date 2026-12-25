@@ -33,9 +33,8 @@ Key guarantees:
 - Computes z-scores ONLY when `StateStore` has >= 10 real historical snapshots
   for that platform (no fabricated history arrays).
 - Clusters related signals via order-independent Average-Linkage Agglomerative
-  Clustering (UPGMA) over dense OpenRouter embedding cosine similarity (logs a warning
-  and falls back to exact artifact linking only when dense embeddings are unavailable —
-  zero TF-IDF fallback).
+  Clustering (UPGMA) over pairwise cosine similarity, eliminating arrival-order
+  and raw-speed seed bias.
 - Attaches L2-normalized cluster centroids from Call #1 dense embeddings so Track 2A
   can reuse them directly without re-embedding external clusters.
 """
@@ -43,7 +42,6 @@ Key guarantees:
 from __future__ import annotations
 
 import hashlib
-import logging
 import math
 import re
 from collections import Counter, defaultdict
@@ -56,12 +54,11 @@ from src.external_collectors import canonicalize_url
 from src.models import ExternalSignal, ExternalTrendCluster, get_platform_causal_layer
 from src.similarity import (
     EmbeddingEngine,
-    compute_corpus_idf,
+    compute_tfidf_sparse,
+    sparse_cosine_similarity_matrix,
     tokenize_technical,
 )
 from src.state_store import StateStore
-
-log = logging.getLogger(__name__)
 
 _SMALL_PLATFORM_ENGAGEMENT_PRIOR = 25.0
 _ARXIV_ID_RE = re.compile(
@@ -268,6 +265,7 @@ def _compute_cluster_evidence_confidence(
     signals: list[ExternalSignal],
     signal_credibility: dict[str, float],
     raw_sim_matrix: np.ndarray,
+    is_dense: bool,
 ) -> tuple[float, float, float, float]:
     """Compute dependence-discounted Noisy-OR confidence C, effective sample size N_eff,
     effective cross-platform count P_eff, and effective causal layer count L_eff.
@@ -278,7 +276,7 @@ def _compute_cluster_evidence_confidence(
     Signals are ordered descending by credibility `c_i` so the strongest observation of any
     duplicated, syndicated, or cross-posted artifact anchors at `w = 1.0`:
     - Same-platform exact artifact, identical normalized title, or near-verbatim text duplicate
-      (`raw_sim >= 0.92`): `w_i = 0.0` (collapsed; zero inflation).
+      (`raw_sim >= 0.92` dense / `>= 0.82` sparse): `w_i = 0.0` (collapsed; zero inflation).
     - Same underlying artifact/paper on a DIFFERENT platform (e.g., `arxiv.org/abs/<id>` on HN
       + `huggingface.co/papers/<id>` on HF Daily Papers): `w_i = 0.45 / k` (discounted cross-
       community validation of 1 shared paper/URL).
@@ -299,7 +297,7 @@ def _compute_cluster_evidence_confidence(
         reverse=True,
     )
 
-    syndication_sim_thresh = 0.92
+    syndication_sim_thresh = 0.92 if is_dense else 0.82
     counted_indices: list[int] = []
     seen_platform_artifacts: set[tuple[str, str]] = set()
     seen_platform_titles: set[tuple[str, str]] = set()
@@ -477,7 +475,7 @@ def detect_external_trends(
     signals: list[ExternalSignal],
     state_store: StateStore,
     embedding_engine: EmbeddingEngine | None = None,
-    similarity_threshold: float = 0.72,
+    similarity_threshold: float = 0.28,
     top_n: int | None = 12,
 ) -> list[ExternalTrendCluster]:
     """Enrich external signals with platform-normalized velocity & dependence-discounted
@@ -533,30 +531,22 @@ def detect_external_trends(
     # Use focused match_text() so external signal vectors stay cached and directly
     # reusable as cluster centroids in Track 2A without re-embedding.
     texts = [s.match_text() for s in signals]
-    idf, _ = compute_corpus_idf(texts)
+    tfidf_sparse, idf, _ = compute_tfidf_sparse(texts)
 
     dense_mat: np.ndarray | None = None
-    backend = "unavailable"
+    backend = "tfidf_bm25"
     if embedding_engine is not None:
         dense_mat, backend = embedding_engine.embed_texts(texts)
 
-    is_dense = (
-        dense_mat is not None
-        and dense_mat.ndim == 2
-        and dense_mat.shape[0] == len(signals)
-        and dense_mat.shape[1] > 0
-    )
-    eff_threshold = max(0.72, float(similarity_threshold))
+    # Dense cosine similarity lives on a higher baseline scale (~0.72) than sparse TF-IDF (~0.28)
+    is_dense = dense_mat is not None and dense_mat.shape[0] == len(signals)
     if is_dense and dense_mat is not None:
         raw_sim_matrix = np.clip(dense_mat @ dense_mat.T, 0.0, 1.0)
+        eff_threshold = max(0.72, similarity_threshold)
     else:
-        log.warning(
-            "Output 1 dense embeddings unavailable (backend=%s); skipping semantic clustering "
-            "(exact URL/arXiv artifact linking only, no TF-IDF fallback).",
-            backend,
-        )
-        raw_sim_matrix = np.eye(len(signals), dtype=np.float32)
-        backend = "unavailable"
+        raw_sim_matrix = sparse_cosine_similarity_matrix(tfidf_sparse, tfidf_sparse)
+        eff_threshold = similarity_threshold
+        backend = "tfidf_bm25"
 
     # Guarantee cross-platform signals referencing the exact same URL or arXiv ID merge together
     # while preserving `raw_sim_matrix` for near-verbatim syndication detection.
@@ -603,6 +593,7 @@ def detect_external_trends(
             signals=signals,
             signal_credibility=signal_credibility,
             raw_sim_matrix=raw_sim_matrix,
+            is_dense=is_dense,
         )
 
         # Top distinctive corpus-weighted terms across cluster

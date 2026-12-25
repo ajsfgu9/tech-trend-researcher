@@ -222,7 +222,8 @@ def run_pipeline(
     db_lookback_hours: int = 336,
     top_n: int = 12,
     match_top_n: int = 60,
-    cluster_similarity_threshold: float = 0.72,
+    cluster_similarity_threshold: float = 0.28,
+    db_match_threshold: float = 0.18,
     dense_match_threshold: float = 0.58,
     min_db_relevance: float = 7.0,
     min_match_utility: float = 32.0,
@@ -314,6 +315,7 @@ def run_pipeline(
         embedding_engine=embedder,
         llm_client=llm,
         state_store=state_store,
+        match_threshold=db_match_threshold,
         dense_match_threshold=dense_match_threshold,
         max_llm_verifications=max_llm_match_verifications,
         max_matches=max_track2a_matches,
@@ -472,11 +474,6 @@ def main() -> None:
 
     log.info("Configured LLM chain: %s", llm_client.active_label())
     log.info("Configured embedding chain: %s", embedder.active_label())
-    if not embedder.enabled:
-        log.warning(
-            "Dense semantic embeddings are disabled or missing OPENROUTER_API_KEY; "
-            "semantic clustering and matching stages will be skipped (no TF-IDF fallback)."
-        )
     log.info("Configured source DBs: %s", [(c.name, c.db_path) for c in db_configs])
 
     daemon_enabled = (
@@ -494,7 +491,8 @@ def main() -> None:
             db_lookback_hours=args.db_hours,
             top_n=args.top,
             match_top_n=int(os.getenv("MATCH_TOP_N_TRENDS", "60")),
-            cluster_similarity_threshold=float(os.getenv("CLUSTER_SIMILARITY_THRESHOLD", "0.72")),
+            cluster_similarity_threshold=float(os.getenv("CLUSTER_SIMILARITY_THRESHOLD", "0.28")),
+            db_match_threshold=float(os.getenv("DB_MATCH_THRESHOLD", "0.18")),
             dense_match_threshold=float(os.getenv("DENSE_MATCH_THRESHOLD", "0.58")),
             min_db_relevance=float(os.getenv("MIN_DB_RELEVANCE_SCORE", "7.0")),
             min_match_utility=float(os.getenv("MIN_MATCH_UTILITY", "32.0")),
