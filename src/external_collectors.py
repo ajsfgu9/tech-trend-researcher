@@ -14,8 +14,8 @@
   * Mastodon Tech Instances (`hachyderm.io`, `sigmoid.social`, `fosstodon.org` `/api/v1/trends/links`)
 - L3 (Media, Market & Real-Money Shocks):
   * Techmeme Frontpage Clusters (`techmeme.com/feed.xml` with clustered coverage reaction counts)
-  * Bellwether Market Ticker Anomalies (`src/market_catalysts.py` via Yahoo Finance public v8 chart JSON)
-  * Polymarket Tech/AI Odds Shocks (`src/market_catalysts.py` via public Gamma API)
+  * Dynamic Market-Wide Valuation Shocks (`src/market_catalysts.py` via Yahoo Finance public JSON)
+  * Polymarket Tech/AI Odds Shocks (`src/market_catalysts.py` via public Gamma `/events` API)
   * Optional X API v2 (`X_BEARER_TOKEN`) and retired Reddit OAuth (disabled by default)
 
 Design guarantees:
@@ -23,7 +23,7 @@ Design guarantees:
 - Every collector queries time-bounded, velocity-relevant live endpoints.
 - Non-200 HTTP errors are logged explicitly and surfaced in `CollectorStatus` (with secrets redacted).
 - Validates URL schemes, instance hosts, GitHub slugs, and AT-URIs before issuing requests.
-- Filters automated GitHub CI/nightly/RC tags and non-technical HN monthly job/hiring meta-threads.
+- Filters automated GitHub CI/nightly/RC tags, Bluesky non-tech art/holiday spam, and non-technical HN hiring threads.
 """
 
 from __future__ import annotations
@@ -140,9 +140,7 @@ _HF_QUANT_MIRROR_RE = re.compile(
     re.IGNORECASE,
 )
 
-_BSKY_MEDIA_ONLY_HOSTS = frozenset(
-    {"bsky.app", "bsky.social", "tenor.com", "media.tenor.com", "giphy.com", "media.giphy.com"}
-)
+_BSKY_MEDIA_ONLY_HOSTS = frozenset({"bsky.app", "bsky.social", "tenor.com", "giphy.com"})
 
 _TECHMEME_INTERNAL_HOSTS = frozenset(
     {"techmeme.com", "mediagazer.com", "memeorandum.com", "wesmart.com"}
@@ -154,6 +152,58 @@ _BUILD_TAG_EXEMPT_REPOS = frozenset({"ggml-org/llama.cpp"})
 _ROLLING_BUILD_TAG_RE = re.compile(r"^[br]\d{4,}$", re.IGNORECASE)
 _BSKY_ANTI_AI_FEED_RE = re.compile(
     r"\b(?:anti[\s-]?ai|no[\s-]?ai|ai[\s-]?free|ban[\s-]?ai)\b",
+    re.IGNORECASE,
+)
+_BSKY_NON_TECH_FEED_RE = re.compile(
+    r"\b(?:"
+    r"fanart|anime|manga|furry|cosplay|illustration|drawing|sketch|cartoon|comic|comics"
+    r"|art\s*share|artist|artists|photography|pets?|cats?|dogs?|meme|memes|humor|funny"
+    r"|sports?|nba|nfl|mlb|nhl|soccer|football|gaming|pokemon|vtuber|kpop|music|movies?"
+    r"|politics|election|holiday|christmas|xmas|nsfw"
+    r")\b",
+    re.IGNORECASE,
+)
+_BSKY_HARD_NOISE_POST_RE = re.compile(
+    r"(?:#(?:"
+    r"fanart|pokemon|anime|manga|wip|art|artist|artists|illustration|cartoon|comic|comics"
+    r"|drawing|doodle|sketch|oc|cosplay|furry|nsfw|humor|funny|meme|memes"
+    r"|holiday|holidays|christmas|xmas|merrychristmas|happyholidays|gifts|stockings"
+    r"|grickledoodle|lwa_jp|littlewitchacademia|artshare|vtuber|kpop|photography|cat|dog"
+    r")\b"
+    r"|イラスト|ファンアート)",
+    re.IGNORECASE,
+)
+_BSKY_TECH_HOSTS = frozenset(
+    {
+        "arxiv.org", "biorxiv.org", "medrxiv.org", "chemrxiv.org", "eprint.iacr.org",
+        "openreview.net", "github.com", "huggingface.co", "nature.com", "science.org",
+        "cell.com", "thelancet.com", "nejm.org", "ieee.org", "acm.org", "usenix.org",
+        "semiengineering.com", "servethehome.com", "semianalysis.com", "techmeme.com",
+        "openai.com", "anthropic.com", "deepmind.google", "research.meta.ai", "ai.meta.com",
+        "pytorch.org", "rust-lang.org", "blog.rust-lang.org", "nvidia.com", "amd.com",
+        "intel.com", "tsmc.com", "asml.com", "vllm.ai",
+    }
+)
+# Tightened tech/science signal matcher: supports C++ and cryptography while avoiding
+# everyday non-tech English leaks ("dog training", "chocolate chip", "broke my arm",
+# "NBA free agent", "album release", "wrapping paper", "airport security", "pink cloud").
+_BSKY_TECH_RE = re.compile(
+    r"(?:(?<![a-z0-9_])c\+\+(?![a-z0-9_])"
+    r"|\b(?:"
+    r"ai|ml|llm|llms|gpt|claude|gemini|deepseek|llama|qwen|mistral|openai|anthropic|deepmind"
+    r"|machine\s+learning|deep\s+learning|neural|transformer|diffusion|multimodal|mcp"
+    r"|ai\s+agents?|coding\s+agents?|autonomous\s+agents?|agentic"
+    r"|inference|pre[\s-]?training|post[\s-]?training|model\s+training|fine[\s-]?tuning"
+    r"|quantization|fp4|fp8|int4|kv[\s-]?cache|kernel|roofline|cuda|rocm|triton|vllm|sglang|pytorch|jax|onnx"
+    r"|semiconductor|silicon|microchips?|chipmakers?|chiplets?|ai\s+chips?|gpu|gpus|tpu|npu|asic|fpga|cpu|foundry|wafer|lithography|euv|cowos|hbm\d?|dram|photonics|optics"
+    r"|nvidia|tsmc|asml|amd|intel|broadcom|micron|arm64|armv9|riscv|risc-v"
+    r"|arm\s+(?:cpu|cpus|core|cores|soc|chip|chips|isa|architecture|server|silicon|holdings)"
+    r"|software|hardware|systems?|compiler|linux|python|rustlang|rust\s+(?:lang|compiler|crate|cargo|\d+\.\d+)"
+    r"|open[\s-]?source|open[\s-]?weight|github|arxiv|preprint|research\s+paper|whitepaper|benchmark|algorithm|cryptograph\w*"
+    r"|quantum|qubit|robotics?|humanoid|autonomous|lidar|drone|aerospace|satellite|rocket|spacex|fusion|nuclear|reactor|battery|solar|power\s+grid|energy\s+grid"
+    r"|biotech|crispr|gene|genomic|mrna|vaccine|cancer|clinical\s+trial|tumor|protein|drug\s+discovery|fda\s+approv|neuroscience|science|physics|chemistry|engineering|tech|technology"
+    r"|smart\s+glasses|cybersecurity|infosec|zero[\s-]?day|cve-\d+|vulnerability|database|postgres|sqlite|browser|cloud\s+(?:computing|infra|infrastructure|gpu|gpus)|aws|gcp|azure|datacenter|data\s+center"
+    r")\b)",
     re.IGNORECASE,
 )
 _TECHMEME_SPONSORED_RE = re.compile(
@@ -234,6 +284,33 @@ def _make_signal_id(platform: str, canonical_url: str) -> str:
     return hashlib.sha1(f"{platform}:{canonical_url}".encode("utf-8")).hexdigest()[:16]
 
 
+def _is_bluesky_tech_feed(display_name: str, description: str) -> bool:
+    """Reject anti-AI, fanart, anime, humor, and holiday feeds during auto-discovery."""
+    txt = f"{display_name} {description}"
+    if _BSKY_ANTI_AI_FEED_RE.search(txt) or _BSKY_NON_TECH_FEED_RE.search(txt):
+        return False
+    return bool(_BSKY_TECH_RE.search(txt))
+
+
+def _is_bluesky_tech_signal(title: str, summary: str, url: str) -> bool:
+    """Keep tech/AI/science Bluesky signals and trusted research hosts; drop art/holiday spam."""
+    host = urlsplit((url or "").strip()).netloc.lower().removeprefix("www.")
+    if host in _BSKY_TECH_HOSTS:
+        return True
+    txt = f"{title} {summary}"
+    if _BSKY_HARD_NOISE_POST_RE.search(txt):
+        return False
+    return bool(_BSKY_TECH_RE.search(txt))
+
+
+def _is_bsky_media_only_host(host: str) -> bool:
+    if not host:
+        return True
+    return host in _BSKY_MEDIA_ONLY_HOSTS or any(
+        host.endswith(f".{h}") for h in _BSKY_MEDIA_ONLY_HOSTS
+    )
+
+
 def _extract_bluesky_post_url(post: dict[str, Any]) -> tuple[str, str]:
     """Return `(canonical_url, embed_title)` for a Bluesky post.
 
@@ -253,7 +330,7 @@ def _extract_bluesky_post_url(post: dict[str, Any]) -> tuple[str, str]:
         ext_uri = canonicalize_url(str(ext.get("uri") or ""))
         if ext_uri and is_safe_http_url(ext_uri):
             host = urlsplit(ext_uri).netloc.lower().removeprefix("www.")
-            if host and host not in _BSKY_MEDIA_ONLY_HOSTS:
+            if not _is_bsky_media_only_host(host):
                 ext_title = str(ext.get("title") or "").strip()
                 return ext_uri, ext_title
 
@@ -724,17 +801,16 @@ def collect_hf_trending_models(
 
                 task_label = f" ({pipeline_tag})" if pipeline_tag else ""
                 title = f"HF Model {repo_id}{task_label}"
+                # Keep summary concise and free of repeated numeric/template boilerplate that inflates
+                # cross-model cosine similarity across unrelated Hugging Face releases.
                 summary_parts = [
-                    f"Open-weight model {repo_id}",
-                    f"task={pipeline_tag}" if pipeline_tag else "",
-                    f"library={library_name}" if library_name else "",
-                    f"trending={trending_score:.1f}",
-                    f"likes={int(likes)}",
-                    f"downloads_30d={int(downloads)}",
+                    repo_id,
+                    pipeline_tag,
+                    library_name,
                     f"arxiv:{arxiv_tags[0]}" if arxiv_tags else "",
-                    f"tags: {', '.join(tags[:6])}" if tags else "",
+                    ", ".join(tags[:6]) if tags else "",
                 ]
-                summary = "; ".join(p for p in summary_parts if p)[:1000]
+                summary = " | ".join(p for p in summary_parts if p)[:1000]
                 score = round(trending_score * 5.0 + min(25.0, math.log1p(max(0.0, likes)) * 3.0), 2)
                 shares = round(min(500.0, math.log1p(max(0.0, downloads)) * 10.0), 2)
 
@@ -808,6 +884,7 @@ def collect_hf_trending_models(
                     pub_dt = _parse_dt_utc(entry.get("createdAt") or entry.get("lastModified"), now)
                     age_h = min(168.0, max(1.0, (now - pub_dt).total_seconds() / 3600.0))
                     score = round(trending_score * 5.0 + min(25.0, math.log1p(max(0.0, likes)) * 3.0), 2)
+                    sp_summary_parts = [repo_id, sdk, ", ".join(tags[:6]) if tags else ""]
                     space_signals.append(
                         ExternalSignal(
                             signal_id=_make_signal_id("hf_trending_spaces", url),
@@ -815,7 +892,7 @@ def collect_hf_trending_models(
                             source_name="Hugging Face Trending Spaces",
                             url=url,
                             title=f"HF Space {repo_id}"[:220],
-                            summary=f"Trending Hugging Face Space {repo_id} (sdk={sdk or 'app'}, trending={trending_score:.1f}, likes={int(likes)})",
+                            summary=" | ".join(p for p in sp_summary_parts if p)[:1000],
                             published_at_utc=pub_dt.isoformat(),
                             fetched_at_utc=now_iso,
                             score=score,
@@ -972,8 +1049,9 @@ def collect_bluesky_public_feeds(
 
     Reads configured `BLUESKY_PUBLIC_FEEDS` AT-URIs or auto-discovers top public AI/tech/science
     feeds via `app.bsky.unspecced.getPopularFeedGenerators`, then fetches posts via
-    `app.bsky.feed.getFeed`. Extracts embedded external article/paper/repo URLs when present so
-    exact artifact linking joins Bluesky with HN, HF Papers, GitHub, Mastodon, and Techmeme.
+    `app.bsky.feed.getFeed`. Filters out non-tech art/anime/holiday/humor spam and extracts
+    embedded external article/paper/repo URLs so exact artifact linking joins Bluesky with HN,
+    HF Papers, GitHub, Mastodon, and Techmeme.
     """
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
@@ -1002,7 +1080,7 @@ def collect_bluesky_public_feeds(
             try:
                 resp = session.get(
                     "https://public.api.bsky.app/xrpc/app.bsky.unspecced.getPopularFeedGenerators",
-                    params={"query": q, "limit": 3},
+                    params={"query": q, "limit": 5},
                     timeout=12,
                 )
                 if resp.status_code != 200:
@@ -1023,7 +1101,7 @@ def collect_bluesky_public_feeds(
                         continue
                     disp_raw = str(fg.get("displayName") or f"Bluesky ({q})").strip()
                     fg_desc = str(fg.get("description") or "").strip()
-                    if _BSKY_ANTI_AI_FEED_RE.search(f"{disp_raw} {fg_desc}"):
+                    if not _is_bluesky_tech_feed(disp_raw, fg_desc):
                         continue
                     seen_feed_uris.add(uri)
                     disp = disp_raw[:60]
@@ -1088,6 +1166,8 @@ def collect_bluesky_public_feeds(
                 age_h = max(1.0, (now - pub_dt).total_seconds() / 3600.0)
                 title = ext_title[:180] if ext_title else " ".join(text.split())[:160]
                 summary = " ".join(text.split())[:1000]
+                if not _is_bluesky_tech_signal(title, summary, url):
+                    continue
 
                 sig = ExternalSignal(
                     signal_id=_make_signal_id("bluesky", url),
@@ -1185,6 +1265,10 @@ def collect_bluesky_authenticated(
                 url, ext_title = _extract_bluesky_post_url(post)
                 if not url or not text or url in seen:
                     continue
+                title = (ext_title or " ".join(text.split()))[:160]
+                summary = " ".join(text.split())[:1000]
+                if not _is_bluesky_tech_signal(title, summary, url):
+                    continue
                 seen.add(url)
                 pub_dt = _parse_dt_utc(record.get("createdAt"), now)
                 age_h = max(1.0, (now - pub_dt).total_seconds() / 3600.0)
@@ -1194,8 +1278,8 @@ def collect_bluesky_authenticated(
                         platform="bluesky",
                         source_name="Bluesky",
                         url=url,
-                        title=(ext_title or " ".join(text.split()))[:160],
-                        summary=" ".join(text.split())[:1000],
+                        title=title,
+                        summary=summary,
                         published_at_utc=pub_dt.isoformat(),
                         fetched_at_utc=now_iso,
                         score=float(post.get("likeCount") or 0.0),
@@ -1780,6 +1864,7 @@ def collect_all_external_signals(
     # Lazy import avoids circular dependency with `src/market_catalysts.py`
     from src.market_catalysts import (
         DEFAULT_MARKET_TICKERS,
+        YAHOO_BROWSER_HEADERS,
         YAHOO_BROWSER_USER_AGENT,
         collect_market_ticker_anomalies,
         collect_polymarket_shocks,
@@ -1792,16 +1877,16 @@ def collect_all_external_signals(
             if raw_tickers is not None
             else list(DEFAULT_MARKET_TICKERS)
         )
-        market_http = (
-            session
-            if session is not None
-            else build_http_session(
+        if session is not None:
+            market_http = session
+        else:
+            market_http = build_http_session(
                 total_retries=1,
                 backoff_factor=0.5,
                 user_agent=YAHOO_BROWSER_USER_AGENT,
                 retry_on_429=False,
             )
-        )
+            market_http.headers.update(YAHOO_BROWSER_HEADERS)
         sigs, cats, st = collect_market_ticker_anomalies(
             session=market_http,
             tickers=ticker_list,

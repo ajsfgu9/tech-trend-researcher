@@ -11,9 +11,11 @@ Architectural guarantees:
   with transparent sparse TF-IDF fallback.
 - Enforces strict fail-closed freshness (`resolve_item_freshness_utc`) and excludes automated
   GitHub CI/nightly/RC tags (sharing `_AUTO_RELEASE_TAG_RE` from `external_collectors`).
-- Collapses exact artifact variants (`/abs/` vs `/pdf/`, `http`/`www`, `/index.html`) and
-  identical normalized titles BEFORE counting independent publishers, so one paper ingested
-  by two different bots NEVER triggers a false 2-source convergence alert.
+- Collapses exact artifact variants (`/abs/` vs `/pdf/`, `http`/`www`, `/index.html`),
+  LaTeX-formatted duplicate titles (`$\mathsf{AC}^0$` vs `AC^0`, `$\mathbb{Z}_q$`),
+  high-overlap title mirrors, and dual preprint archive uploads (`arxiv` + `eprint.iacr.org`
+  / `openreview.net` / `ssrn.com`) BEFORE counting independent publishers, so one paper
+  uploaded to two archives NEVER triggers a false 2-source convergence alert.
 - Uses `StateStore` cooldown persistence so recurring daemon cycles do not re-alert unchanged
   convergence clusters unless additional independent publishers join.
 """
@@ -48,6 +50,45 @@ from src.trend_detector import (
 )
 
 log = logging.getLogger(__name__)
+
+# Strips LaTeX formatting macros before title comparison so `$\mathsf{AC}^0$` / `$\mathbb{Z}_q$` match plain text
+_LATEX_CMD_RE = re.compile(
+    r"\\(?:mathsf|mathrm|mathbf|mathcal|mathit|mathtt|mathbb|mathfrak|mathscr|textbf|textit|text|emph|operatorname)\b",
+    re.IGNORECASE,
+)
+_PREPRINT_ARCHIVE_VENUES = frozenset(
+    {
+        "arxiv",
+        "biorxiv",
+        "medrxiv",
+        "chemrxiv",
+        "techrxiv",
+        "eprint.iacr.org",
+        "ssrn.com",
+        "openreview.net",
+        "hal.science",
+        "osf.io",
+        "huggingface",
+    }
+)
+
+
+def _normalize_convergence_title(title: str) -> str:
+    """Normalize titles while stripping LaTeX math formatting macros for mirror detection."""
+    cleaned = _LATEX_CMD_RE.sub(" ", title or "")
+    cleaned = cleaned.replace("$", " ").replace("{", "").replace("}", "").replace("^", "").replace("_", " ")
+    return _normalize_title_key(cleaned)
+
+
+def _title_token_jaccard(norm_a: str, norm_b: str) -> float:
+    """Jaccard similarity over >=3-char title tokens (catches dual-posted papers with minor suffixes)."""
+    if not norm_a or not norm_b:
+        return 0.0
+    sa = {w for w in norm_a.split() if len(w) >= 3}
+    sb = {w for w in norm_b.split() if len(w) >= 3}
+    if len(sa) < 3 or len(sb) < 3:
+        return 0.0
+    return len(sa & sb) / float(len(sa | sb))
 
 
 def _is_automated_ci_release_url(url: str) -> bool:
@@ -95,14 +136,14 @@ def detect_specialist_convergence(
     lookback_hours: int = 48,
     min_relevance: float = 7.5,
     min_independent_publishers: int = 2,
-    dense_threshold: float = 0.74,
+    dense_threshold: float = 0.78,
     sparse_threshold: float = 0.32,
     max_clusters: int = 5,
     cooldown_hours: int = 48,
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Cluster fresh (<=48h) upstream bot DB records via UPGMA and surface topics where
-    >=2 genuinely independent specialist publishers converge."""
+    """Cluster fresh (<=48h) upstream bot DB records via cohesion-guarded UPGMA and surface
+    topics where >=2 genuinely independent specialist publishers converge."""
     if not db_items or max_clusters <= 0:
         return []
 
@@ -168,12 +209,18 @@ def detect_specialist_convergence(
     if is_dense and dense_mat is not None:
         raw_sim = np.clip(dense_mat @ dense_mat.T, 0.0, 1.0)
         eff_thresh = float(dense_threshold)
+        min_link_thresh = max(0.68, eff_thresh - 0.08)
     else:
         raw_sim = sparse_cosine_similarity_matrix(tfidf_sparse, tfidf_sparse)
         eff_thresh = float(sparse_threshold)
+        min_link_thresh = max(0.14, eff_thresh * 0.5)
 
-    # Order-independent UPGMA clustering
-    cluster_indices = _agglomerative_average_linkage(raw_sim, eff_thresh)
+    # Order-independent UPGMA clustering with pairwise cohesion floor
+    cluster_indices = _agglomerative_average_linkage(
+        raw_sim,
+        eff_thresh,
+        min_link_threshold=min_link_thresh,
+    )
 
     # Prepare Output 1 external trend comparison (exact artifact keys + semantic cosine)
     ext_list = external_trends or []
@@ -206,7 +253,11 @@ def detect_specialist_convergence(
         tfidf_for_ext = tfidf_sparse
 
     ext_sat_thresh = 0.78 if (is_dense and ext_dense is not None) else 0.45
-    near_dup_thresh = 0.94 if is_dense else 0.86
+    # Keep non-preprint near-duplicate collapse at 0.93 dense so genuinely independent venues
+    # covering the exact same tight yield bottleneck (0.88-0.92 cosine) still surface cleanly,
+    # while dual-preprint mirrors stay strictly guarded by `preprint_mirror_thresh` + title Jaccard.
+    near_dup_thresh = 0.93 if is_dense else 0.84
+    preprint_mirror_thresh = 0.82 if is_dense else 0.60
 
     clusters: list[tuple[str, SpecialistConvergenceCluster]] = []
     for members in cluster_indices:
@@ -219,23 +270,40 @@ def detect_specialist_convergence(
             reverse=True,
         )
 
-        # Collapse syndicated identical titles or near-verbatim copies before counting publishers
+        # Collapse identical/LaTeX-variant titles, dual preprint uploads (e.g. arxiv + eprint.iacr.org),
+        # and near-verbatim syndicated copies before counting independent publishers.
         independent_members: list[int] = []
+        kept_titles: list[str] = []
+        kept_pubs: list[str] = []
         seen_titles: set[str] = set()
         seen_pubs: dict[str, int] = {}
         for idx in ordered_m:
             it = items[idx]
-            tkey = _normalize_title_key(it.title)
+            tkey = _normalize_convergence_title(it.title)
             if tkey and tkey in seen_titles:
+                continue
+            if tkey and any(_title_token_jaccard(tkey, prev_t) >= 0.72 for prev_t in kept_titles):
                 continue
             if any(float(raw_sim[idx, prev_i]) >= near_dup_thresh for prev_i in independent_members):
                 continue
             pub = _publisher_family_key(it)
             if pub in seen_pubs:
                 continue
+            # Collapse dual uploads of the same paper across preprint archives (e.g. arXiv + IACR ePrint)
+            if pub in _PREPRINT_ARCHIVE_VENUES and any(
+                prev_pub in _PREPRINT_ARCHIVE_VENUES
+                and (
+                    float(raw_sim[idx, prev_i]) >= preprint_mirror_thresh
+                    or (tkey and _title_token_jaccard(tkey, prev_t) >= 0.55)
+                )
+                for prev_i, prev_pub, prev_t in zip(independent_members, kept_pubs, kept_titles)
+            ):
+                continue
             seen_pubs[pub] = idx
             if tkey:
                 seen_titles.add(tkey)
+            kept_titles.append(tkey)
+            kept_pubs.append(pub)
             independent_members.append(idx)
 
         n_indep_pubs = len(independent_members)
