@@ -66,6 +66,16 @@ class StateStore:
                     created_at_utc TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS similarity_calibration (
+                    model_id TEXT NOT NULL,
+                    dimensions INTEGER NOT NULL,
+                    bg_median REAL NOT NULL,
+                    bg_sigma REAL NOT NULL,
+                    sample_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (model_id, dimensions)
+                );
+
                 CREATE TABLE IF NOT EXISTS previral_history (
                     url TEXT PRIMARY KEY,
                     composite_id TEXT NOT NULL,
@@ -514,6 +524,112 @@ class StateStore:
                 """,
                 rows,
             )
+
+    def get_similarity_calibration(
+        self,
+        model_id: str,
+        dimensions: int,
+    ) -> dict[str, Any] | None:
+        """Return persisted Track 2A dense cosine background calibration for `(model_id, dimensions)`."""
+        clean_model = str(model_id or "").strip()
+        dims = int(dimensions)
+        if not clean_model or dims <= 0:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT model_id, dimensions, bg_median, bg_sigma, sample_count, updated_at_utc
+                FROM similarity_calibration
+                WHERE model_id = ? AND dimensions = ?
+                """,
+                (clean_model, dims),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "model_id": str(row["model_id"]),
+            "dimensions": int(row["dimensions"]),
+            "bg_median": float(row["bg_median"]),
+            "bg_sigma": float(row["bg_sigma"]),
+            "sample_count": int(row["sample_count"] or 0),
+            "updated_at_utc": str(row["updated_at_utc"]),
+        }
+
+    def update_similarity_calibration(
+        self,
+        model_id: str,
+        dimensions: int,
+        observed_median: float,
+        observed_sigma: float,
+        sample_count: int,
+        ema_alpha: float = 0.25,
+        updated_at_utc: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically insert or EMA-update background cosine statistics keyed by `(model_id, dimensions)`."""
+        clean_model = str(model_id or "").strip()
+        dims = int(dimensions)
+        obs_med = float(observed_median)
+        obs_sig = float(observed_sigma)
+        n_obs = int(sample_count)
+        alpha = max(0.01, min(1.0, float(ema_alpha)))
+        now_iso = updated_at_utc or datetime.now(timezone.utc).isoformat()
+
+        if (
+            not clean_model
+            or dims <= 0
+            or n_obs <= 0
+            or not (math.isfinite(obs_med) and math.isfinite(obs_sig))
+            or not (-1.0 <= obs_med <= 1.0)
+            or obs_sig <= 0.0
+        ):
+            raise ValueError("Invalid calibration parameters for similarity_calibration.")
+
+        # Single atomic SQL UPSERT computes EMA under the write lock (avoids DEFERRED
+        # SELECT-then-INSERT lock upgrade races in WAL mode).
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO similarity_calibration (
+                    model_id, dimensions, bg_median, bg_sigma, sample_count, updated_at_utc
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(model_id, dimensions) DO UPDATE SET
+                    bg_median = (1.0 - ?) * similarity_calibration.bg_median + ? * excluded.bg_median,
+                    bg_sigma = (1.0 - ?) * similarity_calibration.bg_sigma + ? * excluded.bg_sigma,
+                    sample_count = similarity_calibration.sample_count + excluded.sample_count,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (
+                    clean_model,
+                    dims,
+                    obs_med,
+                    obs_sig,
+                    n_obs,
+                    now_iso,
+                    alpha,
+                    alpha,
+                    alpha,
+                    alpha,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT model_id, dimensions, bg_median, bg_sigma, sample_count, updated_at_utc
+                FROM similarity_calibration
+                WHERE model_id = ? AND dimensions = ?
+                """,
+                (clean_model, dims),
+            ).fetchone()
+
+        assert row is not None
+        return {
+            "model_id": str(row["model_id"]),
+            "dimensions": int(row["dimensions"]),
+            "bg_median": float(row["bg_median"]),
+            "bg_sigma": float(row["bg_sigma"]),
+            "sample_count": int(row["sample_count"] or 0),
+            "updated_at_utc": str(row["updated_at_utc"]),
+        }
 
     def prune_old_snapshots(self, retain_days: int = 30) -> int:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=retain_days)).isoformat()

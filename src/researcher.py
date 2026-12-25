@@ -314,6 +314,7 @@ def run_pipeline(
         db_items=db_items,
         embedding_engine=embedder,
         llm_client=llm,
+        state_store=state_store,
         match_threshold=db_match_threshold,
         dense_match_threshold=dense_match_threshold,
         max_llm_verifications=max_llm_match_verifications,
