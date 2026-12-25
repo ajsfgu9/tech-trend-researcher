@@ -7,6 +7,8 @@ and strictly external (zero circular leakage from upstream bot SQLite databases)
    - Fetches sector benchmarks (`QQQ` broad tech, `SMH` semiconductors) FIRST so weekend and
      US-holiday cycles short-circuit immediately in 1 HTTP call (skipping all 5 Yahoo screener
      and trending requests when US markets are closed and no non-US tickers are pinned).
+   - Uses `query1.finance.yahoo.com` -> `query2.finance.yahoo.com` failover on HTTP 403/429/5xx
+     with browser-like headers (`YAHOO_BROWSER_HEADERS`) to reduce cloud-IP blocks.
    - Discovers movers dynamically across the ENTIRE equity market via Yahoo Finance public
      screeners (`day_gainers`, `day_losers`, `most_actives`, `growth_technology_stocks`) and
      trending tickers (`v1/finance/trending/US`) instead of relying on a hardcoded 24-stock
@@ -46,10 +48,11 @@ and strictly external (zero circular leakage from upstream bot SQLite databases)
      `ExternalSignal.summary` with the market description so `summary[:220]` keeps semantic text.
 3. Entity-Catalyst Reverse Retrieval (`retrieve_catalyst_db_context`):
    - Matches active L3 market/Polymarket shocks against fresh high-conviction DB research
-     (default <=72h for daily equity shocks with 24h recency half-life; <=168h for Polymarket),
-     using context-aware entity boundaries, cache-stable semantic embedding queries, SQLite
-     `StateStore` cooldown persistence, and a dedicated catalyst-causality LLM verifier that
-     inspects live Yahoo headlines / Polymarket resolution context before approving.
+     (default <=72h for daily equity shocks with 24h recency half-life; <=96h for Polymarket),
+     filtering automated GitHub CI/rolling build tags (`b13663`, `ciflow/*`, `-rc2`), using
+     context-aware entity boundaries, tightened dense semantic-only floor (`0.78`), cache-stable
+     semantic embedding queries, SQLite `StateStore` cooldown persistence, concise Polymarket
+     question context in `catalyst_metric`, and a dedicated catalyst-causality LLM verifier.
 """
 
 from __future__ import annotations
@@ -62,11 +65,12 @@ import os
 import re
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import numpy as np
 import requests
 
-from src.external_collectors import canonicalize_url
+from src.external_collectors import _AUTO_RELEASE_TAG_RE, canonicalize_url
 from src.models import (
     BotDBItem,
     CatalystContextMatch,
@@ -87,10 +91,19 @@ from src.trend_detector import _artifact_key
 
 log = logging.getLogger(__name__)
 
-# Browser-like UA used on dedicated no-429-retry Yahoo Finance session to avoid instant bot-UA blocks
+# Browser-like UA & headers used on dedicated no-429-retry Yahoo Finance session to avoid instant bot blocks
 YAHOO_BROWSER_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+YAHOO_BROWSER_HEADERS: dict[str, str] = {
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://finance.yahoo.com/",
+}
+_YAHOO_API_HOSTS: tuple[str, str] = (
+    "https://query1.finance.yahoo.com",
+    "https://query2.finance.yahoo.com",
 )
 
 # No hardcoded watchlist by default: market-wide dynamic discovery runs automatically.
@@ -359,10 +372,53 @@ _POLY_STOPWORDS = frozenset(
 
 _EXCESS_METRIC_RE = re.compile(r"\(([+-]?\d+(?:\.\d+)?%\s+vs\s+[A-Z0-9.-]+(?:\s+β=\d+\.\d+)?)")
 _POLY_OUTCOME_PREFIX_RE = re.compile(r"^Polymarket\s*\(([^,()%]+?)\s+(?:\d+%|n/a),")
+_POLY_QUESTION_AFTER_PREFIX_RE = re.compile(r"^Polymarket\s*\([^)]*\)\s*:\s*(.+)$")
 _VOLATILE_LABEL_PREFIX_RE = re.compile(
     r"^(?:Polymarket\s*\([^)]*\)\s*:\s*|\$[A-Z0-9.-]+\s*\([^)]*\)\s*(?:surges|drops)\s+[^:]*)",
     re.IGNORECASE,
 )
+
+
+def _is_automated_ci_release_url(url: str) -> bool:
+    """Return True for automated GitHub CI/nightly/rolling build tags (e.g. llama.cpp `b13663`)."""
+    parsed = urlsplit((url or "").strip())
+    host = parsed.netloc.lower().removeprefix("www.")
+    if host != "github.com":
+        return False
+    m = re.search(r"/releases/tag/(.+)$", unquote(parsed.path or ""), re.IGNORECASE)
+    if not m:
+        return False
+    return bool(_AUTO_RELEASE_TAG_RE.search(m.group(1).strip("/")))
+
+
+def _yahoo_get(
+    session: requests.Session,
+    path: str,
+    params: dict[str, Any] | None = None,
+    timeout: int = 10,
+) -> requests.Response:
+    """Issue a Yahoo Finance GET with automatic `query1` -> `query2` host failover on 403/429/5xx."""
+    last_resp: requests.Response | None = None
+    last_exc: Exception | None = None
+    for idx, host in enumerate(_YAHOO_API_HOSTS):
+        url = f"{host}{path}"
+        try:
+            resp = session.get(url, params=params, timeout=timeout)
+            last_resp = resp
+            if resp.status_code == 200:
+                return resp
+            if resp.status_code in (403, 429, 500, 502, 503, 504) and idx < len(_YAHOO_API_HOSTS) - 1:
+                continue
+            return resp
+        except Exception as exc:
+            last_exc = exc
+            if idx < len(_YAHOO_API_HOSTS) - 1:
+                continue
+            raise
+    if last_resp is not None:
+        return last_resp
+    assert last_exc is not None
+    raise last_exc
 
 
 def _median(values: list[float]) -> float:
@@ -563,10 +619,11 @@ def _fetch_yahoo_chart_bars(
     session: requests.Session,
     sym: str,
 ) -> tuple[list[tuple[int, str, float, float]], dict[str, Any], int | None, str]:
-    """Fetch 1-month daily OHLCV bars from Yahoo Finance v8 chart JSON."""
+    """Fetch 1-month daily OHLCV bars from Yahoo Finance v8 chart JSON (with query1->query2 failover)."""
     try:
-        resp = session.get(
-            f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}",
+        resp = _yahoo_get(
+            session,
+            f"/v8/finance/chart/{sym}",
             params={"range": "1mo", "interval": "1d"},
             timeout=10,
         )
@@ -754,8 +811,9 @@ def discover_yahoo_market_movers(
         if rate_limited or screener_auth_blocked:
             break
         try:
-            resp = session.get(
-                "https://query1.finance.yahoo.com/v1/finance/screener/predefined/saved",
+            resp = _yahoo_get(
+                session,
+                "/v1/finance/screener/predefined/saved",
                 params={
                     "scrIds": scr_id,
                     "count": 25,
@@ -863,8 +921,9 @@ def discover_yahoo_market_movers(
 
     if include_trending and not rate_limited:
         try:
-            resp = session.get(
-                "https://query1.finance.yahoo.com/v1/finance/trending/US",
+            resp = _yahoo_get(
+                session,
+                "/v1/finance/trending/US",
                 params={"count": 25},
                 timeout=10,
             )
@@ -904,8 +963,9 @@ def _enrich_ticker_via_yahoo_search(
 ) -> tuple[dict[str, Any], list[str], bool]:
     """Fetch canonical company metadata (`sector`, `industry`, `longname`) and live news headlines."""
     try:
-        resp = session.get(
-            "https://query1.finance.yahoo.com/v1/finance/search",
+        resp = _yahoo_get(
+            session,
+            "/v1/finance/search",
             params={"q": sym, "quotesCount": 3, "newsCount": 5},
             timeout=10,
         )
@@ -1220,6 +1280,8 @@ def collect_market_ticker_anomalies(
         if b_code in (403, 429):
             rate_limited = True
             errors.append(b_err)
+        elif b_err:
+            errors.append(b_err)
         elif len(b_bars) >= 2:
             bench_series_map[eff_broad_bench] = _bars_to_benchmark_series(b_bars)
             b_age_h = max(
@@ -1243,11 +1305,14 @@ def collect_market_ticker_anomalies(
         if s_code in (403, 429):
             rate_limited = True
             errors.append(s_err)
+        elif s_err:
+            errors.append(s_err)
         elif len(s_bars) >= 2:
             bench_series_map[eff_semi_bench] = _bars_to_benchmark_series(s_bars)
 
     candidates: dict[str, dict[str, Any]] = {}
     discovered_count = 0
+    screeners_ok = False
 
     # Stage 2: Market-wide dynamic discovery (skipped when US markets are closed / `broad_stale`)
     if use_dynamic and not broad_stale and not rate_limited:
@@ -1303,15 +1368,10 @@ def collect_market_ticker_anomalies(
             }
 
     if not candidates:
-        if rate_limited or errors:
+        if rate_limited or (errors and not screeners_ok):
             return [], [], CollectorStatus("market_anomaly", True, "error", 0, "; ".join(errors[:2]))
-        return [], [], CollectorStatus(
-            "market_anomaly",
-            True,
-            "ok",
-            0,
-            "discovered=0, shocks=0",
-        )
+        detail = "discovered=0, shocks=0" if not errors else f"discovered=0, shocks=0 ({'; '.join(errors[:1])})"
+        return [], [], CollectorStatus("market_anomaly", True, "ok", 0, detail)
 
     ordered_cands = _select_candidate_batch(candidates, max_checks=eff_max_checks)
 
@@ -1954,7 +2014,7 @@ def _match_catalyst_entities_in_item(
     return matched, primary_hit
 
 
-def _format_catalyst_metric(catalyst: MarketCatalyst) -> str:
+def _format_catalyst_metric(catalyst: MarketCatalyst, include_question: bool = False) -> str:
     if catalyst.catalyst_type == "ticker_anomaly" and catalyst.pct_change is not None:
         sign = "+" if catalyst.pct_change > 0 else ""
         ex_m = _EXCESS_METRIC_RE.search(catalyst.label or "")
@@ -1972,7 +2032,16 @@ def _format_catalyst_metric(catalyst: MarketCatalyst) -> str:
             if catalyst.prob_now is not None
             else (f"{out_prefix}" if out_prefix else "")
         )
-        return f"{p_str}{sign}{pp:.0f}pp/24h"
+        base = f"{p_str}{sign}{pp:.0f}pp/24h"
+        if include_question:
+            q_m = _POLY_QUESTION_AFTER_PREFIX_RE.match(catalyst.label or "")
+            if q_m:
+                q_clean = " ".join(q_m.group(1).split()).strip()
+                if len(q_clean) > 46:
+                    q_clean = q_clean[:45].rstrip(" ,;:-") + "…"
+                if q_clean:
+                    return f"{base} · {q_clean}"
+        return base
     return catalyst.catalyst_type
 
 
@@ -2098,6 +2167,7 @@ def retrieve_catalyst_db_context(
     state_store: StateStore | None = None,
     lookback_hours: int = 168,
     ticker_lookback_hours: int | None = None,
+    polymarket_lookback_hours: int | None = None,
     min_relevance: float = 7.5,
     min_context_score: float = 42.0,
     max_per_catalyst: int = 2,
@@ -2119,6 +2189,11 @@ def retrieve_catalyst_db_context(
         if ticker_lookback_hours is not None
         else min(int(lookback_hours), int(os.getenv("CATALYST_TICKER_LOOKBACK_HOURS", "72")))
     )
+    eff_poly_lookback = (
+        int(polymarket_lookback_hours)
+        if polymarket_lookback_hours is not None
+        else min(int(lookback_hours), int(os.getenv("CATALYST_POLYMARKET_LOOKBACK_HOURS", "96")))
+    )
 
     prior_alerts = (
         state_store.get_catalyst_alert_history(lookback_hours=cooldown_hours, now_utc=now)
@@ -2130,6 +2205,8 @@ def retrieve_catalyst_db_context(
     seen_keys: set[str] = set()
     for item in db_items:
         if not item.url or item.relevance_score < float(min_relevance):
+            continue
+        if _is_automated_ci_release_url(item.url):
             continue
         dk = _artifact_key(item.url) or canonicalize_url(item.url)
         if not dk or item.url in excluded_urls or dk in excluded_keys or dk in seen_keys:
@@ -2175,11 +2252,15 @@ def retrieve_catalyst_db_context(
         sim_mat = sparse_cosine_similarity_matrix(sp_all[: len(cat_texts)], sp_all[len(cat_texts) :])
 
     raw_candidates: list[tuple[float, MarketCatalyst, BotDBItem, float, list[str], float]] = []
-    sem_only_floor = 0.68 if is_dense else 0.30
+    # Stricter zero-entity semantic floor (0.78 dense) prevents unrelated AI/LLM papers from matching
+    # Polymarket shocks purely via anisotropic embedding background similarity.
+    sem_only_floor = 0.78 if is_dense else 0.38
 
     for c_idx, cat in enumerate(catalysts):
         for i_idx, (item, age_h) in enumerate(eligible):
             if cat.catalyst_type == "ticker_anomaly" and age_h > float(eff_ticker_lookback):
+                continue
+            if cat.catalyst_type == "polymarket_shock" and age_h > float(eff_poly_lookback):
                 continue
 
             matched_ents, primary_hit = _match_catalyst_entities_in_item(cat, item)
@@ -2267,7 +2348,7 @@ def retrieve_catalyst_db_context(
                 catalyst_type=cat.catalyst_type,
                 catalyst_label=cat.label,
                 catalyst_url=cat.url,
-                catalyst_metric=_format_catalyst_metric(cat),
+                catalyst_metric=_format_catalyst_metric(cat, include_question=True),
                 catalyst_strength=cat.catalyst_strength,
                 bot_name=item.bot_name,
                 db_item_id=item.item_id,
