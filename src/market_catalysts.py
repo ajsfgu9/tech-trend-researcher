@@ -5,14 +5,19 @@ and strictly external (zero circular leakage from upstream bot SQLite databases)
 
 1. Dynamic Market-Wide Equity Valuation-Shock Detector (`collect_market_ticker_anomalies`):
    - Fetches sector benchmarks (`QQQ` broad tech, `SMH` semiconductors) FIRST so weekend and
-     US-holiday cycles short-circuit immediately in 1 HTTP call (skipping all 5 Yahoo screener
-     and trending requests when US markets are closed and no non-US tickers are pinned).
-   - Uses `query1.finance.yahoo.com` -> `query2.finance.yahoo.com` failover on HTTP 403/429/5xx
-     with browser-like headers (`YAHOO_BROWSER_HEADERS`) to reduce cloud-IP blocks.
+     US-holiday cycles short-circuit immediately in 1 HTTP call (skipping all screener and
+     trending requests when US markets are closed and no non-US tickers are pinned).
+   - Uses `query1.finance.yahoo.com` -> `query2.finance.yahoo.com` failover AND automatic
+     zero-dependency **Yahoo Finance SSR HTML (`finance.yahoo.com`) SvelteKit scraper
+     fallback** (`<script type="application/json" data-sveltekit-fetched>`) whenever Yahoo's
+     JSON API hosts return HTTP `403`/`429` on cloud/VPS IP ranges — extracting the exact
+     server-rendered `/v8/finance/chart`, `/v1/finance/screener`, `/quoteSummary`, and live
+     news JSON without Playwright, headless browsers, or extra pip packages.
    - Discovers movers dynamically across the ENTIRE equity market via Yahoo Finance public
      screeners (`day_gainers`, `day_losers`, `most_actives`, `growth_technology_stocks`) and
-     trending tickers (`v1/finance/trending/US`) instead of relying on a hardcoded 24-stock
-     watchlist (while optionally merging user-pinned `MARKET_TICKERS`, e.g. non-US symbols).
+     trending tickers (`v1/finance/trending/US` or `finance.yahoo.com/markets/stocks/...`)
+     instead of relying on a hardcoded 24-stock watchlist (while optionally merging user-pinned
+     `MARKET_TICKERS`, e.g. non-US symbols).
    - Pre-filters confirmed non-tech screener movers (restaurants, retail, banks, REITs, etc.)
      at discovery time and prioritizes confirmed tech/deep-tech equities ahead of unclassified
      trending symbols so the chart-check budget is never burned on non-tech noise.
@@ -28,12 +33,13 @@ and strictly external (zero circular leakage from upstream bot SQLite databases)
      residual z-score, aligns non-US symbols (`2330.TW`, `6857.T`, etc.) to the latest prior
      US benchmark close within 4 calendar days (no silent excess-return bypass across timezones),
      and normalizes intraday partial-day `rel_vol` against a U-curve session progress floor.
-   - Enriches confirmed movers via Yahoo Finance `v1/finance/search` (company metadata,
-     sector/industry, and live news headlines), dynamically filters to AI/semiconductor/
-     hardware/photonics/power/robotics/quantum/space/biotech equities, derives safe entity
-     aliases (never falling back to ambiguous/short ticker tokens like `ai`, `on`, `be`, or
-     `block`), and puts live headlines FIRST in `ExternalSignal.summary` so `summary[:220]` in
-     Output 1 `match_text()` clusters valuation shocks directly with HN, GitHub, and Techmeme.
+   - Enriches confirmed movers via Yahoo Finance `v1/finance/search` (or `finance.yahoo.com/quote/{sym}/`
+     SvelteKit HTML fallback) for company metadata, sector/industry, and live news headlines,
+     dynamically filters to AI/semiconductor/hardware/photonics/power/robotics/quantum/space/
+     biotech equities, derives safe entity aliases (never falling back to ambiguous/short ticker
+     tokens like `ai`, `on`, `be`, or `block`), and puts live headlines FIRST in
+     `ExternalSignal.summary` so `summary[:220]` in Output 1 `match_text()` clusters valuation
+     shocks directly with HN, GitHub, and Techmeme.
 2. Polymarket Tech/AI Odds-Shock Detector (`collect_polymarket_shocks`):
    - Queries Polymarket public Gamma `/events` endpoint (`https://gamma-api.polymarket.com/events`)
      using targeted tag-filtered lanes (`POLYMARKET_TAG_SLUGS`, default `tech,ai,science`) plus
@@ -63,9 +69,10 @@ import logging
 import math
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import numpy as np
 import requests
@@ -91,7 +98,7 @@ from src.trend_detector import _artifact_key
 
 log = logging.getLogger(__name__)
 
-# Browser-like UA & headers used on dedicated no-429-retry Yahoo Finance session to avoid instant bot blocks
+# Browser-like UA & headers used on dedicated no-429-retry Yahoo Finance session
 YAHOO_BROWSER_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -101,10 +108,22 @@ YAHOO_BROWSER_HEADERS: dict[str, str] = {
     "Accept-Language": "en-US,en;q=0.9",
     "Referer": "https://finance.yahoo.com/",
 }
+_YAHOO_HTML_HEADERS: dict[str, str] = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://finance.yahoo.com/",
+}
 _YAHOO_API_HOSTS: tuple[str, str] = (
     "https://query1.finance.yahoo.com",
     "https://query2.finance.yahoo.com",
 )
+_YAHOO_HTML_SCREENER_PAGES: tuple[tuple[str, str], ...] = (
+    ("day_gainers", "https://finance.yahoo.com/markets/stocks/gainers/"),
+    ("day_losers", "https://finance.yahoo.com/markets/stocks/losers/"),
+    ("most_actives", "https://finance.yahoo.com/markets/stocks/most-active/"),
+)
+_YAHOO_HTML_TRENDING_URL = "https://finance.yahoo.com/markets/stocks/trending/"
+_MAX_YAHOO_HTML_CHARS = 3_500_000
 
 # No hardcoded watchlist by default: market-wide dynamic discovery runs automatically.
 # Callers or users may still pass optional extra pinned tickers (e.g. non-US `2330.TW,6857.T`).
@@ -379,6 +398,71 @@ _VOLATILE_LABEL_PREFIX_RE = re.compile(
 )
 
 
+class _SvelteKitFetchedExtractor(HTMLParser):
+    """Zero-dependency stdlib parser for `<script type="application/json" data-sveltekit-fetched>` blocks."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._in_script = False
+        self._cur_url = ""
+        self._buf: list[str] = []
+        self.entries: list[tuple[str, Any]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "script":
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if "data-sveltekit-fetched" in attr_map:
+            self._in_script = True
+            self._cur_url = attr_map.get("data-url", "")
+            self._buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script and data:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._in_script:
+            self._in_script = False
+            raw = "".join(self._buf).strip()
+            self._buf = []
+            if not raw:
+                return
+            try:
+                outer = json.loads(raw)
+            except json.JSONDecodeError:
+                return
+            if not isinstance(outer, dict):
+                return
+            status = outer.get("status")
+            if status is not None:
+                try:
+                    if int(status) != 200:
+                        return
+                except (TypeError, ValueError):
+                    return
+            body = outer.get("body")
+            if isinstance(body, str):
+                try:
+                    body = json.loads(body)
+                except json.JSONDecodeError:
+                    return
+            if isinstance(body, (dict, list)):
+                self.entries.append((self._cur_url, body))
+
+
+def _extract_sveltekit_fetched_json(html_text: str) -> list[tuple[str, Any]]:
+    """Extract embedded `(data_url, decoded_json)` pairs from Yahoo Finance SvelteKit SSR HTML."""
+    if not html_text or "data-sveltekit-fetched" not in html_text:
+        return []
+    parser = _SvelteKitFetchedExtractor()
+    try:
+        parser.feed(html_text[:_MAX_YAHOO_HTML_CHARS])
+    except Exception:
+        pass
+    return parser.entries
+
+
 def _is_automated_ci_release_url(url: str) -> bool:
     """Return True for automated GitHub CI/nightly/rolling build tags (e.g. llama.cpp `b13663`)."""
     parsed = urlsplit((url or "").strip())
@@ -419,6 +503,32 @@ def _yahoo_get(
         return last_resp
     assert last_exc is not None
     raise last_exc
+
+
+def _yahoo_get_html(
+    session: requests.Session,
+    url: str,
+    params: dict[str, Any] | None = None,
+    timeout: int = 14,
+) -> tuple[str, int | None]:
+    """Fetch a `finance.yahoo.com` SSR HTML page without following redirects to `/lookup/`."""
+    try:
+        try:
+            resp = session.get(
+                url,
+                params=params,
+                headers=_YAHOO_HTML_HEADERS,
+                timeout=timeout,
+                allow_redirects=False,
+            )
+        except TypeError:
+            # Support minimal test stub sessions with `get(url, params=..., timeout=...)` signature
+            resp = session.get(url, params=params, timeout=timeout)
+        if resp.status_code != 200:
+            return "", resp.status_code
+        return str(resp.text or ""), 200
+    except Exception:
+        return "", None
 
 
 def _median(values: list[float]) -> float:
@@ -553,13 +663,7 @@ def _screener_tech_tier(
     industry: str,
     sources: set[str] | None = None,
 ) -> int:
-    """Classify a discovery candidate into priority tiers before spending `/v8/finance/chart` calls.
-
-    Returns:
-    - `2`: Confirmed direct tech/semiconductor/deep-tech equity (highest chart-check priority)
-    - `1`: Conditional-tech industry or unclassified metadata (e.g. `trending_us`; needs lookup)
-    - `0`: Confirmed non-tech sector/industry (dropped immediately without burning chart budget)
-    """
+    """Classify a discovery candidate into priority tiers before spending chart calls."""
     src_set = sources or set()
     if sym in TICKER_ENTITY_PROFILES or sym in _SEMI_BENCHMARK_KNOWN_TICKERS:
         return 2
@@ -615,11 +719,96 @@ def _is_tech_or_deeptech_equity(
     return bool(_TECH_DEEPTECH_TEXT_RE.search(combined_text))
 
 
+def _parse_yahoo_chart_payload(
+    raw_json: Any,
+) -> tuple[list[tuple[int, str, float, float]], dict[str, Any]]:
+    """Parse Yahoo Finance `/v8/finance/chart` JSON (from direct API or SvelteKit SSR HTML)."""
+    chart = raw_json.get("chart") if isinstance(raw_json, dict) else {}
+    results = chart.get("result") if isinstance(chart, dict) else None
+    if not results or not isinstance(results[0], dict):
+        return [], {}
+
+    res0 = results[0]
+    meta = res0.get("meta") if isinstance(res0.get("meta"), dict) else {}
+    timestamps = res0.get("timestamp") or []
+    quotes = ((res0.get("indicators") or {}).get("quote") or [{}])[0] or {}
+    closes_raw = quotes.get("close") or []
+    vols_raw = quotes.get("volume") or []
+    vols_padded = list(vols_raw) + [0.0] * max(0, len(timestamps) - len(vols_raw))
+
+    bars: list[tuple[int, str, float, float]] = []
+    for ts_v, c_v, v_v in zip(timestamps, closes_raw, vols_padded):
+        if ts_v is None or c_v is None:
+            continue
+        try:
+            c_f = float(c_v)
+            v_f = max(0.0, float(v_v or 0.0))
+            ts_i = int(ts_v)
+        except (TypeError, ValueError):
+            continue
+        if c_f > 0.0:
+            dt_str = datetime.fromtimestamp(ts_i, tz=timezone.utc).strftime("%Y-%m-%d")
+            bars.append((ts_i, dt_str, c_f, v_f))
+
+    return bars, meta
+
+
+def _fetch_yahoo_chart_bars_via_html(
+    session: requests.Session,
+    sym: str,
+    now_utc: datetime | None = None,
+) -> tuple[list[tuple[int, str, float, float]], dict[str, Any], int | None]:
+    """Scrape 1-month daily OHLCV bars from `finance.yahoo.com/quote/{sym}/history/` SvelteKit SSR HTML."""
+    now = now_utc or datetime.now(timezone.utc)
+    p2 = int(now.timestamp())
+    p1 = int((now - timedelta(days=35)).timestamp())
+    enc_sym = quote(sym, safe="")
+    url = f"https://finance.yahoo.com/quote/{enc_sym}/history/"
+    html_text, status = _yahoo_get_html(
+        session,
+        url,
+        params={"period1": p1, "period2": p2, "frequency": "1d"},
+        timeout=14,
+    )
+    if status != 200 or not html_text:
+        return [], {}, status
+
+    best_bars: list[tuple[int, str, float, float]] = []
+    best_meta: dict[str, Any] = {}
+    for data_url, body in _extract_sveltekit_fetched_json(html_text):
+        if not isinstance(body, dict) or "chart" not in body:
+            continue
+        bars, meta = _parse_yahoo_chart_payload(body)
+        meta_sym = str(meta.get("symbol") or "").strip().upper()
+        if meta_sym and meta_sym != sym.upper():
+            continue
+        if len(bars) > len(best_bars):
+            best_bars = bars
+            best_meta = meta
+        elif not best_meta and meta and f"/{sym.upper()}" in data_url.upper():
+            best_meta = meta
+
+    return best_bars, best_meta, 200
+
+
 def _fetch_yahoo_chart_bars(
     session: requests.Session,
     sym: str,
-) -> tuple[list[tuple[int, str, float, float]], dict[str, Any], int | None, str]:
-    """Fetch 1-month daily OHLCV bars from Yahoo Finance v8 chart JSON (with query1->query2 failover)."""
+    prefer_html: bool = False,
+    now_utc: datetime | None = None,
+) -> tuple[list[tuple[int, str, float, float]], dict[str, Any], int | None, str, bool]:
+    """Fetch 1-month daily OHLCV bars from Yahoo Finance JSON API with automatic SSR HTML fallback.
+
+    Returns `(bars, meta, http_status, error_msg, used_html)`.
+    """
+    if prefer_html:
+        h_bars, h_meta, h_code = _fetch_yahoo_chart_bars_via_html(session, sym, now_utc=now_utc)
+        if h_bars or h_meta:
+            return h_bars, h_meta, 200, "", True
+        if h_code in (403, 429):
+            return [], {}, h_code, redact_secrets(f"{sym} HTML HTTP {h_code}"), True
+        return [], {}, h_code, redact_secrets(f"{sym} HTML HTTP {h_code}" if h_code and h_code != 200 else ""), True
+
     try:
         resp = _yahoo_get(
             session,
@@ -627,40 +816,18 @@ def _fetch_yahoo_chart_bars(
             params={"range": "1mo", "interval": "1d"},
             timeout=10,
         )
-        if resp.status_code != 200:
-            return [], {}, resp.status_code, redact_secrets(f"{sym} HTTP {resp.status_code}")
+        if resp.status_code == 200:
+            bars, meta = _parse_yahoo_chart_payload(resp.json())
+            return bars, meta, 200, "", False
 
-        raw_json = resp.json()
-        chart = raw_json.get("chart") if isinstance(raw_json, dict) else {}
-        results = chart.get("result") if isinstance(chart, dict) else None
-        if not results or not isinstance(results[0], dict):
-            return [], {}, 200, ""
-
-        res0 = results[0]
-        meta = res0.get("meta") if isinstance(res0.get("meta"), dict) else {}
-        timestamps = res0.get("timestamp") or []
-        quotes = ((res0.get("indicators") or {}).get("quote") or [{}])[0] or {}
-        closes_raw = quotes.get("close") or []
-        vols_raw = quotes.get("volume") or []
-        vols_padded = list(vols_raw) + [0.0] * max(0, len(timestamps) - len(vols_raw))
-
-        bars: list[tuple[int, str, float, float]] = []
-        for ts_v, c_v, v_v in zip(timestamps, closes_raw, vols_padded):
-            if ts_v is None or c_v is None:
-                continue
-            try:
-                c_f = float(c_v)
-                v_f = max(0.0, float(v_v or 0.0))
-                ts_i = int(ts_v)
-            except (TypeError, ValueError):
-                continue
-            if c_f > 0.0:
-                dt_str = datetime.fromtimestamp(ts_i, tz=timezone.utc).strftime("%Y-%m-%d")
-                bars.append((ts_i, dt_str, c_f, v_f))
-
-        return bars, meta, 200, ""
+        err_msg = redact_secrets(f"{sym} HTTP {resp.status_code}")
+        if resp.status_code in (403, 429):
+            h_bars, h_meta, _h_code = _fetch_yahoo_chart_bars_via_html(session, sym, now_utc=now_utc)
+            if h_bars:
+                return h_bars, h_meta, 200, "", True
+        return [], {}, resp.status_code, err_msg, False
     except Exception as exc:
-        return [], {}, None, redact_secrets(repr(exc))
+        return [], {}, None, redact_secrets(repr(exc)), False
 
 
 def _bars_to_benchmark_series(
@@ -683,14 +850,7 @@ def _lookup_benchmark_return(
     bench_by_date: dict[str, tuple[int, float]],
     is_non_us: bool,
 ) -> float | None:
-    """Align a stock bar to its benchmark return without timezone look-ahead or silent bypass.
-
-    - US symbols (`not is_non_us`): exact trading-date match.
-    - Non-US symbols (`2330.TW`, `6857.T`, `ASML.AS`): uses same-day benchmark if its timestamp
-      occurred before or near the stock bar (`b_ts <= bar_ts + 7200`); otherwise falls back to
-      the most recent prior US benchmark trading session within 4 calendar days (handling
-      Asia-ahead-of-US sessions, weekends, and US holidays cleanly).
-    """
+    """Align a stock bar to its benchmark return without timezone look-ahead or silent bypass."""
     exact = bench_by_date.get(bar_date)
     if not is_non_us:
         return exact[1] if exact is not None else None
@@ -748,6 +908,192 @@ def _estimate_intraday_volume_fraction(
     return max(0.20, min(1.0, 0.12 + 0.88 * elapsed_frac))
 
 
+def _extract_raw_yahoo_num(val: Any) -> float | None:
+    """Extract numeric float from either a raw scalar or Yahoo's `{"raw": 123.4, "fmt": "..."}` dict."""
+    if isinstance(val, dict):
+        val = val.get("raw")
+    if val is None:
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _ingest_screener_quotes(
+    quotes: list[Any],
+    source_tag: str,
+    candidates: dict[str, dict[str, Any]],
+    min_market_cap: float,
+    min_pct_move: float,
+    max_bar_age_hours: float,
+    now_utc: datetime,
+) -> None:
+    """Filter and merge Yahoo screener quote dicts (both raw API and formatted SSR shapes)."""
+    for q in quotes:
+        if not isinstance(q, dict):
+            continue
+        qtype = str(q.get("quoteType") or "").strip().upper()
+        if qtype and qtype != "EQUITY":
+            continue
+        sym = _is_candidate_equity_symbol(q.get("symbol"))
+        if not sym:
+            continue
+
+        mcap_val = _extract_raw_yahoo_num(q.get("marketCap"))
+        if mcap_val is not None and mcap_val < float(min_market_cap):
+            continue
+
+        pct_val = _extract_raw_yahoo_num(q.get("regularMarketChangePercent"))
+        if pct_val is not None and abs(pct_val) < float(min_pct_move) * 0.85:
+            continue
+
+        mkt_time = _extract_raw_yahoo_num(q.get("regularMarketTime"))
+        if mkt_time is not None:
+            try:
+                bar_dt = datetime.fromtimestamp(int(mkt_time), tz=timezone.utc)
+                if (now_utc - bar_dt).total_seconds() / 3600.0 > float(max_bar_age_hours):
+                    continue
+            except (TypeError, ValueError, OSError):
+                pass
+
+        company = str(q.get("longName") or q.get("shortName") or "").strip()
+        sector = str(q.get("sectorDisp") or q.get("sector") or "").strip()
+        industry = str(q.get("industryDisp") or q.get("industry") or "").strip()
+
+        if _screener_tech_tier(sym, company, sector, industry, {source_tag}) == 0:
+            continue
+
+        rel_vol_est: float | None = None
+        reg_vol = _extract_raw_yahoo_num(q.get("regularMarketVolume")) or 0.0
+        avg_vol = (
+            _extract_raw_yahoo_num(q.get("averageDailyVolume3Month"))
+            or _extract_raw_yahoo_num(q.get("averageDailyVolume10Day"))
+            or 0.0
+        )
+        if reg_vol > 0.0 and avg_vol > 0.0:
+            rel_vol_est = reg_vol / avg_vol
+
+        rec = candidates.get(sym)
+        if rec is None:
+            candidates[sym] = {
+                "symbol": sym,
+                "company_name": company,
+                "sector": sector,
+                "industry": industry,
+                "market_cap": mcap_val,
+                "screener_pct": pct_val,
+                "screener_rel_vol": rel_vol_est,
+                "sources": {source_tag},
+                "pinned": False,
+            }
+        else:
+            rec["sources"].add(source_tag)
+            if company and not rec["company_name"]:
+                rec["company_name"] = company
+            if sector and not rec["sector"]:
+                rec["sector"] = sector
+            if industry and not rec["industry"]:
+                rec["industry"] = industry
+            if mcap_val is not None and rec["market_cap"] is None:
+                rec["market_cap"] = mcap_val
+            if pct_val is not None and (
+                rec["screener_pct"] is None or abs(pct_val) > abs(rec["screener_pct"])
+            ):
+                rec["screener_pct"] = pct_val
+            if rel_vol_est is not None and (
+                rec["screener_rel_vol"] is None or rel_vol_est > rec["screener_rel_vol"]
+            ):
+                rec["screener_rel_vol"] = rel_vol_est
+
+
+def _discover_yahoo_movers_via_html(
+    session: requests.Session,
+    include_trending: bool,
+    min_market_cap: float,
+    min_pct_move: float,
+    max_bar_age_hours: float,
+    now_utc: datetime,
+) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
+    """Scrape `finance.yahoo.com/markets/stocks/{gainers,losers,most-active,trending}/` SSR HTML."""
+    candidates: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    screener_ok_count = 0
+
+    for scr_id, page_url in _YAHOO_HTML_SCREENER_PAGES:
+        html_text, status = _yahoo_get_html(session, page_url, timeout=14)
+        if status != 200 or not html_text:
+            errors.append(redact_secrets(f"html screener {scr_id} HTTP {status}"))
+            continue
+        found_quotes = False
+        for data_url, body in _extract_sveltekit_fetched_json(html_text):
+            if not isinstance(body, dict):
+                continue
+            fin = body.get("finance") if isinstance(body.get("finance"), dict) else {}
+            res_list = fin.get("result") if isinstance(fin, dict) else None
+            if not res_list or not isinstance(res_list[0], dict):
+                continue
+            quotes = res_list[0].get("quotes")
+            if isinstance(quotes, list) and (
+                "screener" in data_url.lower() or "predefined" in data_url.lower() or len(quotes) >= 5
+            ):
+                found_quotes = True
+                _ingest_screener_quotes(
+                    quotes=quotes,
+                    source_tag=scr_id,
+                    candidates=candidates,
+                    min_market_cap=min_market_cap,
+                    min_pct_move=min_pct_move,
+                    max_bar_age_hours=max_bar_age_hours,
+                    now_utc=now_utc,
+                )
+        if found_quotes:
+            screener_ok_count += 1
+
+    if include_trending:
+        html_text, status = _yahoo_get_html(session, _YAHOO_HTML_TRENDING_URL, timeout=14)
+        if status == 200 and html_text:
+            added_trending = 0
+            for data_url, body in _extract_sveltekit_fetched_json(html_text):
+                if not isinstance(body, dict):
+                    continue
+                fin = body.get("finance") if isinstance(body.get("finance"), dict) else {}
+                res_list = fin.get("result") if isinstance(fin, dict) else None
+                if not res_list or not isinstance(res_list[0], dict):
+                    continue
+                quotes = res_list[0].get("quotes")
+                if not isinstance(quotes, list):
+                    continue
+                if "trending" in data_url.lower() or "screener" in data_url.lower():
+                    for q in quotes:
+                        if not isinstance(q, dict):
+                            continue
+                        sym = _is_candidate_equity_symbol(q.get("symbol"))
+                        if not sym:
+                            continue
+                        if sym not in candidates:
+                            candidates[sym] = {
+                                "symbol": sym,
+                                "company_name": str(q.get("longName") or q.get("shortName") or "").strip(),
+                                "sector": str(q.get("sectorDisp") or q.get("sector") or "").strip(),
+                                "industry": str(q.get("industryDisp") or q.get("industry") or "").strip(),
+                                "market_cap": _extract_raw_yahoo_num(q.get("marketCap")),
+                                "screener_pct": _extract_raw_yahoo_num(q.get("regularMarketChangePercent")),
+                                "screener_rel_vol": None,
+                                "sources": {"trending_us"},
+                                "pinned": False,
+                            }
+                        else:
+                            candidates[sym]["sources"].add("trending_us")
+                        added_trending += 1
+                        if added_trending >= 12:
+                            break
+                if added_trending >= 12:
+                    break
+
+    return candidates, errors, (screener_ok_count > 0)
+
+
 def discover_yahoo_market_movers(
     session: requests.Session,
     screener_ids: tuple[str, ...] = DEFAULT_YAHOO_SCREENERS,
@@ -755,57 +1101,28 @@ def discover_yahoo_market_movers(
     min_market_cap: float = 1_000_000_000.0,
     min_pct_move: float = 3.5,
     max_bar_age_hours: float = 36.0,
+    prefer_html: bool = False,
     now_utc: datetime | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[str], bool, bool]:
-    """Discover equity valuation movers market-wide via Yahoo Finance screeners + trending US."""
+    """Discover equity valuation movers market-wide via Yahoo Finance screeners + trending US
+    (with automatic SSR HTML fallback when JSON API hosts are rate-limited)."""
     now = now_utc or datetime.now(timezone.utc)
+    if prefer_html:
+        html_cands, html_errs, html_ok = _discover_yahoo_movers_via_html(
+            session=session,
+            include_trending=include_trending,
+            min_market_cap=min_market_cap,
+            min_pct_move=min_pct_move,
+            max_bar_age_hours=max_bar_age_hours,
+            now_utc=now,
+        )
+        return html_cands, html_errs, False, html_ok
+
     candidates: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     rate_limited = False
     screener_auth_blocked = False
     screener_ok_count = 0
-
-    def _merge_candidate(
-        sym: str,
-        source_tag: str,
-        company_name: str = "",
-        sector: str = "",
-        industry: str = "",
-        market_cap: float | None = None,
-        screener_pct: float | None = None,
-        screener_rel_vol: float | None = None,
-    ) -> None:
-        rec = candidates.get(sym)
-        if rec is None:
-            candidates[sym] = {
-                "symbol": sym,
-                "company_name": company_name,
-                "sector": sector,
-                "industry": industry,
-                "market_cap": market_cap,
-                "screener_pct": screener_pct,
-                "screener_rel_vol": screener_rel_vol,
-                "sources": {source_tag},
-                "pinned": False,
-            }
-            return
-        rec["sources"].add(source_tag)
-        if company_name and not rec["company_name"]:
-            rec["company_name"] = company_name
-        if sector and not rec["sector"]:
-            rec["sector"] = sector
-        if industry and not rec["industry"]:
-            rec["industry"] = industry
-        if market_cap is not None and rec["market_cap"] is None:
-            rec["market_cap"] = market_cap
-        if screener_pct is not None and (
-            rec["screener_pct"] is None or abs(screener_pct) > abs(rec["screener_pct"])
-        ):
-            rec["screener_pct"] = screener_pct
-        if screener_rel_vol is not None and (
-            rec["screener_rel_vol"] is None or screener_rel_vol > rec["screener_rel_vol"]
-        ):
-            rec["screener_rel_vol"] = screener_rel_vol
 
     for scr_id in screener_ids:
         if rate_limited or screener_auth_blocked:
@@ -847,73 +1164,15 @@ def discover_yahoo_market_movers(
 
             screener_ok_count += 1
             quotes = res_list[0].get("quotes") or []
-            for q in quotes:
-                if not isinstance(q, dict):
-                    continue
-                qtype = str(q.get("quoteType") or "").strip().upper()
-                if qtype and qtype != "EQUITY":
-                    continue
-                sym = _is_candidate_equity_symbol(q.get("symbol"))
-                if not sym:
-                    continue
-
-                mcap_val: float | None = None
-                if q.get("marketCap") is not None:
-                    try:
-                        mcap_val = float(q["marketCap"])
-                    except (TypeError, ValueError):
-                        mcap_val = None
-                    if mcap_val is not None and mcap_val < float(min_market_cap):
-                        continue
-
-                pct_val: float | None = None
-                if q.get("regularMarketChangePercent") is not None:
-                    try:
-                        pct_val = float(q["regularMarketChangePercent"])
-                    except (TypeError, ValueError):
-                        pct_val = None
-                    if pct_val is not None and abs(pct_val) < float(min_pct_move) * 0.85:
-                        continue
-
-                mkt_time = q.get("regularMarketTime")
-                if mkt_time is not None:
-                    try:
-                        bar_dt = datetime.fromtimestamp(int(mkt_time), tz=timezone.utc)
-                        if (now - bar_dt).total_seconds() / 3600.0 > float(max_bar_age_hours):
-                            continue
-                    except (TypeError, ValueError, OSError):
-                        pass
-
-                company = str(q.get("longName") or q.get("shortName") or "").strip()
-                sector = str(q.get("sectorDisp") or q.get("sector") or "").strip()
-                industry = str(q.get("industryDisp") or q.get("industry") or "").strip()
-
-                if _screener_tech_tier(sym, company, sector, industry, {scr_id}) == 0:
-                    continue
-
-                rel_vol_est: float | None = None
-                try:
-                    reg_vol = float(q.get("regularMarketVolume") or 0.0)
-                    avg_vol = float(
-                        q.get("averageDailyVolume3Month")
-                        or q.get("averageDailyVolume10Day")
-                        or 0.0
-                    )
-                    if reg_vol > 0.0 and avg_vol > 0.0:
-                        rel_vol_est = reg_vol / avg_vol
-                except (TypeError, ValueError):
-                    rel_vol_est = None
-
-                _merge_candidate(
-                    sym=sym,
-                    source_tag=scr_id,
-                    company_name=company,
-                    sector=sector,
-                    industry=industry,
-                    market_cap=mcap_val,
-                    screener_pct=pct_val,
-                    screener_rel_vol=rel_vol_est,
-                )
+            _ingest_screener_quotes(
+                quotes=quotes,
+                source_tag=scr_id,
+                candidates=candidates,
+                min_market_cap=min_market_cap,
+                min_pct_move=min_pct_move,
+                max_bar_age_hours=max_bar_age_hours,
+                now_utc=now,
+            )
         except Exception as exc:
             safe_exc = redact_secrets(repr(exc))
             log.warning("Yahoo screener %s exception: %s", scr_id, safe_exc)
@@ -942,7 +1201,20 @@ def discover_yahoo_market_movers(
                         sym = _is_candidate_equity_symbol(q.get("symbol"))
                         if not sym:
                             continue
-                        _merge_candidate(sym=sym, source_tag="trending_us")
+                        if sym not in candidates:
+                            candidates[sym] = {
+                                "symbol": sym,
+                                "company_name": "",
+                                "sector": "",
+                                "industry": "",
+                                "market_cap": None,
+                                "screener_pct": None,
+                                "screener_rel_vol": None,
+                                "sources": {"trending_us"},
+                                "pinned": False,
+                            }
+                        else:
+                            candidates[sym]["sources"].add("trending_us")
                         added_trending += 1
                         if added_trending >= 12:
                             break
@@ -953,15 +1225,137 @@ def discover_yahoo_market_movers(
             log.warning("Yahoo trending/US exception: %s", safe_exc)
             errors.append(safe_exc)
 
+    # Automatic SSR HTML fallback if JSON screeners hit HTTP 401/403/429
+    if screener_ok_count == 0 and (rate_limited or screener_auth_blocked):
+        html_cands, _html_errs, html_ok = _discover_yahoo_movers_via_html(
+            session=session,
+            include_trending=include_trending,
+            min_market_cap=min_market_cap,
+            min_pct_move=min_pct_move,
+            max_bar_age_hours=max_bar_age_hours,
+            now_utc=now,
+        )
+        if html_ok:
+            for sym, rec in html_cands.items():
+                if sym not in candidates:
+                    candidates[sym] = rec
+                else:
+                    candidates[sym]["sources"].update(rec["sources"])
+            return candidates, [], False, True
+
     return candidates, errors, rate_limited, (screener_ok_count > 0)
+
+
+def _enrich_ticker_via_yahoo_html(
+    session: requests.Session,
+    sym: str,
+    now_utc: datetime,
+) -> tuple[dict[str, Any], list[str], bool]:
+    """Scrape company metadata (`sector`, `industry`, `longName`) and live headlines from Yahoo quote HTML."""
+    enc_sym = quote(sym, safe="")
+    html_text, status = _yahoo_get_html(session, f"https://finance.yahoo.com/quote/{enc_sym}/", timeout=14)
+    if status in (403, 429):
+        return {}, [], True
+    if status != 200 or not html_text:
+        return {}, [], False
+
+    meta: dict[str, Any] = {}
+    news_titles: list[str] = []
+    seen_t: set[str] = set()
+
+    def _add_title(raw_title: Any, pub_raw: Any = None) -> None:
+        title = " ".join(str(raw_title or "").split()).strip()
+        if not title or len(title) < 12 or title.lower() in seen_t:
+            return
+        if pub_raw is not None:
+            try:
+                if isinstance(pub_raw, (int, float)):
+                    pub_dt = datetime.fromtimestamp(int(pub_raw), tz=timezone.utc)
+                else:
+                    pub_dt = datetime.fromisoformat(str(pub_raw).replace("Z", "+00:00"))
+                    if pub_dt.tzinfo is None:
+                        pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+                if (now_utc - pub_dt).total_seconds() / 3600.0 > 72.0:
+                    return
+            except Exception:
+                pass
+        seen_t.add(title.lower())
+        news_titles.append(title[:160])
+
+    for _data_url, body in _extract_sveltekit_fetched_json(html_text):
+        if not isinstance(body, dict):
+            continue
+        qs = body.get("quoteSummary")
+        if isinstance(qs, dict):
+            res_list = qs.get("result") or []
+            if res_list and isinstance(res_list[0], dict):
+                r0 = res_list[0]
+                prof = r0.get("assetProfile") or r0.get("summaryProfile") or {}
+                price = r0.get("price") or {}
+                qtype_mod = r0.get("quoteType") or {}
+                if isinstance(prof, dict):
+                    sec = str(prof.get("sectorDisp") or prof.get("sector") or "").strip()
+                    ind = str(prof.get("industryDisp") or prof.get("industry") or "").strip()
+                    if sec and not meta.get("sector"):
+                        meta["sector"] = sec
+                    if ind and not meta.get("industry"):
+                        meta["industry"] = ind
+                if isinstance(price, dict):
+                    cname = str(price.get("longName") or price.get("shortName") or "").strip()
+                    if cname and not meta.get("company_name"):
+                        meta["company_name"] = cname
+                    qt = str(price.get("quoteType") or "").strip().upper()
+                    if qt and not meta.get("quote_type"):
+                        meta["quote_type"] = qt
+                if isinstance(qtype_mod, dict):
+                    cname = str(qtype_mod.get("longName") or qtype_mod.get("shortName") or "").strip()
+                    if cname and not meta.get("company_name"):
+                        meta["company_name"] = cname
+                    qt = str(qtype_mod.get("quoteType") or "").strip().upper()
+                    if qt and not meta.get("quote_type"):
+                        meta["quote_type"] = qt
+        qt_top = body.get("quoteType")
+        if isinstance(qt_top, dict):
+            res_list = qt_top.get("result") or []
+            if res_list and isinstance(res_list[0], dict):
+                r0 = res_list[0]
+                cname = str(r0.get("longName") or r0.get("shortName") or "").strip()
+                if cname and not meta.get("company_name"):
+                    meta["company_name"] = cname
+                qt = str(r0.get("quoteType") or "").strip().upper()
+                if qt and not meta.get("quote_type"):
+                    meta["quote_type"] = qt
+        data_obj = body.get("data")
+        if isinstance(data_obj, dict):
+            for stream_key in ("tickerStream", "main", "newsStream"):
+                st_obj = data_obj.get(stream_key)
+                if isinstance(st_obj, dict):
+                    for item in st_obj.get("stream") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        content = item.get("content") if isinstance(item.get("content"), dict) else item
+                        _add_title(content.get("title"), content.get("pubDate") or content.get("providerPublishTime"))
+                        if len(news_titles) >= 4:
+                            break
+        if isinstance(body.get("news"), list):
+            for art in body["news"]:
+                if isinstance(art, dict):
+                    _add_title(art.get("title"), art.get("providerPublishTime") or art.get("pubDate"))
+                    if len(news_titles) >= 4:
+                        break
+
+    return meta, news_titles[:4], False
 
 
 def _enrich_ticker_via_yahoo_search(
     session: requests.Session,
     sym: str,
     now_utc: datetime,
+    prefer_html: bool = False,
 ) -> tuple[dict[str, Any], list[str], bool]:
     """Fetch canonical company metadata (`sector`, `industry`, `longname`) and live news headlines."""
+    if prefer_html:
+        return _enrich_ticker_via_yahoo_html(session, sym, now_utc)
     try:
         resp = _yahoo_get(
             session,
@@ -970,7 +1364,7 @@ def _enrich_ticker_via_yahoo_search(
             timeout=10,
         )
         if resp.status_code in (403, 429):
-            return {}, [], True
+            return _enrich_ticker_via_yahoo_html(session, sym, now_utc)
         if resp.status_code != 200:
             return {}, [], False
 
@@ -1026,14 +1420,7 @@ def _compute_anomaly_stats(
     intraday_vol_frac: float = 1.0,
     is_non_us: bool = False,
 ) -> tuple[float, float | None, float | None, float, float, float]:
-    """Compute `(pct_change, bench_pct, excess_pct, return_z, rel_vol, beta)` strictly excluding latest bar.
-
-    - Estimates Empirical-Bayes shrunk OLS beta (`beta` shrunk toward 1.0 with prior weight k=5,
-      clamped to `[0.3, 2.5]`) over trailing aligned `(r_stock, r_bench)` bars.
-    - Computes true beta-adjusted idiosyncratic residuals `r_stock - beta * r_bench` so high-beta
-      stocks (`OKLO`, `IONQ`, `NVDA`) don't false-trigger on routine 2x sector macro swings.
-    - Supports non-US timezone alignment (e.g., Asia close vs. prior US benchmark close).
-    """
+    """Compute `(pct_change, bench_pct, excess_pct, return_z, rel_vol, beta)` strictly excluding latest bar."""
     latest_ts = bars[-1][0]
     latest_date = bars[-1][1]
     last_close = bars[-1][2]
@@ -1270,13 +1657,19 @@ def collect_market_ticker_anomalies(
 
     errors: list[str] = []
     rate_limited = False
+    use_html_mode = False
 
     # Stage 1: Fetch sector benchmarks (`QQQ` first, then `SMH`) BEFORE running US screeners.
-    # On weekends/US holidays, stale `QQQ` short-circuits in 1 HTTP call instead of burning 5+ screener calls.
+    # If `query1`/`query2` return 403/429 (e.g. datacenter IP), `_fetch_yahoo_chart_bars`
+    # automatically fails over to `finance.yahoo.com` SvelteKit SSR HTML and sets `use_html_mode=True`.
     bench_series_map: dict[str, list[tuple[int, str, float]]] = {}
     broad_stale = False
     if eff_broad_bench:
-        b_bars, _b_meta, b_code, b_err = _fetch_yahoo_chart_bars(session, eff_broad_bench)
+        b_bars, _b_meta, b_code, b_err, b_html = _fetch_yahoo_chart_bars(
+            session, eff_broad_bench, prefer_html=use_html_mode, now_utc=now
+        )
+        if b_html:
+            use_html_mode = True
         if b_code in (403, 429):
             rate_limited = True
             errors.append(b_err)
@@ -1292,16 +1685,21 @@ def collect_market_ticker_anomalies(
                 broad_stale = True
 
     if broad_stale and not non_us_pinned:
+        mode_note = ", mode=html" if use_html_mode else ""
         return [], [], CollectorStatus(
             "market_anomaly",
             True,
             "ok",
             0,
-            "discovered=0, market_closed_stale_benchmark",
+            f"discovered=0, market_closed_stale_benchmark{mode_note}",
         )
 
     if not rate_limited and eff_semi_bench and eff_semi_bench not in bench_series_map:
-        s_bars, _s_meta, s_code, s_err = _fetch_yahoo_chart_bars(session, eff_semi_bench)
+        s_bars, _s_meta, s_code, s_err, s_html = _fetch_yahoo_chart_bars(
+            session, eff_semi_bench, prefer_html=use_html_mode, now_utc=now
+        )
+        if s_html:
+            use_html_mode = True
         if s_code in (403, 429):
             rate_limited = True
             errors.append(s_err)
@@ -1321,6 +1719,7 @@ def collect_market_ticker_anomalies(
             min_market_cap=eff_min_mcap,
             min_pct_move=min_pct_move,
             max_bar_age_hours=max_bar_age_hours,
+            prefer_html=use_html_mode,
             now_utc=now,
         )
         errors.extend(disc_errors)
@@ -1370,10 +1769,17 @@ def collect_market_ticker_anomalies(
     if not candidates:
         if rate_limited or (errors and not screeners_ok):
             return [], [], CollectorStatus("market_anomaly", True, "error", 0, "; ".join(errors[:2]))
-        detail = "discovered=0, shocks=0" if not errors else f"discovered=0, shocks=0 ({'; '.join(errors[:1])})"
+        mode_note = ", mode=html" if use_html_mode else ""
+        detail = (
+            f"discovered=0, shocks=0{mode_note}"
+            if not errors
+            else f"discovered=0, shocks=0{mode_note} ({'; '.join(errors[:1])})"
+        )
         return [], [], CollectorStatus("market_anomaly", True, "ok", 0, detail)
 
-    ordered_cands = _select_candidate_batch(candidates, max_checks=eff_max_checks)
+    # Cap HTML-mode chart page fetches at <=12 per cycle to stay fast & light on 1 GB RAM VPS
+    batch_limit = min(eff_max_checks, 12) if use_html_mode else eff_max_checks
+    ordered_cands = _select_candidate_batch(candidates, max_checks=batch_limit)
 
     signals: list[ExternalSignal] = []
     catalysts: list[MarketCatalyst] = []
@@ -1386,7 +1792,11 @@ def collect_market_ticker_anomalies(
             break
         sym = cand["symbol"]
         is_non_us = "." in sym
-        bars, chart_meta, status_code, err_msg = _fetch_yahoo_chart_bars(session, sym)
+        bars, chart_meta, status_code, err_msg, used_h = _fetch_yahoo_chart_bars(
+            session, sym, prefer_html=use_html_mode, now_utc=now
+        )
+        if used_h:
+            use_html_mode = True
         if status_code in (403, 429):
             log.warning("Market anomaly collector rate-limited: %s", err_msg)
             errors.append(err_msg)
@@ -1461,7 +1871,9 @@ def collect_market_ticker_anomalies(
         news_titles: list[str] = []
 
         if not search_rate_limited:
-            q_meta, news_titles, s_rl = _enrich_ticker_via_yahoo_search(session, sym, now)
+            q_meta, news_titles, s_rl = _enrich_ticker_via_yahoo_search(
+                session, sym, now, prefer_html=use_html_mode
+            )
             if s_rl:
                 search_rate_limited = True
             else:
@@ -1606,7 +2018,8 @@ def collect_market_ticker_anomalies(
     signals = [p[1] for p in paired]
 
     status = "ok" if checked > 0 or not errors else "error"
-    base_detail = f"discovered={discovered_count}, checked={checked}, shocks={len(catalysts)}"
+    mode_note = ", mode=html" if use_html_mode else ""
+    base_detail = f"discovered={discovered_count}, checked={checked}, shocks={len(catalysts)}{mode_note}"
     detail = base_detail if not errors else f"{base_detail} ({'; '.join(errors[:2])})"
     return signals, catalysts, CollectorStatus("market_anomaly", True, status, len(signals), detail)
 
@@ -2252,8 +2665,6 @@ def retrieve_catalyst_db_context(
         sim_mat = sparse_cosine_similarity_matrix(sp_all[: len(cat_texts)], sp_all[len(cat_texts) :])
 
     raw_candidates: list[tuple[float, MarketCatalyst, BotDBItem, float, list[str], float]] = []
-    # Stricter zero-entity semantic floor (0.78 dense) prevents unrelated AI/LLM papers from matching
-    # Polymarket shocks purely via anisotropic embedding background similarity.
     sem_only_floor = 0.78 if is_dense else 0.38
 
     for c_idx, cat in enumerate(catalysts):
