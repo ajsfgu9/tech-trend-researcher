@@ -1,8 +1,8 @@
-"""Real similarity engine: OpenRouter Embeddings API (cached in SQLite) + sparse corpus TF-IDF.
+"""Real similarity engine: OpenRouter Embeddings API (cached in SQLite) + corpus IDF helpers.
 
-Never masquerades character n-gram heuristics as dense neural embeddings:
-every similarity computation explicitly declares whether it used a dense
-OpenRouter embedding model (default `qwen/qwen3-embedding-8b`) or `tfidf_bm25`.
+Never masquerades character n-gram heuristics or TF-IDF vectors as dense neural embeddings:
+every similarity computation uses a dense OpenRouter embedding model (default
+`qwen/qwen3-embedding-8b`) or explicitly reports `unavailable` with a warning.
 """
 
 from __future__ import annotations
@@ -62,19 +62,18 @@ def tokenize_technical(text: str) -> list[str]:
     return cleaned
 
 
-def compute_tfidf_sparse(
+def compute_corpus_idf(
     texts: list[str],
-) -> tuple[list[dict[str, float]], dict[str, float], list[set[str]]]:
-    """Build L2-normalized sparse corpus TF-IDF vectors (`dict[token, weight]`) and IDF dict.
+) -> tuple[dict[str, float], list[set[str]]]:
+    """Compute smoothed corpus IDF weights and per-document technical token sets.
 
-    Avoids allocating a dense `(n_docs, vocab_size)` float32 NumPy array, which can exceed
-    250-350 MB on multi-thousand-item DB corpora and trigger OOM kills on 1 GB droplets.
+    Used strictly for specific-term lexical overlap weighting (Track 2A residual bonus
+    and drift guard) and cluster `top_terms` tie-breaking — never as a TF-IDF vector fallback.
     """
-    docs_tokens = [tokenize_technical(t) for t in texts]
-    token_sets = [set(toks) for toks in docs_tokens]
-    n_docs = len(docs_tokens)
+    token_sets = [set(tokenize_technical(t)) for t in texts]
+    n_docs = len(token_sets)
     if n_docs == 0:
-        return [], {}, []
+        return {}, []
 
     df: Counter[str] = Counter()
     for tset in token_sets:
@@ -85,92 +84,7 @@ def compute_tfidf_sparse(
         tok: math.log((n_docs + 1.0) / (count + 1.0)) + 1.0
         for tok, count in df.items()
     }
-
-    sparse_vecs: list[dict[str, float]] = []
-    for toks in docs_tokens:
-        if not toks:
-            sparse_vecs.append({})
-            continue
-        tf = Counter(toks)
-        weights = {tok: (1.0 + math.log(cnt)) * idf[tok] for tok, cnt in tf.items()}
-        norm = math.sqrt(sum(w * w for w in weights.values()))
-        if norm > 0.0:
-            inv_norm = 1.0 / norm
-            sparse_vecs.append({tok: w * inv_norm for tok, w in weights.items()})
-        else:
-            sparse_vecs.append({})
-
-    return sparse_vecs, idf, token_sets
-
-
-def sparse_cosine_similarity_matrix(
-    rows_a: list[dict[str, float]],
-    rows_b: list[dict[str, float]],
-) -> np.ndarray:
-    """Compute exact cosine similarity matrix between two lists of L2-normalized sparse vectors."""
-    n_a = len(rows_a)
-    n_b = len(rows_b)
-    sim = np.zeros((n_a, n_b), dtype=np.float32)
-    if n_a == 0 or n_b == 0:
-        return sim
-
-    postings: dict[str, list[tuple[int, float]]] = {}
-    for j, vec_b in enumerate(rows_b):
-        for tok, w_b in vec_b.items():
-            postings.setdefault(tok, []).append((j, w_b))
-
-    for i, vec_a in enumerate(rows_a):
-        if not vec_a:
-            continue
-        acc: dict[int, float] = {}
-        for tok, w_a in vec_a.items():
-            plist = postings.get(tok)
-            if not plist:
-                continue
-            for j, w_b in plist:
-                acc[j] = acc.get(j, 0.0) + w_a * w_b
-        for j, val in acc.items():
-            if val > 1.0:
-                sim[i, j] = 1.0
-            elif val > 0.0:
-                sim[i, j] = val
-
-    return sim
-
-
-def compute_tfidf_matrix(texts: list[str]) -> tuple[np.ndarray, dict[str, float], list[set[str]]]:
-    """Build real L2-normalized dense corpus TF-IDF vectors and IDF dictionary."""
-    docs_tokens = [tokenize_technical(t) for t in texts]
-    token_sets = [set(toks) for toks in docs_tokens]
-    n_docs = len(docs_tokens)
-    if n_docs == 0:
-        return np.zeros((0, 0), dtype=np.float32), {}, []
-
-    df: Counter[str] = Counter()
-    for tset in token_sets:
-        for tok in tset:
-            df[tok] += 1
-
-    vocab = sorted(df.keys())
-    vocab_idx = {tok: idx for idx, tok in enumerate(vocab)}
-    idf: dict[str, float] = {
-        tok: math.log((n_docs + 1.0) / (count + 1.0)) + 1.0
-        for tok, count in df.items()
-    }
-
-    mat = np.zeros((n_docs, len(vocab)), dtype=np.float32)
-    for row_i, toks in enumerate(docs_tokens):
-        if not toks:
-            continue
-        tf = Counter(toks)
-        for tok, cnt in tf.items():
-            col_j = vocab_idx[tok]
-            mat[row_i, col_j] = (1.0 + math.log(cnt)) * idf[tok]
-        norm = float(np.linalg.norm(mat[row_i]))
-        if norm > 0.0:
-            mat[row_i] /= norm
-
-    return mat, idf, token_sets
+    return idf, token_sets
 
 
 def weighted_lexical_overlap(
@@ -207,13 +121,13 @@ def _l2_normalize_vector(values: list[float]) -> list[float]:
 
 
 class EmbeddingEngine:
-    """Computes real dense embeddings via OpenRouter (cached in SQLite) with sparse TF-IDF fallback.
+    """Computes real dense embeddings via OpenRouter (cached in SQLite) with no TF-IDF fallback.
 
     Guarantees single-provider vector-space consistency (no cross-provider cosine drift):
     - Uses OpenRouter (`POST https://openrouter.ai/api/v1/embeddings`, default
       `qwen/qwen3-embedding-8b` at `1536` Matryoshka dimensions) with SQLite caching.
-    - Trips an HTTP 401/402/403 circuit breaker on auth/billing errors and transparently
-      falls back to sparse corpus TF-IDF when disabled or unavailable.
+    - Trips an HTTP 401/402/403 circuit breaker on auth/billing errors and logs a warning
+      returning `(None, "unavailable")` when disabled or unavailable.
     """
 
     def __init__(
@@ -338,7 +252,7 @@ class EmbeddingEngine:
     def active_label(self) -> str:
         chain = self.provider_chain()
         if not chain:
-            return "tfidf_bm25 (embeddings disabled)"
+            return "none (embeddings disabled)"
         base = f"OpenRouter ({self.openrouter_model})"
         if not self._has_api_key("openrouter"):
             return f"{base} [no key]"
@@ -464,16 +378,25 @@ class EmbeddingEngine:
         return matrix, model_id
 
     def embed_texts(self, texts: list[str]) -> tuple[np.ndarray | None, str]:
-        """Return (L2-normalized embedding matrix, backend_name) or (None, 'tfidf_bm25')."""
-        if not texts or not self._enable_flag:
-            return None, "tfidf_bm25"
+        """Return (L2-normalized embedding matrix, backend_name) or (None, 'unavailable')."""
+        if not texts:
+            return None, "unavailable"
+
+        if not self._enable_flag:
+            log.warning(
+                "Dense semantic embeddings are disabled; skipping embedding request (no TF-IDF fallback)."
+            )
+            return None, "unavailable"
 
         if not self.available_providers():
-            return None, "tfidf_bm25"
+            log.warning(
+                "No dense embedding provider available; skipping embedding request (no TF-IDF fallback)."
+            )
+            return None, "unavailable"
 
         matrix, model_id = self._embed_with_openrouter(texts)
         if matrix is not None:
             return matrix, model_id
 
-        log.warning("OpenRouter embeddings failed; falling back to sparse TF-IDF.")
-        return None, "tfidf_bm25"
+        log.warning("OpenRouter embeddings failed; dense similarity unavailable (no TF-IDF fallback).")
+        return None, "unavailable"

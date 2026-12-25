@@ -7,8 +7,8 @@ technological development within 48h — even BEFORE Hacker News, GitHub, or Tec
 Architectural guarantees:
 - Strictly isolated from Output 1 (`external_trends`) and Track 2A: NEVER mixes DB items
   into external trend discovery (preserving zero circular leakage).
-- Reuses `EmbeddingEngine` (100% SQLite cache hits after Track 2A -> zero extra embedding cost)
-  with transparent sparse TF-IDF fallback.
+- Reuses `EmbeddingEngine` (100% SQLite cache hits after Track 2A -> zero extra embedding cost);
+  logs a warning and skips convergence clustering if dense embeddings are unavailable (no TF-IDF fallback).
 - Enforces strict fail-closed freshness (`resolve_item_freshness_utc`) and excludes automated
   GitHub CI/nightly/RC tags (sharing `_AUTO_RELEASE_TAG_RE` from `external_collectors`).
 - Collapses exact artifact variants (`/abs/` vs `/pdf/`, `http`/`www`, `/index.html`) and
@@ -35,8 +35,7 @@ from src.external_collectors import _AUTO_RELEASE_TAG_RE, canonicalize_url
 from src.models import BotDBItem, ExternalTrendCluster, SpecialistConvergenceCluster
 from src.similarity import (
     EmbeddingEngine,
-    compute_tfidf_sparse,
-    sparse_cosine_similarity_matrix,
+    compute_corpus_idf,
     tokenize_technical,
 )
 from src.state_store import StateStore
@@ -96,7 +95,6 @@ def detect_specialist_convergence(
     min_relevance: float = 7.5,
     min_independent_publishers: int = 2,
     dense_threshold: float = 0.74,
-    sparse_threshold: float = 0.32,
     max_clusters: int = 5,
     cooldown_hours: int = 48,
     now_utc: datetime | None = None,
@@ -154,28 +152,30 @@ def detect_specialist_convergence(
     ages = [t[2] for t in fresh_entries]
     texts = [it.match_text() for it in items]
 
-    # 2. Compute pairwise similarity matrix (reusing cached OpenRouter embeddings when enabled)
-    tfidf_sparse, idf, _ = compute_tfidf_sparse(texts)
+    # 2. Compute pairwise dense similarity matrix (reusing cached OpenRouter embeddings)
+    idf, _ = compute_corpus_idf(texts)
     dense_mat: np.ndarray | None = None
     dense_backend = ""
-    if embedding_engine is not None and getattr(embedding_engine, "enabled", False):
+    if embedding_engine is not None and getattr(embedding_engine, "enabled", True):
         dm, dbk = embedding_engine.embed_texts(texts)
         if dm is not None and dm.ndim == 2 and dm.shape[0] == len(items) and dm.shape[1] > 0:
             dense_mat = dm
             dense_backend = dbk
 
-    is_dense = dense_mat is not None
-    if is_dense and dense_mat is not None:
-        raw_sim = np.clip(dense_mat @ dense_mat.T, 0.0, 1.0)
-        eff_thresh = float(dense_threshold)
-    else:
-        raw_sim = sparse_cosine_similarity_matrix(tfidf_sparse, tfidf_sparse)
-        eff_thresh = float(sparse_threshold)
+    if dense_mat is None:
+        log.warning(
+            "Track 2C specialist convergence dense embeddings unavailable; skipping convergence "
+            "clustering (no TF-IDF fallback)."
+        )
+        return []
+
+    raw_sim = np.clip(dense_mat @ dense_mat.T, 0.0, 1.0)
+    eff_thresh = float(dense_threshold)
 
     # Order-independent UPGMA clustering
     cluster_indices = _agglomerative_average_linkage(raw_sim, eff_thresh)
 
-    # Prepare Output 1 external trend comparison (exact artifact keys + semantic cosine)
+    # Prepare Output 1 external trend comparison (exact artifact keys + dense cosine)
     ext_list = external_trends or []
     ext_artifact_to_label: dict[str, str] = {}
     for ext_t in ext_list:
@@ -185,28 +185,25 @@ def detect_specialist_convergence(
                 ext_artifact_to_label[ek] = ext_t.label[:90]
 
     ext_dense: np.ndarray | None = None
-    ext_sparse: list[dict[str, float]] = []
     if ext_list:
-        if (
-            is_dense
-            and dense_mat is not None
-            and all(bool(t.centroid_embedding) and t.centroid_backend == dense_backend for t in ext_list)
-        ):
+        if all(bool(t.centroid_embedding) and t.centroid_backend == dense_backend for t in ext_list):
             cand_ext = np.asarray([t.centroid_embedding for t in ext_list], dtype=np.float32)
             if cand_ext.ndim == 2 and cand_ext.shape[1] == dense_mat.shape[1]:
                 ext_dense = cand_ext
-        if ext_dense is None:
+        if ext_dense is None and embedding_engine is not None and getattr(embedding_engine, "enabled", True):
             ext_texts = [t.match_text() for t in ext_list]
-            all_sp, _, _ = compute_tfidf_sparse(texts + ext_texts)
-            ext_sparse = all_sp[len(texts) :]
-            tfidf_for_ext = all_sp[: len(texts)]
-        else:
-            tfidf_for_ext = tfidf_sparse
-    else:
-        tfidf_for_ext = tfidf_sparse
+            ext_try, ext_bk = embedding_engine.embed_texts(ext_texts)
+            if (
+                ext_try is not None
+                and ext_try.ndim == 2
+                and ext_bk == dense_backend
+                and ext_try.shape[0] == len(ext_list)
+                and ext_try.shape[1] == dense_mat.shape[1]
+            ):
+                ext_dense = ext_try
 
-    ext_sat_thresh = 0.78 if (is_dense and ext_dense is not None) else 0.45
-    near_dup_thresh = 0.94 if is_dense else 0.86
+    ext_sat_thresh = 0.78
+    near_dup_thresh = 0.94
 
     clusters: list[tuple[str, SpecialistConvergenceCluster]] = []
     for members in cluster_indices:
@@ -254,7 +251,7 @@ def detect_specialist_convergence(
         avg_rel = sum(it.relevance_score for it in cluster_items) / len(cluster_items)
         newest_age = min(cluster_ages)
 
-        # Check Output 1 confirmation via exact artifact key first, then semantic similarity
+        # Check Output 1 confirmation via exact artifact key first, then dense semantic similarity
         already_in_ext = False
         matched_ext_label = ""
         for idx in independent_members:
@@ -264,25 +261,16 @@ def detect_specialist_convergence(
                 matched_ext_label = ext_lbl
                 break
 
-        if not already_in_ext and ext_list:
-            if is_dense and dense_mat is not None and ext_dense is not None:
-                c_vec = np.mean(dense_mat[independent_members], axis=0).astype(np.float32)
-                c_norm = float(np.linalg.norm(c_vec))
-                if c_norm > 0.0:
-                    c_vec /= c_norm
-                sims_ext = np.clip(ext_dense @ c_vec, 0.0, 1.0)
-                best_e = int(np.argmax(sims_ext))
-                if float(sims_ext[best_e]) >= ext_sat_thresh:
-                    already_in_ext = True
-                    matched_ext_label = ext_list[best_e].label[:90]
-            elif ext_sparse:
-                sub_sp = [tfidf_for_ext[i] for i in independent_members]
-                sims_mat = sparse_cosine_similarity_matrix(sub_sp, ext_sparse)
-                max_per_ext = np.max(sims_mat, axis=0)
-                best_e = int(np.argmax(max_per_ext))
-                if float(max_per_ext[best_e]) >= ext_sat_thresh:
-                    already_in_ext = True
-                    matched_ext_label = ext_list[best_e].label[:90]
+        if not already_in_ext and ext_list and ext_dense is not None:
+            c_vec = np.mean(dense_mat[independent_members], axis=0).astype(np.float32)
+            c_norm = float(np.linalg.norm(c_vec))
+            if c_norm > 0.0:
+                c_vec /= c_norm
+            sims_ext = np.clip(ext_dense @ c_vec, 0.0, 1.0)
+            best_e = int(np.argmax(sims_ext))
+            if float(sims_ext[best_e]) >= ext_sat_thresh:
+                already_in_ext = True
+                matched_ext_label = ext_list[best_e].label[:90]
 
         # Stable cluster cooldown key anchored on lead artifact key
         cluster_key = akeys[independent_members[0]]
