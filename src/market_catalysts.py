@@ -13,6 +13,12 @@ and strictly external (zero circular leakage from upstream bot SQLite databases)
      JSON API hosts return HTTP `403`/`429` on cloud/VPS IP ranges — extracting the exact
      server-rendered `/v8/finance/chart`, `/v1/finance/screener`, `/quoteSummary`, and live
      news JSON without Playwright, headless browsers, or extra pip packages.
+   - Hardened for 1 vCPU / 1 GB VPS resilience: validates daily bar spacing (`12h <= gap <= 4.5d`)
+     to reject both intraday sparklines and weekly/monthly charts, slices HTML daily bars to the
+     latest 25 trading days so 1-year tables never corrupt 20d excess-return baselines, follows
+     same-host canonical redirects while blocking `/lookup` and off-host consent walls, propagates
+     HTML `403`/`429` rate limits immediately without bellwether amplification, applies polite
+     inter-request pacing (`MARKET_HTML_DELAY_SECONDS=0.35`), and caps HTML chart checks at `<= 8`.
    - Discovers movers dynamically across the ENTIRE equity market via Yahoo Finance public
      screeners (`day_gainers`, `day_losers`, `most_actives`, `growth_technology_stocks`) and
      trending tickers (`v1/finance/trending/US` or `finance.yahoo.com/markets/stocks/...`)
@@ -55,10 +61,12 @@ and strictly external (zero circular leakage from upstream bot SQLite databases)
 3. Entity-Catalyst Reverse Retrieval (`retrieve_catalyst_db_context`):
    - Matches active L3 market/Polymarket shocks against fresh high-conviction DB research
      (default <=72h for daily equity shocks with 24h recency half-life; <=96h for Polymarket),
-     filtering automated GitHub CI/rolling build tags (`b13663`, `ciflow/*`, `-rc2`), using
-     context-aware entity boundaries, tightened dense semantic-only floor (`0.78`), cache-stable
-     semantic embedding queries, SQLite `StateStore` cooldown persistence, concise Polymarket
-     question context in `catalyst_metric`, and a dedicated catalyst-causality LLM verifier.
+     capping candidate loading to the active catalyst lookback BEFORE embedding so expired rows
+     never waste embedding API tokens, filtering automated GitHub CI/rolling build tags
+     (`b13663`, `ciflow/*`, `-rc2`), using context-aware entity boundaries, tightened dense
+     semantic-only floor (`0.78`), cache-stable semantic embedding queries, SQLite `StateStore`
+     cooldown persistence, concise Polymarket question context in `catalyst_metric`, and a
+     dedicated catalyst-causality LLM verifier.
 """
 
 from __future__ import annotations
@@ -69,6 +77,7 @@ import logging
 import math
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Any
@@ -123,7 +132,12 @@ _YAHOO_HTML_SCREENER_PAGES: tuple[tuple[str, str], ...] = (
     ("most_actives", "https://finance.yahoo.com/markets/stocks/most-active/"),
 )
 _YAHOO_HTML_TRENDING_URL = "https://finance.yahoo.com/markets/stocks/trending/"
+_KNOWN_SCREENER_IDS = frozenset(
+    {"day_gainers", "day_losers", "most_actives", "growth_technology_stocks"}
+)
 _MAX_YAHOO_HTML_CHARS = 3_500_000
+_MAX_HTML_DAILY_BARS = 25
+_MAX_HTML_CHART_CHECKS = 8
 
 # No hardcoded watchlist by default: market-wide dynamic discovery runs automatically.
 # Callers or users may still pass optional extra pinned tickers (e.g. non-US `2330.TW,6857.T`).
@@ -505,13 +519,27 @@ def _yahoo_get(
     raise last_exc
 
 
+def _polite_html_delay(session: requests.Session) -> None:
+    """Apply a brief polite delay between live `finance.yahoo.com` HTML fetches (zero cost in mock tests)."""
+    if not isinstance(session, requests.Session):
+        return
+    try:
+        delay = float(os.getenv("MARKET_HTML_DELAY_SECONDS", "0.35"))
+    except ValueError:
+        delay = 0.35
+    if delay > 0.0:
+        time.sleep(min(2.0, delay))
+
+
 def _yahoo_get_html(
     session: requests.Session,
     url: str,
     params: dict[str, Any] | None = None,
     timeout: int = 14,
 ) -> tuple[str, int | None]:
-    """Fetch a `finance.yahoo.com` SSR HTML page without following redirects to `/lookup/`."""
+    """Fetch a `finance.yahoo.com` SSR HTML page, following same-host canonical redirects while
+    rejecting `/lookup/` symbol-not-found redirects and off-host consent/login walls."""
+    _polite_html_delay(session)
     try:
         try:
             resp = session.get(
@@ -519,13 +547,24 @@ def _yahoo_get_html(
                 params=params,
                 headers=_YAHOO_HTML_HEADERS,
                 timeout=timeout,
-                allow_redirects=False,
+                allow_redirects=True,
             )
         except TypeError:
             # Support minimal test stub sessions with `get(url, params=..., timeout=...)` signature
             resp = session.get(url, params=params, timeout=timeout)
         if resp.status_code != 200:
             return "", resp.status_code
+
+        final_url = str(getattr(resp, "url", "") or "").strip()
+        if final_url:
+            parsed_final = urlsplit(final_url)
+            final_host = parsed_final.netloc.lower().removeprefix("www.")
+            final_path = (parsed_final.path or "").lower()
+            if final_host and final_host != "finance.yahoo.com":
+                return "", 403
+            if final_path.startswith("/lookup"):
+                return "", 404
+
         return str(resp.text or ""), 200
     except Exception:
         return "", None
@@ -760,10 +799,11 @@ def _is_daily_yahoo_chart(
 ) -> tuple[bool, int]:
     """Return `(is_daily, distinct_trading_dates)` and reject intraday/weekly/monthly charts.
 
-    Yahoo `/quote/{sym}/history/` SSR pages often embed BOTH a 1m/5m intraday header sparkline
-    (78-390 bars on 1 day) AND the 1d historical table (~22 bars across ~22 dates). Checking
-    `dataGranularity`, the `interval=` query parameter, and distinct-date density guarantees
-    intraday sparklines never overwrite daily OHLCV bars.
+    Yahoo `/quote/{sym}/history/` SSR pages can embed 1m/5m intraday header sparklines
+    (2-390 bars on 1 day) or weekly/monthly overview charts alongside the `1d` historical
+    table. Verifying `dataGranularity`, the `interval=` query param, distinct-date density,
+    and median consecutive bar spacing (`12h <= gap <= 4.5d`) guarantees only true daily
+    OHLCV series are accepted.
     """
     gran = str(meta.get("dataGranularity") or "").strip().lower()
     if gran and gran != "1d":
@@ -777,8 +817,24 @@ def _is_daily_yahoo_chart(
                 return False, 0
 
     distinct_dates = len({b[1] for b in bars})
+    if len(bars) >= 2 and distinct_dates < 2:
+        return False, 0
     if len(bars) >= 4 and distinct_dates < max(2, len(bars) // 2):
         return False, 0
+
+    if len(bars) >= 2:
+        diffs = [
+            float(bars[i][0] - bars[i - 1][0])
+            for i in range(1, len(bars))
+            if bars[i][0] > bars[i - 1][0]
+        ]
+        if not diffs:
+            return False, 0
+        med_gap = _median(diffs)
+        # Daily trading bars sit at ~1 day (or up to 3-4 days across weekends/holidays);
+        # reject intraday (<12h) and weekly/monthly (>4.5d) series even when unlabeled.
+        if med_gap < 43200.0 or med_gap > 388800.0:
+            return False, 0
 
     return True, distinct_dates
 
@@ -823,6 +879,11 @@ def _fetch_yahoo_chart_bars_via_html(
         elif not best_meta and meta and f"/{sym.upper()}" in data_url.upper():
             best_meta = meta
 
+    # Keep the latest ~1-month trading window (25 bars) so default 1-year SSR tables (~252 bars)
+    # never dilute the 20-day excess-return baseline or volume median against 1-month benchmarks.
+    if len(best_bars) > _MAX_HTML_DAILY_BARS:
+        best_bars = best_bars[-_MAX_HTML_DAILY_BARS:]
+
     return best_bars, best_meta, 200
 
 
@@ -838,11 +899,13 @@ def _fetch_yahoo_chart_bars(
     """
     if prefer_html:
         h_bars, h_meta, h_code = _fetch_yahoo_chart_bars_via_html(session, sym, now_utc=now_utc)
-        if h_bars or h_meta:
+        if h_bars:
             return h_bars, h_meta, 200, "", True
         if h_code in (403, 429):
             return [], {}, h_code, redact_secrets(f"{sym} HTML HTTP {h_code}"), True
-        return [], {}, h_code, redact_secrets(f"{sym} HTML HTTP {h_code}" if h_code and h_code != 200 else ""), True
+        if h_code == 200:
+            return [], h_meta, 200, redact_secrets(f"{sym} HTML 0 daily bars"), True
+        return [], {}, h_code, redact_secrets(f"{sym} HTML HTTP {h_code or 'err'}"), True
 
     try:
         resp = _yahoo_get(
@@ -857,9 +920,11 @@ def _fetch_yahoo_chart_bars(
 
         err_msg = redact_secrets(f"{sym} HTTP {resp.status_code}")
         if resp.status_code in (403, 429):
-            h_bars, h_meta, _h_code = _fetch_yahoo_chart_bars_via_html(session, sym, now_utc=now_utc)
+            h_bars, h_meta, h_code = _fetch_yahoo_chart_bars_via_html(session, sym, now_utc=now_utc)
             if h_bars:
                 return h_bars, h_meta, 200, "", True
+            h_detail = f"HTTP {h_code}" if h_code and h_code != 200 else ("0 daily bars" if h_code == 200 else "err")
+            err_msg = redact_secrets(f"{sym} HTTP {resp.status_code} (html={h_detail})")
         return [], {}, resp.status_code, err_msg, False
     except Exception as exc:
         return [], {}, None, redact_secrets(repr(exc)), False
@@ -1049,14 +1114,26 @@ def _discover_yahoo_movers_via_html(
     min_pct_move: float,
     max_bar_age_hours: float,
     now_utc: datetime,
-) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
-    """Scrape `finance.yahoo.com/markets/stocks/{gainers,losers,most-active,trending}/` SSR HTML."""
+) -> tuple[dict[str, dict[str, Any]], list[str], bool, bool]:
+    """Scrape `finance.yahoo.com/markets/stocks/{gainers,losers,most-active,trending}/` SSR HTML.
+
+    Returns `(candidates, errors, screener_ok, rate_limited)`. Stops immediately on HTTP 403/429
+    and strictly validates screener payload identity so sidebar ticker-tape widgets never
+    masquerade as gainers/losers.
+    """
     candidates: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     screener_ok_count = 0
+    rate_limited = False
 
     for scr_id, page_url in _YAHOO_HTML_SCREENER_PAGES:
         html_text, status = _yahoo_get_html(session, page_url, timeout=14)
+        if status in (403, 429):
+            msg = redact_secrets(f"html screener {scr_id} HTTP {status}")
+            log.warning("Yahoo HTML screener rate-limited/blocked: %s", msg)
+            errors.append(msg)
+            rate_limited = True
+            break
         if status != 200 or not html_text:
             errors.append(redact_secrets(f"html screener {scr_id} HTTP {status}"))
             continue
@@ -1068,10 +1145,15 @@ def _discover_yahoo_movers_via_html(
             res_list = fin.get("result") if isinstance(fin, dict) else None
             if not res_list or not isinstance(res_list[0], dict):
                 continue
-            quotes = res_list[0].get("quotes")
-            if isinstance(quotes, list) and (
-                "screener" in data_url.lower() or "predefined" in data_url.lower() or len(quotes) >= 5
-            ):
+            res0 = res_list[0]
+            quotes = res0.get("quotes")
+            res_name = str(res0.get("canonicalName") or res0.get("id") or "").strip().lower()
+            is_screener_payload = (
+                "screener" in data_url.lower()
+                or "predefined" in data_url.lower()
+                or res_name in _KNOWN_SCREENER_IDS
+            )
+            if isinstance(quotes, list) and is_screener_payload:
                 found_quotes = True
                 _ingest_screener_quotes(
                     quotes=quotes,
@@ -1085,9 +1167,12 @@ def _discover_yahoo_movers_via_html(
         if found_quotes:
             screener_ok_count += 1
 
-    if include_trending:
+    if include_trending and not rate_limited:
         html_text, status = _yahoo_get_html(session, _YAHOO_HTML_TRENDING_URL, timeout=14)
-        if status == 200 and html_text:
+        if status in (403, 429):
+            errors.append(redact_secrets(f"html trending HTTP {status}"))
+            rate_limited = True
+        elif status == 200 and html_text:
             added_trending = 0
             for data_url, body in _extract_sveltekit_fetched_json(html_text):
                 if not isinstance(body, dict):
@@ -1103,16 +1188,27 @@ def _discover_yahoo_movers_via_html(
                     for q in quotes:
                         if not isinstance(q, dict):
                             continue
+                        qtype = str(q.get("quoteType") or "").strip().upper()
+                        if qtype and qtype != "EQUITY":
+                            continue
                         sym = _is_candidate_equity_symbol(q.get("symbol"))
                         if not sym:
+                            continue
+                        mcap_val = _extract_raw_yahoo_num(q.get("marketCap"))
+                        if mcap_val is not None and mcap_val < float(min_market_cap):
+                            continue
+                        company = str(q.get("longName") or q.get("shortName") or "").strip()
+                        sector = str(q.get("sectorDisp") or q.get("sector") or "").strip()
+                        industry = str(q.get("industryDisp") or q.get("industry") or "").strip()
+                        if _screener_tech_tier(sym, company, sector, industry, {"trending_us"}) == 0:
                             continue
                         if sym not in candidates:
                             candidates[sym] = {
                                 "symbol": sym,
-                                "company_name": str(q.get("longName") or q.get("shortName") or "").strip(),
-                                "sector": str(q.get("sectorDisp") or q.get("sector") or "").strip(),
-                                "industry": str(q.get("industryDisp") or q.get("industry") or "").strip(),
-                                "market_cap": _extract_raw_yahoo_num(q.get("marketCap")),
+                                "company_name": company,
+                                "sector": sector,
+                                "industry": industry,
+                                "market_cap": mcap_val,
                                 "screener_pct": _extract_raw_yahoo_num(q.get("regularMarketChangePercent")),
                                 "screener_rel_vol": None,
                                 "sources": {"trending_us"},
@@ -1126,7 +1222,7 @@ def _discover_yahoo_movers_via_html(
                 if added_trending >= 12:
                     break
 
-    return candidates, errors, (screener_ok_count > 0)
+    return candidates, errors, (screener_ok_count > 0), rate_limited
 
 
 def discover_yahoo_market_movers(
@@ -1143,7 +1239,7 @@ def discover_yahoo_market_movers(
     (with automatic SSR HTML fallback when JSON API hosts are rate-limited)."""
     now = now_utc or datetime.now(timezone.utc)
     if prefer_html:
-        html_cands, html_errs, html_ok = _discover_yahoo_movers_via_html(
+        html_cands, html_errs, html_ok, html_rl = _discover_yahoo_movers_via_html(
             session=session,
             include_trending=include_trending,
             min_market_cap=min_market_cap,
@@ -1151,7 +1247,7 @@ def discover_yahoo_market_movers(
             max_bar_age_hours=max_bar_age_hours,
             now_utc=now,
         )
-        return html_cands, html_errs, False, html_ok
+        return html_cands, html_errs, html_rl, html_ok
 
     candidates: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
@@ -1262,7 +1358,7 @@ def discover_yahoo_market_movers(
 
     # Automatic SSR HTML fallback if JSON screeners hit HTTP 401/403/429
     if screener_ok_count == 0 and (rate_limited or screener_auth_blocked):
-        html_cands, _html_errs, html_ok = _discover_yahoo_movers_via_html(
+        html_cands, _html_errs, html_ok, html_rl = _discover_yahoo_movers_via_html(
             session=session,
             include_trending=include_trending,
             min_market_cap=min_market_cap,
@@ -1276,7 +1372,7 @@ def discover_yahoo_market_movers(
                     candidates[sym] = rec
                 else:
                     candidates[sym]["sources"].update(rec["sources"])
-            return candidates, [], False, True
+            return candidates, [], html_rl, True
 
     return candidates, errors, rate_limited, (screener_ok_count > 0)
 
@@ -1812,8 +1908,8 @@ def collect_market_ticker_anomalies(
         )
         return [], [], CollectorStatus("market_anomaly", True, "ok", 0, detail)
 
-    # Cap HTML-mode chart page fetches at <=12 per cycle to stay fast & light on 1 GB RAM VPS
-    batch_limit = min(eff_max_checks, 12) if use_html_mode else eff_max_checks
+    # Cap HTML-mode chart page fetches at <=8 per cycle to stay fast & light on 1 GB RAM VPS
+    batch_limit = min(eff_max_checks, _MAX_HTML_CHART_CHECKS) if use_html_mode else eff_max_checks
     ordered_cands = _select_candidate_batch(candidates, max_checks=batch_limit)
 
     signals: list[ExternalSignal] = []
@@ -1837,11 +1933,14 @@ def collect_market_ticker_anomalies(
             errors.append(err_msg)
             rate_limited = True
             break
-        if status_code != 200:
+        if status_code != 200 or not bars:
             if err_msg:
                 errors.append(err_msg)
             continue
 
+        # Only count as checked when real price bars were actually parsed (prevents silent empty-HTML ok)
+        if len(bars) < 2:
+            continue
         checked += 1
         if len(bars) < 6:
             continue
@@ -2643,6 +2742,18 @@ def retrieve_catalyst_db_context(
         else min(int(lookback_hours), int(os.getenv("CATALYST_POLYMARKET_LOOKBACK_HOURS", "96")))
     )
 
+    # Cap DB freshness loading BEFORE embedding to the widest active catalyst lookback so expired
+    # 97h-168h rows never waste OpenRouter embedding calls or RAM.
+    max_active_lookback = max(
+        (
+            eff_ticker_lookback
+            if c.catalyst_type == "ticker_anomaly"
+            else eff_poly_lookback
+        )
+        for c in catalysts
+    )
+    eff_load_lookback = min(int(lookback_hours), max(1, int(max_active_lookback)))
+
     prior_alerts = (
         state_store.get_catalyst_alert_history(lookback_hours=cooldown_hours, now_utc=now)
         if (state_store is not None and cooldown_hours > 0)
@@ -2665,7 +2776,7 @@ def retrieve_catalyst_db_context(
             url=item.url,
             source_type=item.source_type,
             now_utc=now,
-            lookback_hours=lookback_hours,
+            lookback_hours=eff_load_lookback,
         )
         if not is_fresh or age_h is None:
             continue
