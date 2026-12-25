@@ -72,7 +72,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import numpy as np
 import requests
@@ -753,6 +753,36 @@ def _parse_yahoo_chart_payload(
     return bars, meta
 
 
+def _is_daily_yahoo_chart(
+    data_url: str,
+    meta: dict[str, Any],
+    bars: list[tuple[int, str, float, float]],
+) -> tuple[bool, int]:
+    """Return `(is_daily, distinct_trading_dates)` and reject intraday/weekly/monthly charts.
+
+    Yahoo `/quote/{sym}/history/` SSR pages often embed BOTH a 1m/5m intraday header sparkline
+    (78-390 bars on 1 day) AND the 1d historical table (~22 bars across ~22 dates). Checking
+    `dataGranularity`, the `interval=` query parameter, and distinct-date density guarantees
+    intraday sparklines never overwrite daily OHLCV bars.
+    """
+    gran = str(meta.get("dataGranularity") or "").strip().lower()
+    if gran and gran != "1d":
+        return False, 0
+
+    if data_url:
+        q_params = parse_qs(urlsplit(data_url).query)
+        for raw_iv in q_params.get("interval", []):
+            iv = str(raw_iv or "").strip().lower()
+            if iv and iv != "1d":
+                return False, 0
+
+    distinct_dates = len({b[1] for b in bars})
+    if len(bars) >= 4 and distinct_dates < max(2, len(bars) // 2):
+        return False, 0
+
+    return True, distinct_dates
+
+
 def _fetch_yahoo_chart_bars_via_html(
     session: requests.Session,
     sym: str,
@@ -775,6 +805,7 @@ def _fetch_yahoo_chart_bars_via_html(
 
     best_bars: list[tuple[int, str, float, float]] = []
     best_meta: dict[str, Any] = {}
+    best_distinct_dates = 0
     for data_url, body in _extract_sveltekit_fetched_json(html_text):
         if not isinstance(body, dict) or "chart" not in body:
             continue
@@ -782,7 +813,11 @@ def _fetch_yahoo_chart_bars_via_html(
         meta_sym = str(meta.get("symbol") or "").strip().upper()
         if meta_sym and meta_sym != sym.upper():
             continue
-        if len(bars) > len(best_bars):
+        is_daily, distinct_dates = _is_daily_yahoo_chart(data_url, meta, bars)
+        if not is_daily:
+            continue
+        if (distinct_dates, len(bars)) > (best_distinct_dates, len(best_bars)):
+            best_distinct_dates = distinct_dates
             best_bars = bars
             best_meta = meta
         elif not best_meta and meta and f"/{sym.upper()}" in data_url.upper():

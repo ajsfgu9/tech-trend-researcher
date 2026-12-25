@@ -551,3 +551,118 @@ def test_yahoo_sveltekit_ssr_html_scraper_fallback_when_both_query1_and_query2_r
     assert "Photonix ships 200G EML silicon photonics lasers" in sigs[0].summary[:220]
     query_calls = [u for u in seen_urls if "query1.finance.yahoo.com" in u or "query2.finance.yahoo.com" in u]
     assert len(query_calls) == 2
+
+
+def test_yahoo_html_chart_ignores_intraday_sparklines_and_selects_daily_bars() -> None:
+    """Yahoo `/quote/{sym}/history/` SSR pages embed 1m/5m intraday header sparklines (78-390 bars)
+    alongside the ~21-bar daily chart. The scraper MUST reject intraday/non-1d charts and select
+    the daily OHLCV series so daily shock detection is never silently broken."""
+    now = datetime(2026, 12, 24, 19, 0, 0, tzinfo=timezone.utc)
+    daily_ts = [int((now - timedelta(days=20 - i)).timestamp()) for i in range(20)] + [
+        int((now - timedelta(hours=2)).timestamp())
+    ]
+    base_closes = [100.0 + (0.4 if i % 2 == 0 else -0.3) for i in range(20)]
+    base_vols = [10_000_000] * 20
+
+    # 120 5-minute intraday bars on a single day (tiny 0.04% tick-to-tick moves)
+    day_start = datetime(2026, 12, 24, 14, 30, 0, tzinfo=timezone.utc)
+    intraday_ts = [int((day_start + timedelta(minutes=5 * i)).timestamp()) for i in range(120)]
+    intraday_closes = [109.0 + 0.02 * (i % 5) for i in range(120)]
+    intraday_vols = [150_000] * 120
+
+    q1_host = "query1.finance.yahoo.com"
+
+    def _chart(
+        sym: str,
+        ts_list: list[int],
+        closes: list[float],
+        vols: list[float],
+        granularity: str | None = "1d",
+        inst: str = "EQUITY",
+    ) -> dict[str, Any]:
+        meta: dict[str, Any] = {"symbol": sym, "instrumentType": inst}
+        if granularity is not None:
+            meta["dataGranularity"] = granularity
+        return {
+            "chart": {
+                "result": [
+                    {
+                        "meta": meta,
+                        "timestamp": ts_list,
+                        "indicators": {"quote": [{"close": closes, "volume": vols}]},
+                    }
+                ]
+            }
+        }
+
+    class IntradayCollisionHtmlSession:
+        def get(
+            self,
+            url: str,
+            params: dict[str, Any] | None = None,
+            headers: dict[str, str] | None = None,
+            timeout: int = 10,
+            allow_redirects: bool = True,
+        ) -> _DummyResponse:
+            if "query1.finance.yahoo.com" in url or "query2.finance.yahoo.com" in url:
+                return _DummyResponse(429, text="Too Many Requests!!")
+            if "/quote/QQQ/history/" in url:
+                return _DummyResponse(
+                    200,
+                    text=_sveltekit_html([
+                        (_u(q1_host, "/v8/finance/chart/QQQ?interval=5m&range=1d"), _chart("QQQ", intraday_ts, intraday_closes, intraday_vols, "5m", "ETF")),
+                        (_u(q1_host, "/v8/finance/chart/QQQ?interval=1d&range=1mo"), _chart("QQQ", daily_ts, base_closes + [base_closes[-1] * 1.001], base_vols + [30_000_000], "1d", "ETF")),
+                    ]),
+                )
+            if "/quote/SMH/history/" in url:
+                return _DummyResponse(
+                    200,
+                    text=_sveltekit_html([
+                        (_u(q1_host, "/v8/finance/chart/SMH?interval=1d&range=1mo"), _chart("SMH", daily_ts, base_closes + [base_closes[-1] * 0.998], base_vols + [22_000_000], "1d", "ETF")),
+                    ]),
+                )
+            if "/quote/PHOTX/history/" in url:
+                return _DummyResponse(
+                    200,
+                    text=_sveltekit_html([
+                        # Trap 1: Labeled 5m intraday chart with 120 bars (more than 21 daily bars!)
+                        (_u(q1_host, "/v8/finance/chart/PHOTX?interval=5m&range=1d"), _chart("PHOTX", intraday_ts, intraday_closes, intraday_vols, "5m")),
+                        # Trap 2: Unlabeled 1-day intraday sparkline (missing both dataGranularity & interval=)
+                        (_u(q1_host, "/v8/finance/chart/PHOTX"), _chart("PHOTX", intraday_ts[:90], intraday_closes[:90], intraday_vols[:90], None)),
+                        # Real daily 1-month chart (21 bars across 21 distinct dates, +9.4% shock)
+                        (_u(q1_host, "/v8/finance/chart/PHOTX?interval=1d&range=1mo"), _chart("PHOTX", daily_ts, base_closes + [base_closes[-1] * 1.094], base_vols + [32_000_000], "1d")),
+                    ]),
+                )
+            if "/quote/PHOTX/" in url:
+                return _DummyResponse(
+                    200,
+                    text=_sveltekit_html([
+                        (
+                            _u(q1_host, "/v10/finance/quoteSummary/PHOTX"),
+                            {
+                                "quoteSummary": {
+                                    "result": [
+                                        {
+                                            "assetProfile": {"sector": "Technology", "industry": "Semiconductors"},
+                                            "price": {"longName": "Photonix Optical Systems Inc.", "quoteType": "EQUITY"},
+                                        }
+                                    ]
+                                }
+                            },
+                        )
+                    ]),
+                )
+            return _DummyResponse(404)
+
+    sigs, cats, st = collect_market_ticker_anomalies(
+        IntradayCollisionHtmlSession(),  # type: ignore[arg-type]
+        tickers=["PHOTX"],
+        discover_market_wide=False,
+        now_utc=now,
+    )
+    assert st.status == "ok"
+    assert "mode=html" in st.detail
+    assert len(sigs) == 1 and len(cats) == 1
+    assert cats[0].ticker == "PHOTX"
+    assert cats[0].pct_change is not None and cats[0].pct_change >= 9.0
+    assert "vs SMH" in cats[0].label
