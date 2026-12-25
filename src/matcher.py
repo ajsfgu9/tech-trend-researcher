@@ -2,8 +2,9 @@
 
 Discovery-first architectural guarantees (zero arbitrary caps/quotas, zero circular leakage):
 - Track 2A compares upstream bot DB items strictly against live external trend clusters
-  using focused `match_text()` representations, dense centroid reuse, exact canonical
-  URL / arXiv ID artifact linking, and Szymkiewicz–Simpson lexical overlap.
+  using focused `match_text()` representations, dense OpenRouter embeddings with centroid reuse
+  (logging a warning and returning 0 matches when dense embeddings are unavailable — zero TF-IDF
+  fallback), exact canonical URL / arXiv ID artifact linking, and specific-term IDF weighting.
 - Model-Aware Dense Auto-Calibration (`StateStore` `similarity_calibration`):
   Estimates the empirical background cosine distribution `(mu, sigma)` via robust
   `median` and `1.4826 * MAD` directly from the cross-similarity matrix when batch size
@@ -16,19 +17,16 @@ Discovery-first architectural guarantees (zero arbitrary caps/quotas, zero circu
   Falls back to persisted calibration (or legacy dense defaults when uncalibrated) on
   small batches so quiet cycles and small tests stay deterministic.
 - Specific-Term Dense Drift Guard & Residual Specific-Term Bonus:
-  In dense embedding mode, generic domain-wide words (`agent`, `ai`, `model`, `llm`,
-  `engine`, `tool`, etc.) or high-frequency corpus terms (>=5% DF) cannot lower the
-  dense drift guard or boost match scores. Specific shared technical terms apply a
-  bounded residual bonus:
+  Generic domain-wide words (`agent`, `ai`, `model`, `llm`, `engine`, `tool`, etc.) or
+  high-frequency corpus terms (>=5% DF) cannot lower the dense drift guard or boost match
+  scores. Specific shared technical terms apply a bounded residual bonus:
       s_fit_eff = s_fit + 0.15 * (1 - s_fit) * l_specific
   which algebraically corresponds to `combined = sem_sim + 0.15 * (1 - sem_sim) * l_specific`
   above the calibrated baseline, giving genuine technical overlaps a smooth monotonic lift
   without ever exceeding `1.0` or letting generic vocabulary inflate scores.
 - Match-Fit-Anchored Pairing & Rescaled Discovery Utility:
   Each DB item pairs with its best external cluster anchored on rescaled match fit
-  `s_fit_eff` rather than letting a high-`trend_score` hub cluster hijack unrelated DB items.
-  Match Utility weights rescaled fit cleanly without double-penalizing sparse TF-IDF or
-  borderline valid dense matches:
+  `s_fit_eff` rather than letting a high-`trend_score` hub cluster hijack unrelated DB items:
       U = 100 * (0.52 * s_fit_eff + 0.26 * T_norm + 0.22 * Q_db) * I_gain
   while `I_gain` performs factual corroboration accounting:
   - `cross_source` (`1.00`): independent external validation.
@@ -38,12 +36,12 @@ Discovery-first architectural guarantees (zero arbitrary caps/quotas, zero circu
 - Full-Corpus Exact On-the-Fly MMR + Empirical-Bayes Cluster Precision Discounting:
   Evaluates 100% of candidates clearing `min_match_utility` (no 150-item truncation, no
   25% per-source quota, and no hard per-cluster rejection bans) using on-the-fly vectorized
-  dot products (`cand_vecs @ cand_vecs[ci]` in dense mode; inverted postings in sparse mode —
-  avoiding any MxM similarity matrix allocation with O(M) working buffers). Deduplicates
-  cross-bot artifact variants (e.g., `/abs/` vs `/pdf/`, `http`/`www` mirrors) keeping the
-  highest-utility record, deduplicates MMR strictly on **semantic topic & cluster overlap**
-  (`0.60 * item_sim + 0.40 * same_cluster`) with zero publisher/source-count fatigue, and
-  scales each cluster's MMR utility smoothly by Empirical-Bayes precision:
+  dot products (`cand_vecs @ cand_vecs[ci]` — avoiding any MxM similarity matrix allocation
+  with O(M) working buffers). Deduplicates cross-bot artifact variants (e.g., `/abs/` vs `/pdf/`,
+  `http`/`www` mirrors) keeping the highest-utility record, deduplicates MMR strictly on
+  **semantic topic & cluster overlap** (`0.60 * item_sim + 0.40 * same_cluster`) with zero
+  publisher/source-count fatigue, and scales each cluster's MMR utility smoothly by
+  Empirical-Bayes precision:
       w_prec(c) = (alpha_0 + A_c) / (alpha_0 + A_c + R_c),   alpha_0 = 3.0
   so noisy hub clusters immediately yield LLM budget to unverified trends without ever
   permanently killing deeper valid matches when LLM budget remains.
@@ -70,12 +68,7 @@ from src.llm_client import DualLLMClient
 from src.models import BotDBItem, DBViralMatch, ExternalTrendCluster
 from src.previral_x import select_previral_standalone_picks
 from src.security_utils import validate_mastodon_instance
-from src.similarity import (
-    EmbeddingEngine,
-    compute_tfidf_sparse,
-    sparse_cosine_similarity_matrix,
-    weighted_lexical_overlap,
-)
+from src.similarity import EmbeddingEngine, compute_corpus_idf
 from src.state_store import StateStore
 from src.trend_detector import _artifact_key, _extract_arxiv_id
 
@@ -506,14 +499,11 @@ def _compute_information_gain(
 def _effective_match_fit(
     combined_sim: float,
     eff_threshold: float,
-    is_dense: bool,
     dense_baseline: float | None = None,
 ) -> float:
     """Rescale dense cosine similarity above calibrated background baseline so weak borderline hits
     separate cleanly from strong true matches."""
     s_raw = max(0.0, min(1.0, float(combined_sim)))
-    if not is_dense:
-        return s_raw
     baseline = (
         max(0.0, min(0.95, float(dense_baseline)))
         if dense_baseline is not None
@@ -529,8 +519,7 @@ def _compute_match_utility(
     trend: ExternalTrendCluster,
     item: BotDBItem,
     info_gain: float,
-    eff_threshold: float = 0.18,
-    is_dense: bool = False,
+    eff_threshold: float = 0.58,
     dense_baseline: float | None = None,
 ) -> tuple[float, float]:
     """Discovery-first 0-100 Track 2A Match Utility and fit-anchored pairing quality.
@@ -540,12 +529,11 @@ def _compute_match_utility(
       than letting a high-`trend_score` unrelated hub cluster hijack the DB item.
     - `utility` weights rescaled match fit strongly (`0.52 * s_fit_eff + 0.26 * t_norm + 0.22 * q_db`)
       so a true high-similarity match on a mid-tier trend cleanly outranks a weak borderline
-      overlap on trend #1 without over-penalizing valid sparse TF-IDF or threshold-passing dense matches.
+      overlap on trend #1.
     """
     s_fit_eff = _effective_match_fit(
         combined_sim,
         eff_threshold=eff_threshold,
-        is_dense=is_dense,
         dense_baseline=dense_baseline,
     )
     t_norm = max(0.0, min(1.0, float(trend.trend_score) / 100.0))
@@ -563,7 +551,6 @@ def match_db_items_to_external_trends(
     embedding_engine: EmbeddingEngine | None = None,
     llm_client: DualLLMClient | None = None,
     state_store: StateStore | None = None,
-    match_threshold: float = 0.18,
     dense_match_threshold: float = 0.58,
     max_llm_verifications: int = 15,
     max_matches: int = 15,
@@ -592,16 +579,14 @@ def match_db_items_to_external_trends(
     all_texts = trend_texts + db_texts
     n_all_docs = len(all_texts)
 
-    tfidf_sparse, idf, token_sets = compute_tfidf_sparse(all_texts)
+    idf, token_sets = compute_corpus_idf(all_texts)
     n_trends = len(external_trends)
-    trend_sparse = tfidf_sparse[:n_trends]
-    db_sparse = tfidf_sparse[n_trends:]
     trend_tokens = token_sets[:n_trends]
     db_tokens = token_sets[n_trends:]
 
     trend_dense: np.ndarray | None = None
     db_dense: np.ndarray | None = None
-    backend = "tfidf_bm25"
+    backend = "unavailable"
 
     if embedding_engine is not None:
         # Reuse precomputed L2-normalized cluster centroids from external clustering (Call #1)
@@ -616,7 +601,12 @@ def match_db_items_to_external_trends(
         if has_all_centroids:
             expected_backend = next(iter(centroid_backends))
             db_dense_try, db_backend = embedding_engine.embed_texts(db_texts)
-            if db_dense_try is not None and db_dense_try.shape[0] == len(db_items):
+            if (
+                db_dense_try is not None
+                and db_dense_try.ndim == 2
+                and db_dense_try.shape[0] == len(db_items)
+                and db_dense_try.shape[1] > 0
+            ):
                 cand_trend_dense = np.asarray(
                     [t.centroid_embedding for t in external_trends], dtype=np.float32
                 )
@@ -633,6 +623,7 @@ def match_db_items_to_external_trends(
                     tr_dense_try, tr_backend = embedding_engine.embed_texts(trend_texts)
                     if (
                         tr_dense_try is not None
+                        and tr_dense_try.ndim == 2
                         and tr_dense_try.shape[0] == n_trends
                         and tr_backend == db_backend
                         and tr_dense_try.shape[1] == db_dense_try.shape[1]
@@ -642,53 +633,65 @@ def match_db_items_to_external_trends(
                         backend = db_backend
         else:
             dense_mat, dense_backend = embedding_engine.embed_texts(all_texts)
-            if dense_mat is not None and dense_mat.shape[0] == len(all_texts):
+            if (
+                dense_mat is not None
+                and dense_mat.ndim == 2
+                and dense_mat.shape[0] == len(all_texts)
+                and dense_mat.shape[1] > 0
+            ):
                 trend_dense = dense_mat[:n_trends]
                 db_dense = dense_mat[n_trends:]
                 backend = dense_backend
 
-    is_dense = trend_dense is not None and db_dense is not None
-    dense_cal: _DenseCalibration | None = None
-    dense_dims = 0
-    if is_dense and trend_dense is not None and db_dense is not None:
-        semantic_sim_mat = np.clip(db_dense @ trend_dense.T, 0.0, 1.0)
-        dense_dims = int(db_dense.shape[1]) if db_dense.ndim == 2 else 0
-        dense_cal = _resolve_dense_calibration(
-            semantic_sim_mat=semantic_sim_mat,
-            model_id=backend,
-            dimensions=dense_dims,
-            state_store=state_store,
-            dense_match_threshold=dense_match_threshold,
-        )
-        eff_threshold = dense_cal.entry_threshold
-        dense_baseline = dense_cal.baseline
-        zero_overlap_dense_floor = dense_cal.drift_guard
-        # Fast pre-filter: must sit above calibrated baseline AND remain capable of
-        # clearing `eff_threshold` with maximum residual lexical bonus (`l_specific = 1.0`).
-        max_bonus_inv = (eff_threshold - RESIDUAL_LEXICAL_BONUS_WEIGHT) / (
-            1.0 - RESIDUAL_LEXICAL_BONUS_WEIGHT
-        )
-        dense_sem_floor = max(dense_baseline, max_bonus_inv)
-        log.info(
-            "Track 2A dense calibration [%s @ %dd | %s]: mu=%.3f sigma=%.3f -> "
-            "baseline=%.3f entry=%.3f drift=%.3f (samples=%d).",
+    if trend_dense is None or db_dense is None:
+        log.warning(
+            "Track 2A dense embeddings unavailable (backend=%s); skipping semantic DB matching "
+            "(no TF-IDF fallback).",
             backend,
-            dense_dims,
-            dense_cal.source,
-            dense_cal.bg_median,
-            dense_cal.bg_sigma,
-            dense_baseline,
-            eff_threshold,
-            zero_overlap_dense_floor,
-            dense_cal.sample_count,
         )
-    else:
-        semantic_sim_mat = sparse_cosine_similarity_matrix(db_sparse, trend_sparse)
-        eff_threshold = match_threshold
-        dense_baseline = None
-        dense_sem_floor = 0.0
-        zero_overlap_dense_floor = 0.68
-        backend = "tfidf_bm25"
+        return {
+            "has_viral_db_matches": "NO",
+            "matched_count": 0,
+            "similarity_backend": "unavailable",
+            "filtered_low_utility_count": 0,
+            "summary": (
+                "NO — Dense semantic embeddings are unavailable; Track 2A matching skipped "
+                "(no TF-IDF fallback)."
+            ),
+            "matched_database_items": [],
+        }
+
+    semantic_sim_mat = np.clip(db_dense @ trend_dense.T, 0.0, 1.0)
+    dense_dims = int(db_dense.shape[1]) if db_dense.ndim == 2 else 0
+    dense_cal = _resolve_dense_calibration(
+        semantic_sim_mat=semantic_sim_mat,
+        model_id=backend,
+        dimensions=dense_dims,
+        state_store=state_store,
+        dense_match_threshold=dense_match_threshold,
+    )
+    eff_threshold = dense_cal.entry_threshold
+    dense_baseline = dense_cal.baseline
+    zero_overlap_dense_floor = dense_cal.drift_guard
+    # Fast pre-filter: must sit above calibrated baseline AND remain capable of
+    # clearing `eff_threshold` with maximum residual lexical bonus (`l_specific = 1.0`).
+    max_bonus_inv = (eff_threshold - RESIDUAL_LEXICAL_BONUS_WEIGHT) / (
+        1.0 - RESIDUAL_LEXICAL_BONUS_WEIGHT
+    )
+    dense_sem_floor = max(dense_baseline, max_bonus_inv)
+    log.info(
+        "Track 2A dense calibration [%s @ %dd | %s]: mu=%.3f sigma=%.3f -> "
+        "baseline=%.3f entry=%.3f drift=%.3f (samples=%d).",
+        backend,
+        dense_dims,
+        dense_cal.source,
+        dense_cal.bg_median,
+        dense_cal.bg_sigma,
+        dense_baseline,
+        eff_threshold,
+        zero_overlap_dense_floor,
+        dense_cal.sample_count,
+    )
 
     # Precompute cluster metadata for exact artifact linking & continuous information-gain accounting
     cluster_urls: list[set[str]] = [
@@ -738,18 +741,9 @@ def match_db_items_to_external_trends(
             )
 
             # Fast pre-filter before lexical overlap (bypassed for exact URL / arXiv ID artifacts)
-            if not is_exact_artifact:
-                if is_dense:
-                    if sem_sim < dense_sem_floor:
-                        continue
-                elif sem_sim <= 0.0:
-                    continue
+            if not is_exact_artifact and sem_sim < dense_sem_floor:
+                continue
 
-            lex_sim, shared_terms = weighted_lexical_overlap(
-                db_tokens[db_idx],
-                trend_tokens[t_idx],
-                idf,
-            )
             specific_lex_sim, specific_shared = _compute_specific_lexical_overlap(
                 db_tokens[db_idx],
                 trend_tokens[t_idx],
@@ -759,12 +753,10 @@ def match_db_items_to_external_trends(
 
             if is_exact_artifact:
                 base_combined = (
-                    (sem_sim + RESIDUAL_LEXICAL_BONUS_WEIGHT * (1.0 - sem_sim) * specific_lex_sim)
-                    if is_dense
-                    else (0.60 * sem_sim + 0.40 * lex_sim)
+                    sem_sim + RESIDUAL_LEXICAL_BONUS_WEIGHT * (1.0 - sem_sim) * specific_lex_sim
                 )
                 combined = max(base_combined, 0.95)
-            elif is_dense:
+            else:
                 # Require stronger semantic similarity (`drift_guard`) when there are no specific
                 # shared technical terms (blocks generic 'agent'/'ai'/'model' overlap from bypassing
                 # the vector-drift guard). Otherwise apply bounded residual specific-term bonus:
@@ -779,10 +771,6 @@ def match_db_items_to_external_trends(
                         1.0,
                         sem_sim + RESIDUAL_LEXICAL_BONUS_WEIGHT * (1.0 - sem_sim) * specific_lex_sim,
                     )
-            else:
-                if len(shared_terms) < 1:
-                    continue
-                combined = 0.60 * sem_sim + 0.40 * lex_sim
 
             if combined < eff_threshold:
                 continue
@@ -807,7 +795,6 @@ def match_db_items_to_external_trends(
                 item,
                 info_gain,
                 eff_threshold=eff_threshold,
-                is_dense=is_dense,
                 dense_baseline=dense_baseline,
             )
 
@@ -817,6 +804,12 @@ def match_db_items_to_external_trends(
                 best_cand.combined,
                 best_cand.trend.trend_score,
             ):
+                display_shared = specific_shared
+                if not display_shared:
+                    raw_shared = db_tokens[db_idx] & trend_tokens[t_idx]
+                    display_shared = sorted(
+                        raw_shared, key=lambda t: idf.get(t, 1.0), reverse=True
+                    )[:10]
                 best_cand = _MatchCandidate(
                     db_idx=db_idx,
                     utility=utility,
@@ -827,8 +820,8 @@ def match_db_items_to_external_trends(
                     trend=trend,
                     item=item,
                     sem_sim=sem_sim,
-                    lex_sim=specific_lex_sim if is_dense else lex_sim,
-                    shared_terms=specific_shared or shared_terms,
+                    lex_sim=specific_lex_sim,
+                    shared_terms=display_shared,
                 )
 
         if best_cand is not None:
@@ -899,16 +892,10 @@ def match_db_items_to_external_trends(
             cluster_precision[idx_c] = w_prec
 
     cand_dense_vecs: np.ndarray | None = None
-    sparse_postings: dict[str, list[tuple[int, float]]] = defaultdict(list)
     if m > 0:
-        if db_dense is not None:
-            cand_dense_vecs = np.ascontiguousarray(
-                db_dense[[c.db_idx for c in candidates]], dtype=np.float32
-            )
-        else:
-            for ci_idx, c_obj in enumerate(candidates):
-                for tok, w in db_sparse[c_obj.db_idx].items():
-                    sparse_postings[tok].append((ci_idx, w))
+        cand_dense_vecs = np.ascontiguousarray(
+            db_dense[[c.db_idx for c in candidates]], dtype=np.float32
+        )
 
     remaining_count = m
     verified_matches: list[DBViralMatch] = []
@@ -969,16 +956,8 @@ def match_db_items_to_external_trends(
             _refresh_cluster_precision(cid)
 
         # Update topic & cluster redundancy strictly against the newly accepted item
-        if remaining_count > 0:
-            if cand_dense_vecs is not None:
-                item_sims = np.clip(cand_dense_vecs @ cand_dense_vecs[ci], 0.0, 1.0)
-            else:
-                item_sims = np.zeros(m, dtype=np.float32)
-                for tok, w_a in db_sparse[cand.db_idx].items():
-                    for rj, w_b in sparse_postings.get(tok, ()):
-                        item_sims[rj] += w_a * w_b
-                np.clip(item_sims, 0.0, 1.0, out=item_sims)
-
+        if remaining_count > 0 and cand_dense_vecs is not None:
+            item_sims = np.clip(cand_dense_vecs @ cand_dense_vecs[ci], 0.0, 1.0)
             same_cluster = np.fromiter(
                 (1.0 if c_id == cid else 0.0 for c_id in cluster_ids),
                 dtype=np.float32,
@@ -1019,23 +998,21 @@ def match_db_items_to_external_trends(
             )
         )
 
-    calibration_telemetry: dict[str, Any] | None = None
-    if dense_cal is not None:
-        calibration_telemetry = {
-            "model_id": backend,
-            "dimensions": dense_dims,
-            "bg_median": round(dense_cal.bg_median, 4),
-            "bg_sigma": round(dense_cal.bg_sigma, 4),
-            "baseline": round(dense_cal.baseline, 4),
-            "entry_threshold": round(dense_cal.entry_threshold, 4),
-            "drift_guard": round(dense_cal.drift_guard, 4),
-            "source": dense_cal.source,
-            "sample_count": dense_cal.sample_count,
-        }
+    calibration_telemetry = {
+        "model_id": backend,
+        "dimensions": dense_dims,
+        "bg_median": round(dense_cal.bg_median, 4),
+        "bg_sigma": round(dense_cal.bg_sigma, 4),
+        "baseline": round(dense_cal.baseline, 4),
+        "entry_threshold": round(dense_cal.entry_threshold, 4),
+        "drift_guard": round(dense_cal.drift_guard, 4),
+        "source": dense_cal.source,
+        "sample_count": dense_cal.sample_count,
+    }
 
     if verified_matches:
         bots_hit = sorted({m.bot_name for m in verified_matches})
-        result: dict[str, Any] = {
+        return {
             "has_viral_db_matches": "YES",
             "matched_count": len(verified_matches),
             "similarity_backend": backend,
@@ -1045,12 +1022,10 @@ def match_db_items_to_external_trends(
                 f"matched active external trends (backend: {backend})."
             ),
             "matched_database_items": [m.to_dict() for m in verified_matches],
+            "dense_calibration": calibration_telemetry,
         }
-        if calibration_telemetry is not None:
-            result["dense_calibration"] = calibration_telemetry
-        return result
 
-    result = {
+    return {
         "has_viral_db_matches": "NO",
         "matched_count": 0,
         "similarity_backend": backend,
@@ -1060,7 +1035,5 @@ def match_db_items_to_external_trends(
             f"criteria (backend: {backend})."
         ),
         "matched_database_items": [],
+        "dense_calibration": calibration_telemetry,
     }
-    if calibration_telemetry is not None:
-        result["dense_calibration"] = calibration_telemetry
-    return result
