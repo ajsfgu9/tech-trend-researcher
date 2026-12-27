@@ -3,12 +3,12 @@
    matches C++/cryptography accurately, keeps science/tech).
 2. Dense UPGMA clustering threshold + pairwise cohesion guard (stops 49-signal cluster snowballing).
 3. Catalyst Context hygiene (filters llama.cpp b13663 CI tags, caps pre-embed lookback so expired
-   items don't waste embedding tokens, tightens dense zero-entity floor, appends Polymarket question).
+   items don't waste embedding tokens, caches LLM rejections in StateStore across 30-min cycles,
+   tightens dense zero-entity floor, appends Polymarket question).
 4. Specialist Convergence dual-preprint & extended LaTeX (`\\mathsf`, `\\mathbb`) dedup while
    preserving legitimate independent 2-venue waves at ~0.90 dense cosine.
-5. Yahoo Finance `query1` -> `query2` failover + hardened `finance.yahoo.com` SvelteKit SSR HTML
-   scraper (weekly/3-bar gap guard, 25-bar slice, redirect guard, 429 propagation, sidebar/trending
-   filters, and accurate `checked` accounting).
+5. Yahoo Finance `query1` -> `query2` failover + Yahoo SSR HTML guards + automatic TradingView
+   US equity scanner failover (`mode=tradingview`) when Yahoo returns 429 + empty `/history/` table.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from src.external_collectors import (
     collect_bluesky_public_feeds,
     collect_hf_trending_models,
 )
+from src.llm_client import DualLLMClient
 from src.market_catalysts import (
     _format_catalyst_metric,
     _is_daily_yahoo_chart,
@@ -100,7 +101,6 @@ def test_bluesky_filters_christmas_fanart_cartoons_while_keeping_science_and_tec
         _u("news.example.com", "/articles/vaccine-trial"),
     ) is True
 
-    # C++ and cryptography must match cleanly
     assert _is_bluesky_tech_signal(
         "New C++ 26 memory model notes",
         "Deep dive into C++ concurrency",
@@ -112,7 +112,6 @@ def test_bluesky_filters_christmas_fanart_cartoons_while_keeping_science_and_tec
         _u("bsky.app", "/profile/dev.bsky.social/post/crypto1"),
     ) is True
 
-    # Generic everyday non-tech English posts must NOT leak
     for noisy_text in (
         "My dog training session went great today!",
         "Baked fresh chocolate chip cookies for my neighbors",
@@ -283,9 +282,10 @@ def test_hf_summary_removes_template_boilerplate_and_upgma_cohesion_stops_snowba
     assert len(clusters) == 2
 
 
-def test_catalyst_context_filters_llamacpp_ci_tag_stale_polymarket_and_adds_question_label() -> None:
+def test_catalyst_context_filters_llamacpp_ci_tag_stale_polymarket_and_caches_llm_rejections(tmp_path) -> None:
     """Reproduces live-run Catalyst Context bugs: llama.cpp b13663 tag, 136h Techmeme item
-    (dropped BEFORE embedding), unrelated 0.72-cosine MoE paper, and bare metric."""
+    (dropped BEFORE embedding), unrelated 0.72-cosine MoE paper, bare metric, AND verifies
+    LLM rejections are persisted in StateStore so 30-min cycles don't re-burn LLM tokens."""
     now = datetime(2026, 12, 24, 19, 0, 0, tzinfo=timezone.utc)
     fresh_24h = (now - timedelta(hours=24)).isoformat()
     stale_136h = (now - timedelta(hours=136)).isoformat()
@@ -367,8 +367,54 @@ def test_catalyst_context_filters_llamacpp_ci_tag_stale_polymarket_and_adds_ques
     )
     assert [m["db_item_id"] for m in matches] == [3800]
     assert "Will OpenAI release GPT-6" in matches[0]["catalyst_metric"]
-    # Expired 136h Techmeme row must be filtered BEFORE embedding (zero wasted tokens)
     assert not any("Codex decisions rose 16x" in t for t in embedded_texts)
+
+    # Verify StateStore caches LLM rejections so repeat cycles 30m later make 0 LLM calls
+    llm_calls = 0
+
+    class AlwaysRejectLLMSession:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+            nonlocal llm_calls
+            llm_calls += 1
+            return _DummyResponse(
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"is_true_catalyst_context": false, "match_type": "none", "rationale": "Unrelated safety paper."}'
+                            }
+                        }
+                    ]
+                },
+            )
+
+    store = StateStore(str(tmp_path / "cat_rej.db"))
+    llm = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=AlwaysRejectLLMSession(),  # type: ignore[arg-type]
+        max_retries=1,
+    )
+    r1 = retrieve_catalyst_db_context(
+        catalysts=[poly_cat],
+        db_items=[db_items[3]],
+        llm_client=llm,
+        state_store=store,
+        cooldown_hours=36,
+        now_utc=now,
+    )
+    assert r1 == [] and llm_calls == 1
+
+    r2 = retrieve_catalyst_db_context(
+        catalysts=[poly_cat],
+        db_items=[db_items[3]],
+        llm_client=llm,
+        state_store=store,
+        cooldown_hours=36,
+        now_utc=now + timedelta(minutes=30),
+    )
+    assert r2 == [] and llm_calls == 1
 
 
 def test_specialist_convergence_collapses_latex_and_dual_preprint_archive_mirrors() -> None:
@@ -411,7 +457,6 @@ def test_specialist_convergence_collapses_latex_and_dual_preprint_archive_mirror
         now_utc=now,
     ) == []
 
-    # Two genuinely independent trade venues at 0.90 dense cosine MUST NOT be collapsed by near_dup_thresh
     indep_items = [
         BotDBItem(
             "ai_hardware", 201, "ai_hardware:201",
@@ -433,7 +478,6 @@ def test_specialist_convergence_collapses_latex_and_dual_preprint_archive_mirror
         enabled = True
 
         def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
-            # Pairwise cosine = 0.90 (above 0.78 threshold, below 0.93 near_dup_thresh)
             v1 = np.array([1.0, 0.0], dtype=np.float32)
             v2 = np.array([0.90, float(np.sqrt(1.0 - 0.90**2))], dtype=np.float32)
             return np.vstack([v1, v2]), "stub-dense"
@@ -493,8 +537,7 @@ def test_yahoo_query1_to_query2_failover_and_quiet_session_ok_status() -> None:
 
 
 def test_yahoo_sveltekit_ssr_html_scraper_fallback_when_both_query1_and_query2_return_429() -> None:
-    """Reproduces the DigitalOcean VPS scenario: both query1 and query2 return 429 (19 bytes),
-    while `finance.yahoo.com` SSR HTML pages return 200 with embedded `data-sveltekit-fetched` JSON."""
+    """When query1 & query2 return 429 and Yahoo SSR HTML includes daily chart JSON, HTML mode works."""
     now = datetime(2026, 12, 24, 19, 0, 0, tzinfo=timezone.utc)
     ts = [int((now - timedelta(days=20 - i)).timestamp()) for i in range(20)] + [
         int((now - timedelta(hours=2)).timestamp())
@@ -550,7 +593,6 @@ def test_yahoo_sveltekit_ssr_html_scraper_fallback_when_both_query1_and_query2_r
                 return _DummyResponse(
                     200,
                     text=_sveltekit_html([
-                        # Sidebar ticker-tape widget (no screener URL / canonicalName) -> MUST be ignored
                         (
                             _u(q1_host, "/v6/finance/quote/marketSummary"),
                             {
@@ -661,7 +703,6 @@ def test_yahoo_html_chart_ignores_intraday_weekly_and_slices_1y_series() -> None
     and `_fetch_yahoo_chart_bars_via_html` slices 252-day 1-year tables to the latest 25 bars."""
     now = datetime(2026, 12, 24, 19, 0, 0, tzinfo=timezone.utc)
 
-    # 3-bar same-day intraday series must be rejected
     three_bar_intraday = [
         (1766586600, "2026-12-24", 520.0, 10000.0),
         (1766586900, "2026-12-24", 520.1, 10000.0),
@@ -669,7 +710,6 @@ def test_yahoo_html_chart_ignores_intraday_weekly_and_slices_1y_series() -> None
     ]
     assert _is_daily_yahoo_chart("", {}, three_bar_intraday) == (False, 0)
 
-    # Unlabeled 52-week weekly series must be rejected (median gap = 7 days > 4.5 days)
     weekly_ts = [int((now - timedelta(days=7 * (52 - i))).timestamp()) for i in range(52)]
     weekly_bars = [
         (t, datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d"), 100.0 + i, 5e7)
@@ -677,15 +717,12 @@ def test_yahoo_html_chart_ignores_intraday_weekly_and_slices_1y_series() -> None
     ]
     assert _is_daily_yahoo_chart("", {}, weekly_bars) == (False, 0)
 
-    # 21-day daily benchmark vs 252-day 1-year stock chart with noisy early-year history:
-    # slicing to latest 25 bars keeps the recent quiet 20d baseline intact so +9.4% fires cleanly.
     daily_21_ts = [int((now - timedelta(days=20 - i)).timestamp()) for i in range(20)] + [
         int((now - timedelta(hours=2)).timestamp())
     ]
     daily_252_ts = [int((now - timedelta(days=251 - i)).timestamp()) for i in range(251)] + [
         int((now - timedelta(hours=2)).timestamp())
     ]
-    # Early 231 days had huge ±15% swings; latest 20 days are calm ±0.4%, today surges +9.4%
     noisy_early = [100.0 * (1.15 if i % 2 == 0 else 0.87) for i in range(231)]
     calm_recent = [100.0 + (0.4 if i % 2 == 0 else -0.3) for i in range(20)]
     stock_252_closes = noisy_early + calm_recent + [calm_recent[-1] * 1.094]
@@ -792,7 +829,6 @@ def test_yahoo_html_chart_ignores_intraday_weekly_and_slices_1y_series() -> None
     assert len(sigs) == 1 and len(cats) == 1
     assert cats[0].ticker == "PHOTX"
     assert cats[0].pct_change is not None and cats[0].pct_change >= 9.0
-    # Because 252d was sliced to latest 25d, rel_vol reflects recent 10M median (~2.6x), not early-year 50M (0.52x)
     assert cats[0].rel_volume is not None and cats[0].rel_volume >= 2.4
 
 
@@ -846,7 +882,6 @@ def test_yahoo_html_429_stops_without_bellwether_amplification_and_empty_html_re
     assert st.status == "error"
     assert not any("/quote/NVDA/" in u for u in seen_urls)
 
-    # Empty HTTP 200 HTML (no sveltekit chart data) on pinned ticker MUST report error, not checked=1 ok
     class EmptyHtmlChartSession:
         def get(
             self,
@@ -882,3 +917,157 @@ def test_yahoo_html_429_stops_without_bellwether_amplification_and_empty_html_re
     assert st2.status == "error"
     assert "checked=0" in st2.detail
     assert "0 daily bars" in st2.detail
+
+
+def test_tradingview_automatic_failover_on_yahoo_429_empty_history_and_holiday_short_circuit() -> None:
+    """Reproduces the exact DigitalOcean VPS reality:
+    1) `query1`/`query2` return 429 AND `/quote/QQQ/history/` returns HTTP 200 with 0 daily bars.
+    2) On a holiday/weekend (Dec 26 12:03 UTC vs Dec 24 18:00 UTC `regularMarketTime`), TradingView
+       fallback short-circuits cleanly as `status='ok'` (`market_closed_stale_benchmark, mode=tradingview`).
+    3) On an active trading day, TradingView scanner discovers NASDAQ tech/semi shocks, drops OTC
+       & non-tech stocks, computes shrunk-beta excess return vs SMH, and enriches with Yahoo headlines."""
+    q1_host = "query1.finance.yahoo.com"
+    yf_host = "finance.yahoo.com"
+
+    # Case 1: Holiday/weekend stale check (Dec 26 12:03 UTC vs Dec 24 18:00 UTC close = 42h > 36h)
+    dec26_now = datetime(2026, 12, 26, 12, 3, 11, tzinfo=timezone.utc)
+    dec24_close = int(datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc).timestamp())
+
+    class HolidayTradingViewSession:
+        def get(
+            self,
+            url: str,
+            params: dict[str, Any] | None = None,
+            headers: dict[str, str] | None = None,
+            timeout: int = 12,
+            allow_redirects: bool = True,
+        ) -> _DummyResponse:
+            if "query1.finance.yahoo.com" in url or "query2.finance.yahoo.com" in url:
+                return _DummyResponse(429, text="Too Many Requests!!")
+            if "/quote/QQQ/history/" in url:
+                return _DummyResponse(200, text="<html><body><table><tr><td>There are no data</td></tr></table></body></html>", url=url)
+            if "/quote/QQQ/" in url:
+                return _DummyResponse(
+                    200,
+                    text=_sveltekit_html([
+                        (
+                            _u(q1_host, "/v10/finance/quoteSummary/QQQ"),
+                            {"quoteSummary": {"result": [{"price": {"regularMarketTime": {"raw": dec24_close}}}]}},
+                        )
+                    ]),
+                    url=url,
+                )
+            return _DummyResponse(404)
+
+        def post(self, url: str, json: dict[str, Any] | None = None, timeout: int = 12) -> _DummyResponse:
+            raise AssertionError("Should not scan TradingView when Yahoo QQQ regularMarketTime is >36h stale!")
+
+    sigs_h, cats_h, st_h = collect_market_ticker_anomalies(
+        HolidayTradingViewSession(),  # type: ignore[arg-type]
+        now_utc=dec26_now,
+    )
+    assert st_h.status == "ok"
+    assert sigs_h == [] and cats_h == []
+    assert "market_closed_stale_benchmark" in st_h.detail
+    assert "mode=tradingview" in st_h.detail
+
+    # Case 2: Active trading day (Thu Dec 24 17:30 UTC, QQQ trade 5m ago) -> live TradingView shock!
+    active_now = datetime(2026, 12, 24, 17, 30, 0, tzinfo=timezone.utc)
+    fresh_trade = int((active_now - timedelta(minutes=5)).timestamp())
+    tv_posts = 0
+
+    class ActiveTradingViewSession:
+        def get(
+            self,
+            url: str,
+            params: dict[str, Any] | None = None,
+            headers: dict[str, str] | None = None,
+            timeout: int = 12,
+            allow_redirects: bool = True,
+        ) -> _DummyResponse:
+            if "query1.finance.yahoo.com" in url or "query2.finance.yahoo.com" in url:
+                return _DummyResponse(429, text="Too Many Requests!!")
+            if "/quote/QQQ/history/" in url:
+                return _DummyResponse(200, text="<html><body>Empty history table</body></html>", url=url)
+            if "/quote/QQQ/" in url:
+                return _DummyResponse(
+                    200,
+                    text=_sveltekit_html([
+                        (
+                            _u(q1_host, "/v10/finance/quoteSummary/QQQ"),
+                            {"quoteSummary": {"result": [{"price": {"regularMarketTime": {"raw": fresh_trade}}}]}},
+                        )
+                    ]),
+                    url=url,
+                )
+            if "/quote/PHOTX/" in url:
+                return _DummyResponse(
+                    200,
+                    text=_sveltekit_html([
+                        (
+                            _u(yf_host, "/xhr/ncp?queryRef=tickerStream"),
+                            {
+                                "data": {
+                                    "tickerStream": {
+                                        "stream": [
+                                            {
+                                                "content": {
+                                                    "title": "Photonix ships 200G EML silicon photonics lasers for 1.6T AI clusters",
+                                                    "pubDate": (active_now - timedelta(hours=2)).isoformat(),
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            },
+                        )
+                    ]),
+                    url=url,
+                )
+            return _DummyResponse(404)
+
+        def post(self, url: str, json: dict[str, Any] | None = None, timeout: int = 12) -> _DummyResponse:
+            nonlocal tv_posts
+            tv_posts += 1
+            body = json or {}
+            if "symbols" in body:
+                return _DummyResponse(
+                    200,
+                    {
+                        "totalCount": 2,
+                        "data": [
+                            {"s": "NASDAQ:QQQ", "d": ["QQQ", "Invesco QQQ", "NASDAQ", "fund", 680.84, 0.53, 18_400_000, 1.0, 0.92, 2.02, 1.36, None, "Miscellaneous", "ETF", "delayed"]},
+                            {"s": "NASDAQ:SMH", "d": ["SMH", "VanEck Semi ETF", "NASDAQ", "fund", 448.65, -0.67, 4_500_000, 1.0, 1.95, 3.72, 2.09, None, "Miscellaneous", "ETF", "delayed"]},
+                        ],
+                    },
+                )
+            # Gainers vs Losers
+            is_gainers = any(f.get("operation") == "greater" and f.get("left") == "change" for f in body.get("filter") or [])
+            if is_gainers:
+                return _DummyResponse(
+                    200,
+                    {
+                        "totalCount": 3,
+                        "data": [
+                            # Trap 1: OTC illiquid pink sheet -> must be dropped
+                            {"s": "OTC:VZHGF", "d": ["VZHGF", "VZ Holding AG", "OTC", "stock", 200.3, 120.2, 175, 1.97, 54.6, 0.0, 1.16, 8_400_000_000, "Finance", "Investment Managers", "delayed"]},
+                            # Trap 2: Non-tech Finance stock -> must be dropped
+                            {"s": "NYSE:BANKX", "d": ["BANKX", "Metro Regional Bank", "NYSE", "stock", 42.0, 11.5, 2_000_000, 3.2, 8.0, 2.1, 1.0, 5_000_000_000, "Finance", "Regional Banks", "delayed"]},
+                            # Real NASDAQ Semiconductor shock (+9.2% vs SMH -0.67%, 3.1x vol, beta 1.6 -> shrunk 1.45)
+                            {"s": "NASDAQ:PHOTX", "d": ["PHOTX", "Photonix Optical Systems Inc.", "NASDAQ", "stock", 84.5, 9.2, 3_500_000, 3.1, 8.9, 3.5, 1.6, 7_200_000_000, "Electronic Technology", "Semiconductors", "delayed"]},
+                        ],
+                    },
+                )
+            return _DummyResponse(200, {"totalCount": 0, "data": []})
+
+    sigs_a, cats_a, st_a = collect_market_ticker_anomalies(
+        ActiveTradingViewSession(),  # type: ignore[arg-type]
+        now_utc=active_now,
+    )
+    assert st_a.status == "ok"
+    assert "mode=tradingview" in st_a.detail
+    assert tv_posts == 3
+    assert len(sigs_a) == 1 and len(cats_a) == 1
+    assert cats_a[0].ticker == "PHOTX"
+    assert "vs SMH" in cats_a[0].label
+    assert "Photonix ships 200G EML silicon photonics lasers" in sigs_a[0].summary[:220]
