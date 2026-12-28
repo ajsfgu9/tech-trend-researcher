@@ -38,18 +38,23 @@ FALLBACK_BELLWETHER_TICKERS: tuple[str, ...] = (
 # Optional technical product-alias enrichment for well-known US & global tickers (NOT a discovery
 # filter: any dynamically discovered public company derives aliases automatically from its name
 # and industry, and gets extra product codenames here when available).
+# Dual-listed companies appear under BOTH home-market and US ADR tickers so ADR dedup never drops
+# curated product codenames (`hbm4`, `cowos`, `qwen`, `euv`, etc.).
 TICKER_ENTITY_PROFILES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
     "NVDA": ("NVIDIA", ("nvidia", "blackwell", "rubin", "cuda", "nvlink", "gb200", "gb300"), ("gpu", "accelerator", "inference", "packaging")),
     "TSM": ("TSMC", ("tsmc", "cowos", "cowos-l", "cowos-s", "tsmc a16", "n2"), ("foundry", "wafer", "interposer", "packaging", "2nm")),
     "2330.TW": ("TSMC", ("tsmc", "cowos", "cowos-l", "cowos-s", "tsmc a16", "n2"), ("foundry", "wafer", "interposer", "packaging", "2nm")),
+    "UMC": ("UMC", ("umc", "united microelectronics"), ("foundry", "wafer", "semiconductor")),
     "2303.TW": ("UMC", ("umc", "united microelectronics"), ("foundry", "wafer", "semiconductor")),
     "2454.TW": ("MediaTek", ("mediatek", "dimensity"), ("soc", "asic", "mobile", "ai chip")),
     "2317.TW": ("Hon Hai (Foxconn)", ("foxconn", "hon hai"), ("ai server", "gb200", "rack", "liquid cooling")),
+    "ASX": ("ASE Technology", ("ase technology", "aseh"), ("osat", "advanced packaging", "cowos", "chiplet")),
     "3711.TW": ("ASE Technology", ("ase technology", "aseh"), ("osat", "advanced packaging", "cowos", "chiplet")),
     "8035.T": ("Tokyo Electron", ("tokyo electron",), ("semiconductor equipment", "etch", "deposition", "wafer")),
     "6857.T": ("Advantest", ("advantest",), ("ate", "chip testing", "hbm", "semiconductor equipment")),
     "6146.T": ("Disco", ("disco corp", "disco corporation"), ("wafer dicing", "grinding", "hbm", "packaging")),
     "6920.T": ("Lasertec", ("lasertec",), ("euv", "photomask", "inspection", "lithography")),
+    "SKHY": ("SK Hynix", ("sk hynix", "hynix", "hbm4", "hbm3e"), ("hbm", "dram", "memory", "packaging")),
     "000660.KS": ("SK Hynix", ("sk hynix", "hynix", "hbm4", "hbm3e"), ("hbm", "dram", "memory", "packaging")),
     "005930.KS": ("Samsung Electronics", ("samsung electronics", "samsung foundry"), ("hbm", "dram", "foundry", "2nm")),
     "ASML": ("ASML", ("asml", "high-na", "euv", "exe:5000", "exe:5200"), ("lithography", "pellicle", "wafer", "scanner")),
@@ -58,9 +63,17 @@ TICKER_ENTITY_PROFILES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] 
     "BESI.AS": ("BE Semiconductor", ("besi", "be semiconductor"), ("hybrid bonding", "advanced packaging", "hbm")),
     "IFX.DE": ("Infineon Technologies", ("infineon", "infineon technologies"), ("power semiconductor", "sic", "gan", "datacenter power")),
     "ENR.DE": ("Siemens Energy", ("siemens energy",), ("grid", "gas turbine", "transformer", "datacenter power")),
+    "SAP": ("SAP", ("sap",), ("enterprise software", "cloud", "erp", "ai")),
+    "SAP.DE": ("SAP", ("sap",), ("enterprise software", "cloud", "erp", "ai")),
+    "STM": ("STMicroelectronics", ("stmicroelectronics", "stmicro"), ("power semiconductor", "sic", "gan", "mcu")),
+    "STMPA.PA": ("STMicroelectronics", ("stmicroelectronics", "stmicro"), ("power semiconductor", "sic", "gan", "mcu")),
     "0981.HK": ("SMIC", ("smic",), ("foundry", "wafer", "semiconductor", "duv")),
+    "BABA": ("Alibaba", ("alibaba", "qwen", "alicloud"), ("llm", "open-weight", "cloud", "ai")),
     "9988.HK": ("Alibaba", ("alibaba", "qwen", "alicloud"), ("llm", "open-weight", "cloud", "ai")),
+    "TCEHY": ("Tencent", ("tencent", "hunyuan"), ("llm", "cloud", "ai", "inference")),
     "0700.HK": ("Tencent", ("tencent", "hunyuan"), ("llm", "cloud", "ai", "inference")),
+    "BIDU": ("Baidu", ("baidu", "ernie", "kunlun", "apollo"), ("llm", "robotaxi", "autonomous driving", "ai chip")),
+    "9888.HK": ("Baidu", ("baidu", "ernie", "kunlun", "apollo"), ("llm", "robotaxi", "autonomous driving", "ai chip")),
     "1810.HK": ("Xiaomi", ("xiaomi",), ("ev", "autonomous driving", "soc", "edge ai")),
     "MU": ("Micron", ("micron", "hbm4", "hbm3e"), ("hbm", "dram", "memory", "bandwidth")),
     "AVGO": ("Broadcom", ("broadcom", "tomahawk", "xpu"), ("asic", "custom silicon", "networking", "co-packaged optics")),
@@ -183,10 +196,10 @@ _DIRECT_TECH_SECTORS = frozenset(
 
 _SEMI_BENCHMARK_KNOWN_TICKERS = frozenset(
     {
-        "NVDA", "TSM", "2330.TW", "2303.TW", "2454.TW", "3711.TW",
+        "NVDA", "TSM", "2330.TW", "UMC", "2303.TW", "2454.TW", "3711.TW",
         "6857.T", "8035.T", "6146.T", "6920.T",
-        "000660.KS", "005930.KS",
-        "ASML", "ASML.AS", "ASM.AS", "BESI.AS", "IFX.DE", "0981.HK",
+        "SKHY", "000660.KS", "005930.KS",
+        "ASML", "ASML.AS", "ASM.AS", "BESI.AS", "IFX.DE", "STM", "STMPA.PA", "0981.HK",
         "MU", "AVGO", "AMD", "INTC", "ARM", "ALAB", "CRDO",
         "COHR", "LITE", "AAOI", "FN", "MRVL", "AMAT", "LRCX", "KLAC", "SNPS", "CDNS",
         "TXN", "QCOM", "ADI", "NXPI", "ON", "MCHP", "MPWR", "TER", "ONTO", "CAMT",

@@ -7,10 +7,11 @@ Zero extra pip dependencies (pure `requests` + stdlib — safe for 1 vCPU / 1 GB
      to USD so institutional floors (`>= $1B` market cap, `>= $5M` daily volume) are exact
      apples-to-apples across exchanges without dropping low-nominal Asian bellwethers
      (e.g., UMC, SMIC, Lenovo, SoftBank Corp).
-   - Evaluates freshness independently per region (Yahoo `/quote/{probe}/`, optional
-     Finnhub `/api/v1/quote` fallback for US, and local-timezone weekend guards) so Asian
-     and European trading sessions fire normally even when US markets are closed. Each row's
-     own TradingView session time then rules out holidays and halted stocks.
+   - Evaluates freshness independently per region (Yahoo `/quote/{probe}/` with immediate
+     403/429 short-circuiting, optional Finnhub `/api/v1/quote` fallback for US, and
+     local-timezone weekend guards) so Asian and European trading sessions fire normally
+     even when US markets are closed. Each row's own TradingView session time then rules
+     out holidays and halted stocks.
    - Benchmarks US stocks against `SMH`/`QQQ` and non-US stocks against same-day regional
      ETFs (`TWSE:0050`, `TSE:1321`, `KRX:069500`, `EURONEXT:TDT`, `XETR:EXS1`, `HKEX:3033`).
      Mega-weight index constituents (`2330.TW`, `ASML.AS`, `000660.KS`, `005930.KS`, `0700.HK`,
@@ -18,10 +19,11 @@ Zero extra pip dependencies (pure `requests` + stdlib — safe for 1 vCPU / 1 GB
      regional ETF with self-concentration damping. A region without a benchmark is skipped and
      reported, because a market-wide rally would otherwise look like a shock in every stock.
    - Deduplicates dual-listed ADRs / home shares (`TSM`/`2330.TW`, `ASML`/`ASML.AS`,
-     `BABA`/`9988.HK`), both within a scan and across cycles through a shared alert ID, and
-     applies balanced US + International slot selection with a log-scaled institutional
-     market-cap conviction lift so US stocks stay well-valued while major international
-     shocks are never crowded out.
+     `BABA`/`9988.HK`) and dual-class US shares (`GOOG`/`GOOGL`), both within a scan and
+     across cycles through a shared alert ID, and applies balanced US + International slot
+     selection and Step 6 news budget reservation with a log-scaled institutional market-cap
+     conviction lift so US stocks stay well-valued while major international shocks are never
+     crowded out or starved of headlines.
 2. Finnhub Official REST Fallback (`FINNHUB_API_KEY`, sent via `X-Finnhub-Token` header):
    - Step 6 News Fallback (`GET /api/v1/company-news`): triggers automatically whenever
      Yahoo `/quote/{sym}/` (or `/v1/finance/search`) returns 0 fresh headlines or hits
@@ -36,6 +38,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -148,6 +151,14 @@ _HOME_TO_US_LISTING: dict[str, str] = {
     "SN.L": "SNN",
     "STLAP.PA": "STLA",
     "STMPA.PA": "STM",
+}
+
+# Dual-class US share pairs collapsed to one canonical company key (preventing 2 slots & 2 alerts)
+_DUAL_CLASS_US_CANONICAL: dict[str, str] = {
+    "GOOGL": "GOOG",
+    "FOXA": "FOX",
+    "NWSA": "NWS",
+    "ZG": "Z",
 }
 
 # Tencent's US line trades over the counter, so it is not used for Finnhub lookups
@@ -542,11 +553,7 @@ def _fetch_finnhub_last_trade_utc(
 
 
 def _is_obvious_region_weekend_stale(region: _TradingViewRegion, now_utc: datetime) -> bool:
-    """Local-timezone weekend guard when quote freshness HTML is unavailable.
-
-    Sunday >= 04:00 local time through Monday < 09:00 local time is guaranteed >= 35-36h past
-    Friday's local equity close (aligning exactly with Sun 09:00 UTC .. Mon 14:00 UTC for US EST).
-    """
+    """Local-timezone weekend guard when quote freshness HTML is unavailable."""
     local_dt = now_utc + timedelta(hours=int(region.utc_offset_hours))
     wd = local_dt.weekday()
     if wd == 6 and local_dt.hour >= 4:
@@ -638,13 +645,7 @@ def _benchmark_return_for(
     stock_open: datetime | None,
     same_market: bool,
 ) -> float | None:
-    """Return the benchmark move that belongs to a stock's session, without look-ahead.
-
-    Within one market both must be from the same day. Across markets (an Asian or European stock
-    against `SMH`/`QQQ`) it is the US session that opened in the 24 hours before the stock's own.
-    Neither rule depends on the current time, so a finished Asian session keeps its benchmark after
-    New York opens, as `_lookup_benchmark_return` does on the Yahoo path.
-    """
+    """Return the benchmark move that belongs to a stock's session, without look-ahead."""
     for bench_open, pct in sessions:
         if stock_open is None or bench_open is None:
             return pct if same_market else None
@@ -698,18 +699,15 @@ def _summarize_errors(errors: list[str]) -> str:
 
 
 def _company_key(sym: str) -> str:
-    """One key per company: dual-listed home symbols share their US ticker, others are their own."""
-    return _HOME_TO_US_LISTING.get(sym, sym)
+    """One key per company: dual-listed home symbols share their US ticker; dual-class US shares collapse."""
+    mapped = _HOME_TO_US_LISTING.get(sym, sym)
+    return _DUAL_CLASS_US_CANONICAL.get(mapped, mapped)
 
 
 def _deduplicate_dual_listed_candidates(
     scored_candidates: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Collapse dual-listed ADR / home-exchange duplicates (e.g. `TSM` vs `2330.TW`, `ASML` vs `ASML.AS`).
-
-    Keeps the stronger shock, preferring the US ADR when strengths are within 3.0 points
-    (since US ADRs have deeper USD liquidity and richer English news coverage).
-    """
+    """Collapse dual-listed ADR / home-exchange and dual-class US duplicates (`TSM`/`2330.TW`, `GOOG`/`GOOGL`)."""
     best_by_entity: dict[str, dict[str, Any]] = {}
 
     for cand in scored_candidates:
@@ -742,18 +740,7 @@ def _select_balanced_global_candidates(
     scored_candidates: list[dict[str, Any]],
     max_items: int,
 ) -> list[dict[str, Any]]:
-    """Select up to `max_items` candidates balancing US valuation priority with international shocks.
-
-    - When only US OR only international shocks exist (e.g. Asia open while US is closed),
-      100% of `max_items` go to the active markets.
-    - When BOTH US and international shocks exist in the same cycle:
-      * Reserves up to `max_items // 3` (at least 1 when `max_items >= 2`) for international
-        shocks (capped at 2 per non-US country in Pass 1 for geographic diversity) so major
-        TSMC / ASML / Advantest / SK Hynix / SMIC shocks are never crowded out by US volume.
-      * Reserves the remaining majority (`max_items - intl_reserve`, ~67%) for US shocks so
-        US stocks always remain well-valued and cannot be flooded by volatile regional small-caps.
-      * Backfills any unused slots strictly by merit `(tier, strength, driver_move)`.
-    """
+    """Select up to `max_items` candidates balancing US valuation priority with international shocks."""
     limit = max(1, int(max_items))
     us_cands = sorted([c for c in scored_candidates if c.get("is_us")], key=_merit_key, reverse=True)
     intl_cands = sorted([c for c in scored_candidates if not c.get("is_us")], key=_merit_key, reverse=True)
@@ -864,15 +851,30 @@ def _collect_market_anomalies_via_tradingview(
             active_region_configs.append(_TRADINGVIEW_REGION_REGISTRY[extra_slug])
             configured_slugs.add(extra_slug)
 
-    # 1. Per-region freshness & holiday/weekend check
+    # Prune regions we do not need to probe (avoids wasted Yahoo probes in watchlist mode)
+    probe_regions = [
+        r for r in active_region_configs
+        if r.is_us or r.slug in discovery_slugs or r.slug in pinned_by_region
+    ]
+
+    # 1. Per-region freshness & holiday/weekend check with immediate Yahoo 403/429 short-circuit
     fresh_regions: list[tuple[_TradingViewRegion, datetime | None, float]] = []
     oldest_fresh_trade = now_utc - timedelta(hours=float(max_bar_age_hours))
     any_stale_confirmed = False
     us_is_fresh = False
+    html_rate_limited = False
 
-    for reg in active_region_configs:
+    for reg in probe_regions:
         probe_sym = broad_sym if reg.is_us else reg.freshness_probe_sym
-        last_trade_dt, probe_status = fetch_yahoo_last_trade_fn(session, probe_sym)
+        last_trade_dt: datetime | None = None
+        probe_status: int | None = None
+        if not html_rate_limited:
+            last_trade_dt, probe_status = fetch_yahoo_last_trade_fn(session, probe_sym)
+            if probe_status in (403, 429):
+                html_rate_limited = True
+        else:
+            probe_status = 429
+
         if last_trade_dt is None and reg.is_us and fh_key:
             last_trade_dt = _fetch_finnhub_last_trade_utc(session, probe_sym, api_key=fh_key)
 
@@ -1077,8 +1079,6 @@ def _collect_market_anomalies_via_tradingview(
             continue
         checked += 1
 
-        # The row's own session decides its date and age: a halted stock, or a holiday the region's
-        # probe could not see, still shows the move of its last session.
         session_open = _epoch_to_utc(row.get("time"))
         last_trade_dt = reg_last_dt
         if session_open is not None:
@@ -1216,34 +1216,71 @@ def _collect_market_anomalies_via_tradingview(
         )
 
     deduped_candidates = _deduplicate_dual_listed_candidates(scored_candidates)
-    shortlist_budget = max(int(max_items), min(len(deduped_candidates), int(max_items) + 4))
-    # Balance exactly the slots that will be shown, then append spares by merit for candidates that
-    # news enrichment rejects. Balancing the larger budget would let US names fill every shown slot.
-    balanced_shortlist = _select_balanced_global_candidates(deduped_candidates, max_items=max_items)
-    picked_syms = {c["sym"] for c in balanced_shortlist}
-    spares = sorted(
-        (c for c in deduped_candidates if c["sym"] not in picked_syms), key=_merit_key, reverse=True
+    # Balance exactly the `max_items` slots that will be shown, and keep separate US/intl spares
+    # so any rejected conditional candidate is replaced by the same side first before cross-filling.
+    primary_list = _select_balanced_global_candidates(deduped_candidates, max_items=max_items)
+    picked_syms = {c["sym"] for c in primary_list}
+    us_spares = deque(
+        sorted(
+            (c for c in deduped_candidates if c["sym"] not in picked_syms and c.get("is_us")),
+            key=_merit_key,
+            reverse=True,
+        )
     )
-    balanced_shortlist += spares[: max(0, shortlist_budget - len(balanced_shortlist))]
+    intl_spares = deque(
+        sorted(
+            (c for c in deduped_candidates if c["sym"] not in picked_syms and not c.get("is_us")),
+            key=_merit_key,
+            reverse=True,
+        )
+    )
 
-    # 5. Step 6 News Enrichment: Yahoo `/quote/{sym}/` first, with automatic Finnhub fallback
+    # 5. Step 6 News Enrichment: Yahoo `/quote/{sym}/` with reserved international HTML budget +
+    #    automatic Finnhub fallback whenever Yahoo returns 0 fresh headlines or is rate-limited.
     signals: list[ExternalSignal] = []
     catalysts: list[MarketCatalyst] = []
-    enrich_limit = min(max_items, max(max_html_checks, 8))
-    html_rate_limited = False
+    enrich_limit = max(0, min(int(max_items), int(max_html_checks)))
+    n_primary_us = sum(1 for c in primary_list if c.get("is_us"))
+    n_primary_intl = len(primary_list) - n_primary_us
+    intl_html_reserve = (
+        min(n_primary_intl, max(1, (enrich_limit + 1) // 3))
+        if (n_primary_us > 0 and n_primary_intl > 0 and len(primary_list) > enrich_limit and enrich_limit >= 2)
+        else 0
+    )
+    remaining_primary_intl = n_primary_intl
+    html_enrich_calls = 0
+    intl_html_calls = 0
     finnhub_rate_limited = False
     finnhub_used = False
 
-    for cand in balanced_shortlist:
-        if len(catalysts) >= max_items:
-            break
+    queue: deque[tuple[dict[str, Any], bool]] = deque((c, True) for c in primary_list)
+    max_attempts = max(int(max_items), int(max_items) + 8)
+    attempts = 0
+
+    while queue and len(catalysts) < max_items and attempts < max_attempts:
+        cand, is_primary = queue.popleft()
+        attempts += 1
+        if is_primary and not cand.get("is_us"):
+            remaining_primary_intl = max(0, remaining_primary_intl - 1)
+
         sym = cand["sym"]
         company_name = cand["company_name"]
         sector = cand["sector"]
         industry = cand["industry"]
         news_titles: list[str] = []
 
-        if not html_rate_limited and len(catalysts) < enrich_limit:
+        # Reserve `intl_html_reserve` Yahoo HTML calls for primary international shocks so US names
+        # (which also have Finnhub fallback) cannot exhaust the entire HTML budget first.
+        needed_for_intl = min(remaining_primary_intl, max(0, intl_html_reserve - intl_html_calls))
+        allow_yahoo_html = (
+            not html_rate_limited
+            and html_enrich_calls < enrich_limit
+            and (not cand["is_us"] or (enrich_limit - html_enrich_calls) > needed_for_intl)
+        )
+        if allow_yahoo_html:
+            html_enrich_calls += 1
+            if not cand["is_us"]:
+                intl_html_calls += 1
             q_meta, news_titles, s_rl = enrich_yahoo_html_fn(session, sym, now_utc)
             if s_rl:
                 html_rate_limited = True
@@ -1270,6 +1307,13 @@ def _collect_market_anomalies_via_tradingview(
 
         if not cand["is_pinned"]:
             if not _is_tech_or_deeptech_equity(sym, company_name, sector, industry, news_titles):
+                # Prefer a spare from the same side to keep the US/international balance intact
+                same_q = us_spares if cand["is_us"] else intl_spares
+                other_q = intl_spares if cand["is_us"] else us_spares
+                if same_q:
+                    queue.append((same_q.popleft(), False))
+                elif other_q:
+                    queue.append((other_q.popleft(), False))
                 continue
 
         company, aliases, domain_kws = _derive_dynamic_company_aliases(

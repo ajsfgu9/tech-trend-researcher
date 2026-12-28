@@ -4,17 +4,19 @@ Zero extra pip dependencies (pure `requests` + stdlib + `numpy` — safe for 1 v
 and strictly external (zero circular leakage from upstream bot SQLite databases):
 
 1. Global Market-Wide Equity Valuation-Shock Detector (`collect_market_ticker_anomalies`):
-   - Resilient 3-tier `$0` market data chain (controlled via `MARKET_DATA_PROVIDER=auto|tradingview|yahoo`):
-     1) Yahoo Finance JSON API (`query1` -> `query2` failover with browser headers).
-     2) Yahoo Finance SSR HTML (`finance.yahoo.com`) SvelteKit parser when daily chart JSON is present.
-     3) **Global Multi-Region TradingView Public Scanner** (`src/market_global_scanner.py`)
-        automatic failover when Yahoo blocks datacenter IPs (`HTTP 429` + empty `/history/` table):
-        scans US (`america`) plus major international AI/semiconductor hubs (`taiwan`, `japan`,
-        `korea`, `netherlands`, `germany`, `hongkong` via `MARKET_TRADINGVIEW_REGIONS`) with
-        exact USD FX normalization, independent per-region holiday/weekend freshness checks,
-        regional ETF / `SMH` / `QQQ` beta-adjusted excess returns, dual-listing ADR dedup, and
-        balanced US + International slot allocation so US stocks remain well-valued while major
-        international shocks are never dropped.
+   - Controlled via `MARKET_DATA_PROVIDER=tradingview|auto|yahoo`:
+     * Default (`tradingview` when the session supports POST): queries **Global Multi-Region
+       TradingView Public Scanner** (`src/market_global_scanner.py`) directly — skipping
+       Yahoo `query1`/`query2` and `/quote/QQQ/history/` probes that return HTTP 429 / empty
+       tables on cloud VPS IPs.
+     * `auto`: tries Yahoo Finance JSON API (`query1` -> `query2`) -> Yahoo SSR HTML ->
+       TradingView failover.
+     * `yahoo`: Yahoo Finance only.
+   - Global multi-region coverage (`america`, `taiwan`, `japan`, `korea`, `netherlands`,
+     `germany`, `hongkong` via `MARKET_TRADINGVIEW_REGIONS`) with exact USD FX normalization,
+     independent per-region freshness & holiday guards, regional ETF / `SMH` / `QQQ`
+     beta-adjusted excess returns, dual-listing ADR & dual-class US dedup, and balanced
+     US + International slot & headline-budget allocation.
    - Step 6 News Enrichment: Yahoo `/quote/{sym}/` (or `/v1/finance/search`) with automatic
      **Finnhub REST API fallback** (`/api/v1/company-news`, `FINNHUB_API_KEY` via
      `X-Finnhub-Token` header) whenever Yahoo returns 0 fresh headlines or rate-limits (`403`/`429`).
@@ -39,6 +41,7 @@ import requests
 
 from src.market_global_scanner import (
     DEFAULT_TRADINGVIEW_REGIONS,
+    _DUAL_CLASS_US_CANONICAL,
     _FX_PER_USD,
     _MEGA_LOCAL_INDEX_CONSTITUENTS,
     _NON_US_TO_FINNHUB_US_ADR,
@@ -1160,6 +1163,7 @@ def _collect_market_anomalies_via_tradingview(
     now_utc: datetime,
     regions: list[str] | tuple[str, ...] | None = None,
     finnhub_api_key: str | None = None,
+    max_html_checks: int = _MAX_HTML_CHART_CHECKS,
 ) -> tuple[list[ExternalSignal], list[MarketCatalyst], CollectorStatus]:
     """Delegate to the multi-region global TradingView scanner + Finnhub Step 6 fallback."""
     return _collect_global_tv_anomalies(
@@ -1180,7 +1184,7 @@ def _collect_market_anomalies_via_tradingview(
         now_utc=now_utc,
         fetch_yahoo_last_trade_fn=_fetch_yahoo_last_trade_utc_with_status,
         enrich_yahoo_html_fn=_enrich_ticker_via_yahoo_html,
-        max_html_checks=_MAX_HTML_CHART_CHECKS,
+        max_html_checks=max_html_checks,
         regions=regions,
         finnhub_api_key=finnhub_api_key,
     )
@@ -1344,7 +1348,15 @@ def collect_market_ticker_anomalies(
     else:
         use_dynamic = bool(discover_market_wide)
 
-    provider_pref = os.getenv("MARKET_DATA_PROVIDER", "auto").strip().lower()
+    # Default directly to TradingView when the session supports POST (skips Yahoo Step 1/2
+    # query1/query2/history 429 probes on cloud VPS IPs), while preserving Yahoo-only `get`-only
+    # stubs and explicit `MARKET_DATA_PROVIDER=auto|yahoo`.
+    raw_provider = os.getenv("MARKET_DATA_PROVIDER")
+    if raw_provider is not None and raw_provider.strip():
+        provider_pref = raw_provider.strip().lower()
+    else:
+        provider_pref = "tradingview" if callable(getattr(session, "post", None)) else "yahoo"
+
     fh_key = _resolve_finnhub_api_key(finnhub_api_key)
 
     eff_min_excess = (
@@ -1390,7 +1402,7 @@ def collect_market_ticker_anomalies(
     if not use_dynamic and not pinned_tickers:
         return [], [], CollectorStatus("market_anomaly", False, "disabled", 0, "No valid tickers configured")
 
-    # Direct TradingView mode if explicitly requested via MARKET_DATA_PROVIDER=tradingview
+    # Direct TradingView path (default when session supports POST, or MARKET_DATA_PROVIDER=tradingview)
     if provider_pref == "tradingview":
         return _collect_market_anomalies_via_tradingview(
             session=session,
@@ -1417,8 +1429,7 @@ def collect_market_ticker_anomalies(
     use_html_mode = False
 
     # Stage 1: Fetch sector benchmarks (`QQQ` first, then `SMH`) BEFORE running US screeners.
-    # If Yahoo JSON API AND Yahoo SSR HTML both fail on `QQQ` (e.g. cloud IP 429 + empty HTML table),
-    # automatically fail over to TradingView's public global equity scanner (`mode=tradingview`).
+    # Only entered when `MARKET_DATA_PROVIDER=auto|yahoo` (or `get`-only sessions).
     bench_series_map: dict[str, list[tuple[int, str, float]]] = {}
     broad_stale = False
     if eff_broad_bench:
@@ -1502,7 +1513,6 @@ def collect_market_ticker_anomalies(
     discovered_count = 0
     screeners_ok = False
 
-    # Stage 2: Market-wide dynamic discovery (skipped when US markets are closed / `broad_stale`)
     if use_dynamic and not broad_stale and not rate_limited:
         candidates, disc_errors, rate_limited, screeners_ok = discover_yahoo_market_movers(
             session=session,
@@ -1576,7 +1586,6 @@ def collect_market_ticker_anomalies(
     search_rate_limited = False
     finnhub_rate_limited = False
 
-    # Stage 3 & 4: Verify beta-adjusted idiosyncratic statistical shock + enrich dynamically
     for cand in ordered_cands:
         if rate_limited:
             break
