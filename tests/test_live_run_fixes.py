@@ -7,8 +7,7 @@
    tightens dense zero-entity floor, appends Polymarket question).
 4. Specialist Convergence dual-preprint & extended LaTeX (`\\mathsf`, `\\mathbb`) dedup while
    preserving legitimate independent 2-venue waves at ~0.90 dense cosine.
-5. Yahoo Finance `query1` -> `query2` failover + Yahoo SSR HTML guards + automatic TradingView
-   US equity scanner failover (`mode=tradingview`) when Yahoo returns 429 + empty `/history/` table.
+5. TradingView equity scanner holiday short-circuit & active shock detection with headline enrichment.
 """
 
 from __future__ import annotations
@@ -28,7 +27,6 @@ from src.external_collectors import (
 from src.llm_client import DualLLMClient
 from src.market_catalysts import (
     _format_catalyst_metric,
-    _is_daily_yahoo_chart,
     collect_market_ticker_anomalies,
     retrieve_catalyst_db_context,
 )
@@ -492,444 +490,15 @@ def test_specialist_convergence_collapses_latex_and_dual_preprint_archive_mirror
     assert conv[0]["independent_publishers"] == 2
 
 
-def test_yahoo_query1_to_query2_failover_and_quiet_session_ok_status() -> None:
-    """When query1 returns 403/429, Yahoo helpers automatically fail over to query2;
-    and a quiet trading day with 0 screener movers returns `ok` even if trending/US errors."""
-    now = datetime(2026, 12, 24, 15, 0, 0, tzinfo=timezone.utc)
-    ts = [int((now - timedelta(days=20 - i)).timestamp()) for i in range(21)]
-    closes = [100.0 + (0.4 if i % 2 == 0 else -0.3) for i in range(21)]
-    vols = [10_000_000] * 21
-    seen_urls: list[str] = []
-
-    class FailoverYahooSession:
-        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 10) -> _DummyResponse:
-            seen_urls.append(url)
-            if "query1.finance.yahoo.com" in url:
-                return _DummyResponse(429, text="Rate limited on query1")
-            if "/v8/finance/chart/" in url:
-                return _DummyResponse(
-                    200,
-                    {
-                        "chart": {
-                            "result": [
-                                {
-                                    "meta": {"instrumentType": "ETF"},
-                                    "timestamp": ts,
-                                    "indicators": {"quote": [{"close": closes, "volume": vols}]},
-                                }
-                            ]
-                        }
-                    },
-                )
-            if "/screener/predefined/saved" in url:
-                return _DummyResponse(200, {"finance": {"result": [{"quotes": []}]}})
-            if "/trending/US" in url:
-                return _DummyResponse(503, text="Upstream busy")
-            return _DummyResponse(404)
-
-    sigs, cats, st = collect_market_ticker_anomalies(
-        FailoverYahooSession(),  # type: ignore[arg-type]
-        now_utc=now,
-    )
-    assert any("query2.finance.yahoo.com" in u for u in seen_urls)
-    assert sigs == [] and cats == []
-    assert st.status == "ok"
-
-
-def test_yahoo_sveltekit_ssr_html_scraper_fallback_when_both_query1_and_query2_return_429() -> None:
-    """When query1 & query2 return 429 and Yahoo SSR HTML includes daily chart JSON, HTML mode works."""
-    now = datetime(2026, 12, 24, 19, 0, 0, tzinfo=timezone.utc)
-    ts = [int((now - timedelta(days=20 - i)).timestamp()) for i in range(20)] + [
-        int((now - timedelta(hours=2)).timestamp())
-    ]
-    base_closes = [100.0 + (0.4 if i % 2 == 0 else -0.3) for i in range(20)]
-    base_vols = [10_000_000] * 20
-    seen_urls: list[str] = []
+def test_tradingview_direct_holiday_short_circuit_and_active_shock_detection() -> None:
+    """Verifies direct TradingView scanning:
+    1) On a holiday/weekend (Dec 26 12:03 UTC vs Dec 24 18:00 UTC `regularMarketTime`),
+       short-circuits cleanly as `status='ok'` (`market_closed_stale_benchmark, mode=tradingview`).
+    2) On an active trading day, discovers NASDAQ tech/semi shocks, drops OTC & non-tech stocks,
+       computes shrunk-beta excess return vs SMH, and enriches with Yahoo headlines."""
     q1_host = "query1.finance.yahoo.com"
     yf_host = "finance.yahoo.com"
 
-    def _chart_body(sym: str, closes: list[float], vols: list[float], inst: str = "EQUITY") -> dict[str, Any]:
-        return {
-            "chart": {
-                "result": [
-                    {
-                        "meta": {"symbol": sym, "instrumentType": inst},
-                        "timestamp": ts,
-                        "indicators": {"quote": [{"close": closes, "volume": vols}]},
-                    }
-                ]
-            }
-        }
-
-    class BlockedQueryApiHtmlWorksSession:
-        def get(
-            self,
-            url: str,
-            params: dict[str, Any] | None = None,
-            headers: dict[str, str] | None = None,
-            timeout: int = 10,
-            allow_redirects: bool = True,
-        ) -> _DummyResponse:
-            seen_urls.append(url)
-            if "query1.finance.yahoo.com" in url or "query2.finance.yahoo.com" in url:
-                return _DummyResponse(429, text="Too Many Requests!!")
-            if "/quote/QQQ/history/" in url:
-                return _DummyResponse(
-                    200,
-                    text=_sveltekit_html([
-                        (_u(q1_host, "/v8/finance/chart/QQQ"), _chart_body("QQQ", base_closes + [base_closes[-1] * 1.002], base_vols + [35_000_000], "ETF")),
-                    ]),
-                    url=url,
-                )
-            if "/quote/SMH/history/" in url:
-                return _DummyResponse(
-                    200,
-                    text=_sveltekit_html([
-                        (_u(q1_host, "/v8/finance/chart/SMH"), _chart_body("SMH", base_closes + [base_closes[-1] * 0.995], base_vols + [25_000_000], "ETF")),
-                    ]),
-                    url=url,
-                )
-            if "/markets/stocks/gainers/" in url:
-                return _DummyResponse(
-                    200,
-                    text=_sveltekit_html([
-                        (
-                            _u(q1_host, "/v6/finance/quote/marketSummary"),
-                            {
-                                "finance": {
-                                    "result": [
-                                        {
-                                            "quotes": [
-                                                {"symbol": f"TAPE{i}", "quoteType": "EQUITY", "regularMarketChangePercent": {"raw": 15.0}}
-                                                for i in range(6)
-                                            ]
-                                        }
-                                    ]
-                                }
-                            },
-                        ),
-                        (
-                            _u(q1_host, "/v1/finance/screener/predefined/saved?scrIds=day_gainers"),
-                            {
-                                "finance": {
-                                    "result": [
-                                        {
-                                            "quotes": [
-                                                {
-                                                    "symbol": "PHOTX",
-                                                    "quoteType": "EQUITY",
-                                                    "longName": "Photonix Optical Systems Inc.",
-                                                    "sectorDisp": "Technology",
-                                                    "industryDisp": "Semiconductors",
-                                                    "marketCap": {"raw": 7_200_000_000},
-                                                    "regularMarketChangePercent": {"raw": 9.4},
-                                                    "regularMarketTime": {"raw": ts[-1]},
-                                                }
-                                            ]
-                                        }
-                                    ]
-                                }
-                            },
-                        ),
-                    ]),
-                    url=url,
-                )
-            if "/markets/stocks/" in url:
-                return _DummyResponse(200, text=_sveltekit_html([]), url=url)
-            if "/quote/PHOTX/history/" in url:
-                return _DummyResponse(
-                    200,
-                    text=_sveltekit_html([
-                        (_u(q1_host, "/v8/finance/chart/PHOTX"), _chart_body("PHOTX", base_closes + [base_closes[-1] * 1.094], base_vols + [32_000_000])),
-                    ]),
-                    url=url,
-                )
-            if "/quote/PHOTX/" in url:
-                return _DummyResponse(
-                    200,
-                    text=_sveltekit_html([
-                        (
-                            _u(q1_host, "/v10/finance/quoteSummary/PHOTX"),
-                            {
-                                "quoteSummary": {
-                                    "result": [
-                                        {
-                                            "assetProfile": {"sector": "Technology", "industry": "Semiconductors"},
-                                            "price": {"longName": "Photonix Optical Systems Inc.", "quoteType": "EQUITY"},
-                                        }
-                                    ]
-                                }
-                            },
-                        ),
-                        (
-                            _u(yf_host, "/xhr/ncp?queryRef=tickerStream"),
-                            {
-                                "data": {
-                                    "tickerStream": {
-                                        "stream": [
-                                            {
-                                                "content": {
-                                                    "title": "Photonix ships 200G EML silicon photonics lasers for 1.6T AI clusters",
-                                                    "pubDate": (now - timedelta(hours=3)).isoformat(),
-                                                }
-                                            }
-                                        ]
-                                    }
-                                }
-                            },
-                        ),
-                    ]),
-                    url=url,
-                )
-            return _DummyResponse(404)
-
-    sigs, cats, st = collect_market_ticker_anomalies(
-        BlockedQueryApiHtmlWorksSession(),  # type: ignore[arg-type]
-        now_utc=now,
-    )
-    assert st.status == "ok"
-    assert "mode=html" in st.detail
-    assert len(sigs) == 1 and len(cats) == 1
-    assert cats[0].ticker == "PHOTX"
-    assert "vs SMH" in cats[0].label
-    assert "Photonix ships 200G EML silicon photonics lasers" in sigs[0].summary[:220]
-    assert not any("TAPE" in u for u in seen_urls)
-    query_calls = [u for u in seen_urls if "query1.finance.yahoo.com" in u or "query2.finance.yahoo.com" in u]
-    assert len(query_calls) == 2
-
-
-def test_yahoo_html_chart_ignores_intraday_weekly_and_slices_1y_series() -> None:
-    """Verifies `_is_daily_yahoo_chart` rejects 3-bar intraday AND unlabeled 52-week weekly charts,
-    and `_fetch_yahoo_chart_bars_via_html` slices 252-day 1-year tables to the latest 25 bars."""
-    now = datetime(2026, 12, 24, 19, 0, 0, tzinfo=timezone.utc)
-
-    three_bar_intraday = [
-        (1766586600, "2026-12-24", 520.0, 10000.0),
-        (1766586900, "2026-12-24", 520.1, 10000.0),
-        (1766587200, "2026-12-24", 520.2, 10000.0),
-    ]
-    assert _is_daily_yahoo_chart("", {}, three_bar_intraday) == (False, 0)
-
-    weekly_ts = [int((now - timedelta(days=7 * (52 - i))).timestamp()) for i in range(52)]
-    weekly_bars = [
-        (t, datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d"), 100.0 + i, 5e7)
-        for i, t in enumerate(weekly_ts)
-    ]
-    assert _is_daily_yahoo_chart("", {}, weekly_bars) == (False, 0)
-
-    daily_21_ts = [int((now - timedelta(days=20 - i)).timestamp()) for i in range(20)] + [
-        int((now - timedelta(hours=2)).timestamp())
-    ]
-    daily_252_ts = [int((now - timedelta(days=251 - i)).timestamp()) for i in range(251)] + [
-        int((now - timedelta(hours=2)).timestamp())
-    ]
-    noisy_early = [100.0 * (1.15 if i % 2 == 0 else 0.87) for i in range(231)]
-    calm_recent = [100.0 + (0.4 if i % 2 == 0 else -0.3) for i in range(20)]
-    stock_252_closes = noisy_early + calm_recent + [calm_recent[-1] * 1.094]
-    stock_252_vols = [50_000_000] * 231 + [10_000_000] * 20 + [26_000_000]
-
-    day_start = datetime(2026, 12, 24, 14, 30, 0, tzinfo=timezone.utc)
-    intraday_ts = [int((day_start + timedelta(minutes=5 * i)).timestamp()) for i in range(120)]
-    intraday_closes = [109.0 + 0.02 * (i % 5) for i in range(120)]
-    intraday_vols = [150_000] * 120
-
-    q1_host = "query1.finance.yahoo.com"
-
-    def _chart(
-        sym: str,
-        ts_list: list[int],
-        closes: list[float],
-        vols: list[float],
-        granularity: str | None = "1d",
-        inst: str = "EQUITY",
-    ) -> dict[str, Any]:
-        meta: dict[str, Any] = {"symbol": sym, "instrumentType": inst}
-        if granularity is not None:
-            meta["dataGranularity"] = granularity
-        return {
-            "chart": {
-                "result": [
-                    {
-                        "meta": meta,
-                        "timestamp": ts_list,
-                        "indicators": {"quote": [{"close": closes, "volume": vols}]},
-                    }
-                ]
-            }
-        }
-
-    class HardenedHtmlChartSession:
-        def get(
-            self,
-            url: str,
-            params: dict[str, Any] | None = None,
-            headers: dict[str, str] | None = None,
-            timeout: int = 10,
-            allow_redirects: bool = True,
-        ) -> _DummyResponse:
-            if "query1.finance.yahoo.com" in url or "query2.finance.yahoo.com" in url:
-                return _DummyResponse(429, text="Too Many Requests!!")
-            if "/quote/QQQ/history/" in url:
-                return _DummyResponse(
-                    200,
-                    text=_sveltekit_html([
-                        (_u(q1_host, "/v8/finance/chart/QQQ?interval=5m&range=1d"), _chart("QQQ", intraday_ts, intraday_closes, intraday_vols, "5m", "ETF")),
-                        (_u(q1_host, "/v8/finance/chart/QQQ?interval=1d&range=1mo"), _chart("QQQ", daily_21_ts, calm_recent + [calm_recent[-1] * 1.001], [30_000_000] * 21, "1d", "ETF")),
-                    ]),
-                    url=url,
-                )
-            if "/quote/SMH/history/" in url:
-                return _DummyResponse(
-                    200,
-                    text=_sveltekit_html([
-                        (_u(q1_host, "/v8/finance/chart/SMH?interval=1d&range=1mo"), _chart("SMH", daily_21_ts, calm_recent + [calm_recent[-1] * 0.998], [22_000_000] * 21, "1d", "ETF")),
-                    ]),
-                    url=url,
-                )
-            if "/quote/PHOTX/history/" in url:
-                return _DummyResponse(
-                    200,
-                    text=_sveltekit_html([
-                        (_u(q1_host, "/v8/finance/chart/PHOTX?interval=5m&range=1d"), _chart("PHOTX", intraday_ts, intraday_closes, intraday_vols, "5m")),
-                        (_u(q1_host, "/v8/finance/chart/PHOTX"), _chart("PHOTX", weekly_ts, [100.0 + i for i in range(52)], [50_000_000] * 52, None)),
-                        (_u(q1_host, "/v8/finance/chart/PHOTX?interval=1d&range=1y"), _chart("PHOTX", daily_252_ts, stock_252_closes, stock_252_vols, "1d")),
-                    ]),
-                    url=url,
-                )
-            if "/quote/PHOTX/" in url:
-                return _DummyResponse(
-                    200,
-                    text=_sveltekit_html([
-                        (
-                            _u(q1_host, "/v10/finance/quoteSummary/PHOTX"),
-                            {
-                                "quoteSummary": {
-                                    "result": [
-                                        {
-                                            "assetProfile": {"sector": "Technology", "industry": "Semiconductors"},
-                                            "price": {"longName": "Photonix Optical Systems Inc.", "quoteType": "EQUITY"},
-                                        }
-                                    ]
-                                }
-                            },
-                        )
-                    ]),
-                    url=url,
-                )
-            return _DummyResponse(404)
-
-    sigs, cats, st = collect_market_ticker_anomalies(
-        HardenedHtmlChartSession(),  # type: ignore[arg-type]
-        tickers=["PHOTX"],
-        discover_market_wide=False,
-        now_utc=now,
-    )
-    assert st.status == "ok"
-    assert "mode=html" in st.detail
-    assert len(sigs) == 1 and len(cats) == 1
-    assert cats[0].ticker == "PHOTX"
-    assert cats[0].pct_change is not None and cats[0].pct_change >= 9.0
-    assert cats[0].rel_volume is not None and cats[0].rel_volume >= 2.4
-
-
-def test_yahoo_html_429_stops_without_bellwether_amplification_and_empty_html_reports_error() -> None:
-    """1) If `finance.yahoo.com` screeners return 429 in HTML mode, stop immediately instead of
-    merging 16 fallback bellwethers.
-    2) If HTML chart pages return HTTP 200 consent/empty HTML (0 bars), `checked` stays 0 and
-    status reports `error` instead of false `ok`."""
-    now = datetime(2026, 12, 24, 19, 0, 0, tzinfo=timezone.utc)
-    daily_ts = [int((now - timedelta(days=20 - i)).timestamp()) for i in range(20)] + [
-        int((now - timedelta(hours=2)).timestamp())
-    ]
-    closes = [100.0 + (0.4 if i % 2 == 0 else -0.3) for i in range(21)]
-    vols = [10_000_000] * 21
-    q1_host = "query1.finance.yahoo.com"
-    seen_urls: list[str] = []
-
-    class HtmlScreenerRateLimitedSession:
-        def get(
-            self,
-            url: str,
-            params: dict[str, Any] | None = None,
-            headers: dict[str, str] | None = None,
-            timeout: int = 10,
-            allow_redirects: bool = True,
-        ) -> _DummyResponse:
-            seen_urls.append(url)
-            if "query1.finance.yahoo.com" in url or "query2.finance.yahoo.com" in url:
-                return _DummyResponse(429, text="Too Many Requests!!")
-            if "/quote/QQQ/history/" in url or "/quote/SMH/history/" in url:
-                sym = "QQQ" if "QQQ" in url else "SMH"
-                return _DummyResponse(
-                    200,
-                    text=_sveltekit_html([
-                        (
-                            _u(q1_host, f"/v8/finance/chart/{sym}?interval=1d"),
-                            {"chart": {"result": [{"meta": {"symbol": sym, "dataGranularity": "1d"}, "timestamp": daily_ts, "indicators": {"quote": [{"close": closes, "volume": vols}]}}]}},
-                        )
-                    ]),
-                    url=url,
-                )
-            if "/markets/stocks/gainers/" in url:
-                return _DummyResponse(429, text="HTML rate limit")
-            raise AssertionError(f"Should not call {url} after HTML screener 429!")
-
-    sigs, cats, st = collect_market_ticker_anomalies(
-        HtmlScreenerRateLimitedSession(),  # type: ignore[arg-type]
-        now_utc=now,
-    )
-    assert sigs == [] and cats == []
-    assert st.status == "error"
-    assert not any("/quote/NVDA/" in u for u in seen_urls)
-
-    class EmptyHtmlChartSession:
-        def get(
-            self,
-            url: str,
-            params: dict[str, Any] | None = None,
-            headers: dict[str, str] | None = None,
-            timeout: int = 10,
-            allow_redirects: bool = True,
-        ) -> _DummyResponse:
-            if "query1.finance.yahoo.com" in url or "query2.finance.yahoo.com" in url:
-                return _DummyResponse(429, text="Too Many Requests!!")
-            if "/quote/QQQ/history/" in url or "/quote/SMH/history/" in url:
-                sym = "QQQ" if "QQQ" in url else "SMH"
-                return _DummyResponse(
-                    200,
-                    text=_sveltekit_html([
-                        (
-                            _u(q1_host, f"/v8/finance/chart/{sym}?interval=1d"),
-                            {"chart": {"result": [{"meta": {"symbol": sym, "dataGranularity": "1d"}, "timestamp": daily_ts, "indicators": {"quote": [{"close": closes, "volume": vols}]}}]}},
-                        )
-                    ]),
-                    url=url,
-                )
-            return _DummyResponse(200, text="<html><body>Consent page</body></html>", url=url)
-
-    sigs2, cats2, st2 = collect_market_ticker_anomalies(
-        EmptyHtmlChartSession(),  # type: ignore[arg-type]
-        tickers=["NVDA"],
-        discover_market_wide=False,
-        now_utc=now,
-    )
-    assert sigs2 == [] and cats2 == []
-    assert st2.status == "error"
-    assert "checked=0" in st2.detail
-    assert "0 daily bars" in st2.detail
-
-
-def test_tradingview_automatic_failover_on_yahoo_429_empty_history_and_holiday_short_circuit() -> None:
-    """Reproduces the exact DigitalOcean VPS reality:
-    1) `query1`/`query2` return 429 AND `/quote/QQQ/history/` returns HTTP 200 with 0 daily bars.
-    2) On a holiday/weekend (Dec 26 12:03 UTC vs Dec 24 18:00 UTC `regularMarketTime`), TradingView
-       fallback short-circuits cleanly as `status='ok'` (`market_closed_stale_benchmark, mode=tradingview`).
-    3) On an active trading day, TradingView scanner discovers NASDAQ tech/semi shocks, drops OTC
-       & non-tech stocks, computes shrunk-beta excess return vs SMH, and enriches with Yahoo headlines."""
-    q1_host = "query1.finance.yahoo.com"
-    yf_host = "finance.yahoo.com"
-
-    # Case 1: Holiday/weekend stale check (Dec 26 12:03 UTC vs Dec 24 18:00 UTC close = 42h > 36h)
     dec26_now = datetime(2026, 12, 26, 12, 3, 11, tzinfo=timezone.utc)
     dec24_close = int(datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc).timestamp())
 
@@ -942,10 +511,6 @@ def test_tradingview_automatic_failover_on_yahoo_429_empty_history_and_holiday_s
             timeout: int = 12,
             allow_redirects: bool = True,
         ) -> _DummyResponse:
-            if "query1.finance.yahoo.com" in url or "query2.finance.yahoo.com" in url:
-                return _DummyResponse(429, text="Too Many Requests!!")
-            if "/quote/QQQ/history/" in url:
-                return _DummyResponse(200, text="<html><body><table><tr><td>There are no data</td></tr></table></body></html>", url=url)
             if "/quote/QQQ/" in url:
                 return _DummyResponse(
                     200,
@@ -971,7 +536,6 @@ def test_tradingview_automatic_failover_on_yahoo_429_empty_history_and_holiday_s
     assert "market_closed_stale_benchmark" in st_h.detail
     assert "mode=tradingview" in st_h.detail
 
-    # Case 2: Active trading day (Thu Dec 24 17:30 UTC, QQQ trade 5m ago) -> live TradingView shock!
     active_now = datetime(2026, 12, 24, 17, 30, 0, tzinfo=timezone.utc)
     fresh_trade = int((active_now - timedelta(minutes=5)).timestamp())
     tv_posts = 0
@@ -985,10 +549,6 @@ def test_tradingview_automatic_failover_on_yahoo_429_empty_history_and_holiday_s
             timeout: int = 12,
             allow_redirects: bool = True,
         ) -> _DummyResponse:
-            if "query1.finance.yahoo.com" in url or "query2.finance.yahoo.com" in url:
-                return _DummyResponse(429, text="Too Many Requests!!")
-            if "/quote/QQQ/history/" in url:
-                return _DummyResponse(200, text="<html><body>Empty history table</body></html>", url=url)
             if "/quote/QQQ/" in url:
                 return _DummyResponse(
                     200,
@@ -1041,7 +601,6 @@ def test_tradingview_automatic_failover_on_yahoo_429_empty_history_and_holiday_s
                         ],
                     },
                 )
-            # Gainers vs Losers
             is_gainers = any(f.get("operation") == "greater" and f.get("left") == "change" for f in body.get("filter") or [])
             if is_gainers:
                 return _DummyResponse(
@@ -1049,11 +608,8 @@ def test_tradingview_automatic_failover_on_yahoo_429_empty_history_and_holiday_s
                     {
                         "totalCount": 3,
                         "data": [
-                            # Trap 1: OTC illiquid pink sheet -> must be dropped
                             {"s": "OTC:VZHGF", "d": ["VZHGF", "VZ Holding AG", "OTC", "stock", 200.3, 120.2, 175, 1.97, 54.6, 0.0, 1.16, 8_400_000_000, "Finance", "Investment Managers", "delayed"]},
-                            # Trap 2: Non-tech Finance stock -> must be dropped
                             {"s": "NYSE:BANKX", "d": ["BANKX", "Metro Regional Bank", "NYSE", "stock", 42.0, 11.5, 2_000_000, 3.2, 8.0, 2.1, 1.0, 5_000_000_000, "Finance", "Regional Banks", "delayed"]},
-                            # Real NASDAQ Semiconductor shock (+9.2% vs SMH -0.67%, 3.1x vol, beta 1.6 -> shrunk 1.45)
                             {"s": "NASDAQ:PHOTX", "d": ["PHOTX", "Photonix Optical Systems Inc.", "NASDAQ", "stock", 84.5, 9.2, 3_500_000, 3.1, 8.9, 3.5, 1.6, 7_200_000_000, "Electronic Technology", "Semiconductors", "delayed"]},
                         ],
                     },

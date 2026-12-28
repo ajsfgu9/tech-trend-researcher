@@ -1,4 +1,4 @@
-"""Regression tests for Phase 2: Dynamic Market-Wide Valuation Shocks, Polymarket Catalyst
+"""Regression tests for Phase 2: Global TradingView Valuation Shocks, Polymarket Catalyst
 Triggers, Entity-Catalyst Reverse Retrieval, and Isolated Cross-Bot Specialist Convergence Radar."""
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ from src.market_catalysts import (
     DEFAULT_MARKET_TICKERS,
     _catalyst_embedding_text,
     _derive_dynamic_company_aliases,
-    _estimate_intraday_volume_fraction,
     _format_catalyst_metric,
     _match_catalyst_entities_in_item,
     collect_market_ticker_anomalies,
@@ -37,43 +36,21 @@ from src.telegram_notifier import format_telegram_report_html
 
 
 class _DummyResponse:
-    def __init__(self, status_code: int = 200, payload: Any = None, text: str = "") -> None:
+    def __init__(self, status_code: int = 200, payload: Any = None, text: str = "", url: str = "") -> None:
         self.status_code = status_code
         self.ok = 200 <= status_code < 300
         self._payload = payload
         self.text = text or (json.dumps(payload) if payload is not None else "")
+        self.url = url
 
     def json(self) -> Any:
         return self._payload
 
 
-def _chart_payload(
-    ts: list[int],
-    closes: list[float],
-    vols: list[float],
-    inst_type: str = "EQUITY",
-    reg_period: dict[str, int] | None = None,
-    reg_mkt_time: int | None = None,
-) -> dict[str, Any]:
-    meta: dict[str, Any] = {"instrumentType": inst_type}
-    if reg_period is not None:
-        meta["currentTradingPeriod"] = {"regular": reg_period}
-    if reg_mkt_time is not None:
-        meta["regularMarketTime"] = reg_mkt_time
-    return {
-        "chart": {
-            "result": [
-                {
-                    "meta": meta,
-                    "timestamp": ts,
-                    "indicators": {"quote": [{"close": closes, "volume": vols}]},
-                }
-            ]
-        }
-    }
-
-
-def test_ticker_validator_and_market_anomaly_collector_filters_normal_and_stale_bars() -> None:
+def test_ticker_validator_and_tradingview_market_anomaly_collector_filters_normal_and_stale() -> None:
+    """Validates ticker sanitizer, L3 causal layer mapping, TradingView shrunk-beta shock filtering,
+    and rejection of normal/low-z/stale/non-tech stocks."""
+    assert DEFAULT_MARKET_TICKERS == ()
     assert validate_ticker_symbol("$nvda") == "NVDA"
     assert validate_ticker_symbol("2330.TW") == "2330.TW"
     assert validate_ticker_symbol("BRK-B") == "BRK-B"
@@ -83,411 +60,59 @@ def test_ticker_validator_and_market_anomaly_collector_filters_normal_and_stale_
     assert get_platform_causal_layer("market_anomaly") == "L3"
     assert get_platform_causal_layer("polymarket") == "L3"
 
-    now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=timezone.utc)
-    called_urls: list[str] = []
+    now = datetime(2026, 12, 14, 17, 0, 0, tzinfo=timezone.utc)
+    open_ts = int(datetime(2026, 12, 14, 14, 30, 0, tzinfo=timezone.utc).timestamp())
+    stale_ts = int((now - timedelta(hours=60)).timestamp())
+    prev_ts = int(datetime(2026, 12, 11, 14, 30, 0, tzinfo=timezone.utc).timestamp())
 
-    class FakeYahooSession:
-        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 10) -> _DummyResponse:
-            called_urls.append(url)
-            base_ts = [int((now - timedelta(days=22 - i)).timestamp()) for i in range(20)]
-            base_closes = [100.0 + (1.0 if i % 2 == 0 else -0.8) for i in range(20)]
-            base_vols = [10_000_000] * 20
-            if url.endswith("/ASML"):
-                ts = base_ts + [int((now - timedelta(hours=2)).timestamp())]
-                closes = base_closes + [base_closes[-1] * 0.938]  # -6.2% drop
-                vols = base_vols + [28_000_000]  # 2.8x vol
-            elif url.endswith("/NVDA"):
-                ts = base_ts + [int((now - timedelta(hours=2)).timestamp())]
-                closes = base_closes + [base_closes[-1] * 1.008]  # +0.8% normal
-                vols = base_vols + [10_500_000]
-            elif url.endswith("/OKLO"):
-                # High-beta ticker swinging ±6.5% routinely (z < 1.8 and normal 1.0x volume -> NOT an anomaly)
-                hb_closes = [100.0 * (1.06 if i % 2 == 0 else 0.94) for i in range(20)]
-                ts = base_ts + [int((now - timedelta(hours=2)).timestamp())]
-                closes = hb_closes + [hb_closes[-1] * 1.065]
-                vols = base_vols + [10_000_000]
-            elif url.endswith("/TSM"):
-                ts = base_ts + [int((now - timedelta(hours=60)).timestamp())]  # Stale weekend bar
-                closes = base_closes + [base_closes[-1] * 1.07]
-                vols = base_vols + [25_000_000]
-            elif url.endswith("/MU"):
-                return _DummyResponse(429, text="Too Many Requests")
-            else:
-                return _DummyResponse(200, {"chart": {"result": []}})
+    class FakeTradingViewWatchlistSession:
+        def get(self, url: str, params=None, headers=None, timeout: int = 12, allow_redirects: bool = True) -> _DummyResponse:
+            return _DummyResponse(404)
+
+        def post(self, url: str, json: dict[str, Any] | None = None, timeout: int = 12) -> _DummyResponse:
+            body = json or {}
+            tickers_req = set((body.get("symbols") or {}).get("tickers") or [])
+            if "NASDAQ:QQQ" in tickers_req:
+                return _DummyResponse(
+                    200,
+                    {
+                        "data": [
+                            {"s": "NASDAQ:QQQ", "d": ["QQQ", "Invesco QQQ", "NASDAQ", "fund", 520.0, 0.2, 20e6, 1.0, 1.0, 2.0, 1.0, None, "Misc", "ETF", "delayed", "USD", open_ts, prev_ts, 0.0]},
+                            {"s": "NASDAQ:SMH", "d": ["SMH", "VanEck Semi ETF", "NASDAQ", "fund", 260.0, 0.1, 6e6, 1.0, 1.5, 2.6, 1.0, None, "Misc", "ETF", "delayed", "USD", open_ts, prev_ts, 0.0]},
+                        ]
+                    },
+                )
             return _DummyResponse(
                 200,
                 {
-                    "chart": {
-                        "result": [
-                            {
-                                "timestamp": ts,
-                                "indicators": {"quote": [{"close": closes, "volume": vols}]},
-                            }
-                        ]
-                    }
+                    "data": [
+                        # True shock: ASML drops -6.8% on 2.8x vol
+                        {"s": "NASDAQ:ASML", "d": ["ASML", "ASML Holding N.V.", "NASDAQ", "dr", 720.0, -6.8, 3_000_000, 2.8, 5.5, 2.4, 1.2, 290e9, "Electronic Technology", "Semiconductors", "delayed", "USD", open_ts]},
+                        # Normal move: NVDA +0.8% -> ignored
+                        {"s": "NASDAQ:NVDA", "d": ["NVDA", "NVIDIA Corporation", "NASDAQ", "stock", 140.0, 0.8, 50_000_000, 1.0, 2.0, 3.0, 1.5, 3400e9, "Electronic Technology", "Semiconductors", "delayed", "USD", open_ts]},
+                        # Routine high-vol swing: OKLO +4.0% on Volatility.M=8.0 (z=0.7 < 1.8) & 1.0x vol -> ignored
+                        {"s": "NYSE:OKLO", "d": ["OKLO", "Oklo Inc.", "NYSE", "stock", 24.0, 4.0, 4_000_000, 1.0, 6.0, 8.0, 1.4, 3e9, "Utilities", "Alternative Power Generation", "delayed", "USD", open_ts]},
+                        # Stale session (>36h old): TSM -> ignored
+                        {"s": "NYSE:TSM", "d": ["TSM", "Taiwan Semiconductor Manufacturing", "NYSE", "dr", 200.0, 7.5, 15_000_000, 2.5, 5.0, 2.5, 1.2, 900e9, "Electronic Technology", "Semiconductors", "delayed", "USD", stale_ts]},
+                    ]
                 },
             )
 
     sigs, cats, st = collect_market_ticker_anomalies(
-        FakeYahooSession(),  # type: ignore[arg-type]
-        tickers=["ASML", "NVDA", "OKLO", "TSM", "../evil", "MU", "AMD"],
+        FakeTradingViewWatchlistSession(),  # type: ignore[arg-type]
+        tickers=["ASML", "NVDA", "OKLO", "TSM", "../evil"],
+        discover_market_wide=False,
+        tradingview_regions=["america"],
         now_utc=now,
     )
     assert st.status == "ok"
+    assert "mode=tradingview" in st.detail
     assert len(sigs) == 1 and len(cats) == 1
     assert cats[0].ticker == "ASML"
     assert cats[0].pct_change is not None and cats[0].pct_change < -6.0
     assert cats[0].rel_volume is not None and cats[0].rel_volume >= 2.7
+    assert "vs SMH" in cats[0].label
     assert sigs[0].platform == "market_anomaly"
-    assert not any(u.endswith("/AMD") for u in called_urls)
-
-
-def test_dynamic_market_wide_discovery_beta_adjustment_tech_budget_and_headline_first_match_text() -> None:
-    """Market-wide Yahoo screener discovery catches novel tech movers outside any static watchlist,
-    drops non-tech screener movers BEFORE spending chart calls, suppresses macro-beta drops vs SMH,
-    normalizes intraday partial-day volume pace, and leads ExternalSignal.summary with live Yahoo
-    headlines so ExternalSignal.match_text() (`summary[:220]`) preserves them for Output 1 clustering."""
-    assert DEFAULT_MARKET_TICKERS == ()
-    now = datetime(2026, 12, 14, 15, 30, 0, tzinfo=timezone.utc)  # 10:30 AM EST (1h into 6.5h session)
-    reg_start = int(datetime(2026, 12, 14, 14, 30, 0, tzinfo=timezone.utc).timestamp())
-    reg_end = int(datetime(2026, 12, 14, 21, 0, 0, tzinfo=timezone.utc).timestamp())
-    today_ts = int(now.timestamp())
-    base_ts = [int((now - timedelta(days=22 - i)).timestamp()) for i in range(20)]
-    ts_all = base_ts + [today_ts]
-    base_closes = [100.0 + (0.6 if i % 2 == 0 else -0.5) for i in range(20)]
-    base_vols = [10_000_000] * 20
-    chart_calls: list[str] = []
-
-    class FakeDynamicYahooSession:
-        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 10) -> _DummyResponse:
-            params = params or {}
-            if "/screener/predefined/saved" in url:
-                scr = params.get("scrIds")
-                if scr == "day_gainers":
-                    non_tech_flood = [
-                        {
-                            "symbol": f"BURGR{i}",
-                            "quoteType": "EQUITY",
-                            "longName": f"Burger Fiesta Holdings {i} Corp.",
-                            "sector": "Consumer Cyclical",
-                            "industry": "Restaurants",
-                            "marketCap": 4_200_000_000,
-                            "regularMarketChangePercent": 25.0 + i * 0.1,
-                            "regularMarketTime": today_ts,
-                        }
-                        for i in range(20)
-                    ]
-                    return _DummyResponse(
-                        200,
-                        {
-                            "finance": {
-                                "result": [
-                                    {
-                                        "quotes": non_tech_flood
-                                        + [
-                                            {
-                                                "symbol": "PHOTX",
-                                                "quoteType": "EQUITY",
-                                                "longName": "Photonix Optical Systems Inc.",
-                                                "sector": "Technology",
-                                                "industry": "Semiconductors",
-                                                "marketCap": 6_500_000_000,
-                                                "regularMarketChangePercent": 5.8,
-                                                "regularMarketTime": today_ts,
-                                            },
-                                            {
-                                                "symbol": "PNNY",
-                                                "quoteType": "EQUITY",
-                                                "longName": "Penny Quantum Corp.",
-                                                "sector": "Technology",
-                                                "industry": "Semiconductors",
-                                                "marketCap": 120_000_000,
-                                                "regularMarketChangePercent": 35.0,
-                                                "regularMarketTime": today_ts,
-                                            },
-                                            {
-                                                "symbol": "SOXL",
-                                                "quoteType": "ETF",
-                                                "longName": "Direxion Daily Semiconductor Bull 3X",
-                                                "marketCap": 9_000_000_000,
-                                                "regularMarketChangePercent": 10.0,
-                                                "regularMarketTime": today_ts,
-                                            },
-                                        ]
-                                    }
-                                ]
-                            }
-                        },
-                    )
-                if scr == "day_losers":
-                    return _DummyResponse(
-                        200,
-                        {
-                            "finance": {
-                                "result": [
-                                    {
-                                        "quotes": [
-                                            {
-                                                "symbol": "NVDA",
-                                                "quoteType": "EQUITY",
-                                                "longName": "NVIDIA Corporation",
-                                                "sector": "Technology",
-                                                "industry": "Semiconductors",
-                                                "marketCap": 3_200_000_000_000,
-                                                "regularMarketChangePercent": -4.2,
-                                                "regularMarketTime": today_ts,
-                                            }
-                                        ]
-                                    }
-                                ]
-                            }
-                        },
-                    )
-                return _DummyResponse(200, {"finance": {"result": [{"quotes": []}]}})
-
-            if "/trending/US" in url:
-                return _DummyResponse(
-                    200,
-                    {"finance": {"result": [{"quotes": [{"symbol": "MICRO"}]}]}},
-                )
-
-            if "/v8/finance/chart/" in url:
-                chart_calls.append(url)
-                if url.endswith("/QQQ"):
-                    return _DummyResponse(
-                        200,
-                        _chart_payload(ts_all, base_closes + [base_closes[-1] * 0.985], base_vols + [40_000_000], "ETF"),
-                    )
-                if url.endswith("/SMH"):
-                    return _DummyResponse(
-                        200,
-                        _chart_payload(ts_all, base_closes + [base_closes[-1] * 0.962], base_vols + [25_000_000], "ETF"),
-                    )
-                if url.endswith("/PHOTX"):
-                    hb_closes = [100.0 * (1.04 if i % 2 == 0 else 0.96) for i in range(20)]
-                    return _DummyResponse(
-                        200,
-                        _chart_payload(
-                            ts_all,
-                            hb_closes + [hb_closes[-1] * 1.058],
-                            base_vols + [5_000_000],
-                            reg_period={"start": reg_start, "end": reg_end},
-                            reg_mkt_time=today_ts,
-                        ),
-                    )
-                if url.endswith("/NVDA"):
-                    return _DummyResponse(
-                        200,
-                        _chart_payload(ts_all, base_closes + [base_closes[-1] * 0.958], base_vols + [22_000_000]),
-                    )
-                if url.endswith("/MICRO"):
-                    return _DummyResponse(200, _chart_payload(ts_all, [2.0] * 20 + [2.5], [100_000] * 20 + [400_000]))
-
-            if "/v1/finance/search" in url and params.get("q") == "PHOTX":
-                return _DummyResponse(
-                    200,
-                    {
-                        "quotes": [
-                            {
-                                "symbol": "PHOTX",
-                                "longname": "Photonix Optical Systems Inc.",
-                                "sector": "Technology",
-                                "industry": "Semiconductors",
-                                "quoteType": "EQUITY",
-                            }
-                        ],
-                        "news": [
-                            {
-                                "title": "Photonix ships 200G EML silicon photonics lasers for 1.6T optical transceivers",
-                                "providerPublishTime": today_ts,
-                            }
-                        ],
-                    },
-                )
-            return _DummyResponse(404)
-
-    sigs, cats, st = collect_market_ticker_anomalies(
-        FakeDynamicYahooSession(),  # type: ignore[arg-type]
-        max_chart_checks=5,
-        now_utc=now,
-    )
-    assert st.status == "ok"
-    assert not any("BURGR" in u for u in chart_calls)
-    assert len(sigs) == 1 and len(cats) == 1
-    c = cats[0]
-    assert c.ticker == "PHOTX"
-    assert "vs SMH" in c.label
-    assert c.rel_volume is not None and c.rel_volume >= 1.9
-    assert "vol pace" in c.label
-    assert "Photonix ships 200G EML silicon photonics lasers" in sigs[0].summary[:220]
-    assert "Photonix ships 200G EML silicon photonics lasers" in sigs[0].match_text()
-    assert "photonix optical" in c.entity_aliases or "photonix optical systems" in c.entity_aliases
-    assert "silicon photonics" in c.domain_keywords
-    assert sigs[0].platform == "market_anomaly"
-
-    open_5m = datetime(2026, 12, 14, 14, 35, 0, tzinfo=timezone.utc)
-    assert (
-        _estimate_intraday_volume_fraction(
-            {"currentTradingPeriod": {"regular": {"start": reg_start, "end": reg_end}}, "regularMarketTime": int(open_5m.timestamp())},
-            int(open_5m.timestamp()),
-            open_5m,
-        )
-        == 0.20
-    )
-    after_close = datetime(2026, 12, 14, 21, 30, 0, tzinfo=timezone.utc)
-    assert (
-        _estimate_intraday_volume_fraction(
-            {"currentTradingPeriod": {"regular": {"start": reg_start, "end": reg_end}}, "regularMarketTime": int(after_close.timestamp())},
-            int(after_close.timestamp()),
-            after_close,
-        )
-        == 1.0
-    )
-
-
-def test_shrunk_ols_beta_suppresses_high_beta_macro_move_and_aligns_non_us_asia_dates() -> None:
-    """1) Empirical-Bayes shrunk OLS beta suppresses a 2.2-beta stock moving -6.1% on a -3.0% benchmark day
-    while preserving a true -10.5% idiosyncratic shock on the same beta.
-    2) Non-US Asia symbols (`2330.TW`, `6857.T`) closing on Thu Dec 24 align to Wed Dec 23 US SMH close
-    rather than silently turning off excess-return filtering."""
-    now = datetime(2026, 12, 14, 22, 0, 0, tzinfo=timezone.utc)
-    ts_21 = [int((now - timedelta(days=20 - i)).timestamp()) for i in range(21)]
-    smh_rets = [1.8, -1.5, 2.2, -1.9, 1.4, -2.1, 1.7, -1.2, 2.5, -1.8, 1.6, -2.0, 1.3, -1.7, 2.1, -1.4, 1.9, -1.6, 1.5, -3.0]
-    smh_closes = [100.0]
-    for r in smh_rets:
-        smh_closes.append(smh_closes[-1] * (1.0 + r / 100.0))
-
-    # HIGHB tracks 2.2x benchmark every day; today drops -6.1% on -3.0% benchmark -> pure beta, NOT a shock
-    hb_closes = [100.0]
-    for r in smh_rets[:-1]:
-        hb_closes.append(hb_closes[-1] * (1.0 + (2.2 * r) / 100.0))
-    hb_closes.append(hb_closes[-1] * (1.0 - 0.061))
-
-    # SHOCKB has the same 2.2x beta history, but drops -10.5% today -> genuine idiosyncratic shock
-    sb_closes = list(hb_closes[:-1]) + [hb_closes[-2] * (1.0 - 0.105)]
-    vols = [10_000_000] * 20 + [22_000_000]
-
-    class BetaSession:
-        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 10) -> _DummyResponse:
-            if "/v8/finance/chart/QQQ" in url or "/v8/finance/chart/SMH" in url:
-                return _DummyResponse(200, _chart_payload(ts_21, smh_closes, vols, "ETF"))
-            if "/v8/finance/chart/HIGHB" in url:
-                return _DummyResponse(200, _chart_payload(ts_21, hb_closes, vols))
-            if "/v8/finance/chart/SHOCKB" in url:
-                return _DummyResponse(200, _chart_payload(ts_21, sb_closes, vols))
-            return _DummyResponse(200, {"quotes": [], "news": []})
-
-    _, bcats, _ = collect_market_ticker_anomalies(
-        BetaSession(),  # type: ignore[arg-type]
-        tickers=["HIGHB", "SHOCKB"],
-        discover_market_wide=False,
-        now_utc=now,
-    )
-    assert [c.ticker for c in bcats] == ["SHOCKB"]
-    assert "β=" in bcats[0].label and "β=" in bcats[0].summary
-
-    # Non-US Asia session (Thu Dec 24 05:30 UTC) vs prior US SMH close (Wed Dec 23 21:00 UTC)
-    asia_now = datetime(2026, 12, 24, 9, 30, 0, tzinfo=timezone.utc)
-    us_ts = [int((datetime(2026, 12, 23, 21, 0, 0, tzinfo=timezone.utc) - timedelta(days=19 - i)).timestamp()) for i in range(20)]
-    us_closes = [100.0]
-    for i in range(18):
-        us_closes.append(us_closes[-1] * (1.008 if i % 2 == 0 else 0.992))
-    us_closes.append(us_closes[-1] * 0.962)  # SMH -3.8% on Wed Dec 23
-
-    tw_ts = [int((datetime(2026, 12, 24, 5, 30, 0, tzinfo=timezone.utc) - timedelta(days=19 - i)).timestamp()) for i in range(20)]
-    tw_macro = list(us_closes[:-1]) + [us_closes[-2] * 0.960]  # -4.0% mirroring SMH -3.8% -> suppressed
-    jp_shock = list(us_closes[:-1]) + [us_closes[-2] * 1.045]  # +4.5% vs SMH -3.8% -> +8.3% excess -> fires
-
-    class AsiaAlignSession:
-        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 10) -> _DummyResponse:
-            if "/chart/QQQ" in url or "/chart/SMH" in url:
-                return _DummyResponse(200, _chart_payload(us_ts, us_closes, [10_000_000] * 20, "ETF"))
-            if "/chart/2330.TW" in url:
-                return _DummyResponse(200, _chart_payload(tw_ts, tw_macro, [10_000_000] * 19 + [25_000_000]))
-            if "/chart/6857.T" in url:
-                return _DummyResponse(200, _chart_payload(tw_ts, jp_shock, [10_000_000] * 19 + [25_000_000]))
-            return _DummyResponse(200, {"quotes": [], "news": []})
-
-    _, acats, _ = collect_market_ticker_anomalies(
-        AsiaAlignSession(),  # type: ignore[arg-type]
-        tickers=["2330.TW", "6857.T"],
-        discover_market_wide=False,
-        now_utc=asia_now,
-    )
-    assert [c.ticker for c in acats] == ["6857.T"]
-    assert "vs SMH" in acats[0].label
-
-
-def test_screener_403_auth_block_still_merges_fallback_bellwethers_alongside_trending() -> None:
-    """When Yahoo screener/predefined/saved returns HTTP 401/403 while trending/US still returns
-    retail tickers, FALLBACK_BELLWETHER_TICKERS MUST still merge so bellwether coverage isn't lost."""
-    now = datetime(2026, 12, 14, 22, 0, 0, tzinfo=timezone.utc)
-    base_ts = [int((now - timedelta(days=22 - i)).timestamp()) for i in range(20)]
-    ts_all = base_ts + [int((now - timedelta(hours=1)).timestamp())]
-    base_closes = [100.0 + (0.5 if i % 2 == 0 else -0.4) for i in range(20)]
-    base_vols = [10_000_000] * 20
-    chart_calls: list[str] = []
-
-    class AuthBlockedScreenerSession:
-        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 10) -> _DummyResponse:
-            if "/screener/predefined/saved" in url:
-                return _DummyResponse(403, text="Forbidden - crumb required")
-            if "/trending/US" in url:
-                return _DummyResponse(
-                    200,
-                    {"finance": {"result": [{"quotes": [{"symbol": "MEME1"}, {"symbol": "MEME2"}]}]}},
-                )
-            if "/v8/finance/chart/" in url:
-                chart_calls.append(url)
-                if url.endswith("/QQQ") or url.endswith("/SMH"):
-                    return _DummyResponse(200, _chart_payload(ts_all, base_closes + [base_closes[-1]], base_vols + [10_000_000], "ETF"))
-                if url.endswith("/ASML"):
-                    return _DummyResponse(200, _chart_payload(ts_all, base_closes + [base_closes[-1] * 0.93], base_vols + [28_000_000]))
-                return _DummyResponse(200, _chart_payload(ts_all, base_closes + [base_closes[-1] * 1.005], base_vols + [10_000_000]))
-            if "/v1/finance/search" in url:
-                return _DummyResponse(
-                    200,
-                    {
-                        "quotes": [{"symbol": "ASML", "longname": "ASML Holding N.V.", "sector": "Technology", "industry": "Semiconductor Equipment & Materials", "quoteType": "EQUITY"}],
-                        "news": [],
-                    },
-                )
-            return _DummyResponse(404)
-
-    sigs, cats, st = collect_market_ticker_anomalies(
-        AuthBlockedScreenerSession(),  # type: ignore[arg-type]
-        max_chart_checks=20,
-        now_utc=now,
-    )
-    assert st.status == "ok"
-    assert any(u.endswith("/ASML") for u in chart_calls)
-    assert len(sigs) == 1 and len(cats) == 1
-    assert cats[0].ticker == "ASML"
-
-
-def test_weekend_stale_benchmark_short_circuits_in_one_call_before_screeners() -> None:
-    """When QQQ's latest bar is >36h old (weekend/holiday) and no non-US tickers are pinned,
-    short-circuit immediately in 1 HTTP call without polling screeners, trending/US, SMH, or US stocks."""
-    now = datetime(2026, 12, 13, 15, 0, 0, tzinfo=timezone.utc)
-    old_ts = [int((now - timedelta(days=23 - i)).timestamp()) for i in range(20)] + [
-        int((now - timedelta(hours=48)).timestamp())
-    ]
-    closes = [100.0] * 20 + [108.0]
-    vols = [10_000_000] * 21
-    called_urls: list[str] = []
-
-    class WeekendYahooSession:
-        def get(self, url: str, params: dict[str, Any] | None = None, timeout: int = 10) -> _DummyResponse:
-            called_urls.append(url)
-            if "/chart/QQQ" in url:
-                return _DummyResponse(200, _chart_payload(old_ts, closes, vols, "ETF"))
-            raise AssertionError(f"Should not call {url} after QQQ is detected stale!")
-
-    sigs, cats, st = collect_market_ticker_anomalies(WeekendYahooSession(), now_utc=now)  # type: ignore[arg-type]
-    assert st.status == "ok"
-    assert sigs == [] and cats == []
-    assert "market_closed_stale_benchmark" in st.detail
-    assert len(called_urls) == 1 and called_urls[0].endswith("/QQQ")
 
 
 def test_dynamic_aliases_block_short_ambiguous_tokens_and_dedicated_catalyst_llm_prompt() -> None:
@@ -691,7 +316,7 @@ def test_polymarket_events_tag_queries_theta_decay_and_non_binary_outcome_labels
                                     "closed": False,
                                     "active": True,
                                     "outcomePrices": '["0.99", "0.01"]',
-                                    "oneDayPriceChange": 0.69,  # Genuine +69pp surprise announcement
+                                    "oneDayPriceChange": 0.69,
                                     "volume24hr": 95000.0,
                                 },
                             ],

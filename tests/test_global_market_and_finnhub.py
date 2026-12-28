@@ -69,9 +69,10 @@ def _headline_html(title: str, pub_iso: str) -> str:
     )
 
 
-def test_default_skips_yahoo_step1_and_step2_and_queries_tradingview_directly() -> None:
-    """When MARKET_DATA_PROVIDER is unset and the session supports POST, collect_market_ticker_anomalies
-    jumps directly to TradingView without issuing any query1/query2 or /quote/QQQ/history/ requests."""
+def test_always_starts_from_tradingview_with_zero_yahoo_market_data_calls(monkeypatch) -> None:
+    """collect_market_ticker_anomalies unconditionally starts from TradingView (even if a legacy
+    MARKET_DATA_PROVIDER=yahoo env var is present) and never queries query1/query2 or /history/."""
+    monkeypatch.setenv("MARKET_DATA_PROVIDER", "yahoo")
     now = datetime(2026, 12, 24, 17, 30, 0, tzinfo=timezone.utc)
     fresh_ts = int((now - timedelta(minutes=5)).timestamp())
     seen_gets: list[str] = []
@@ -80,7 +81,7 @@ def test_default_skips_yahoo_step1_and_step2_and_queries_tradingview_directly() 
         def get(self, url: str, params=None, headers=None, timeout=12, allow_redirects=True) -> _DummyResponse:
             seen_gets.append(url)
             if "query1.finance.yahoo.com" in url or "query2.finance.yahoo.com" in url or "/history/" in url:
-                raise AssertionError(f"Should skip Yahoo Step 1/2 and NOT call {url}!")
+                raise AssertionError(f"Must never call Yahoo market data URL {url}!")
             if "/quote/QQQ/" in url:
                 return _DummyResponse(200, text=_quote_time_html("QQQ", fresh_ts), url=url)
             if "/quote/PHOTX/" in url:

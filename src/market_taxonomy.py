@@ -9,32 +9,6 @@ from src.security_utils import validate_ticker_symbol
 
 DEFAULT_MARKET_TICKERS: tuple[str, ...] = ()
 
-DEFAULT_YAHOO_SCREENERS: tuple[str, ...] = (
-    "day_gainers",
-    "day_losers",
-    "most_actives",
-    "growth_technology_stocks",
-)
-
-FALLBACK_BELLWETHER_TICKERS: tuple[str, ...] = (
-    "NVDA",
-    "TSM",
-    "ASML",
-    "MU",
-    "AVGO",
-    "AMD",
-    "INTC",
-    "ARM",
-    "ALAB",
-    "COHR",
-    "VRT",
-    "BE",
-    "GOOG",
-    "MSFT",
-    "META",
-    "RKLB",
-)
-
 # Optional technical product-alias enrichment for well-known US & global tickers (NOT a discovery
 # filter: any dynamically discovered public company derives aliases automatically from its name
 # and industry, and gets extra product codenames here when available).
@@ -117,20 +91,8 @@ _SAFE_SHORT_TECH_ALIASES = frozenset(
 
 _DIRECT_TECH_INDUSTRIES = frozenset(
     {
-        # Yahoo Finance
-        "semiconductors",
-        "semiconductor equipment & materials",
-        "communication equipment",
-        "computer hardware",
-        "electronic components",
-        "software - infrastructure",
-        "scientific & technical instruments",
-        "biotechnology",
-        "diagnostics & research",
-        "aerospace & defense",
-        "electrical equipment & parts",
-        "solar",
         # TradingView / FactSet
+        "semiconductors",
         "electronic production equipment",
         "computer processing hardware",
         "computer peripherals",
@@ -138,12 +100,34 @@ _DIRECT_TECH_INDUSTRIES = frozenset(
         "telecommunications equipment",
         "electronic equipment/instruments",
         "electrical products",
+        "biotechnology",
+        "aerospace & defense",
+        # Yahoo assetProfile enrichment
+        "semiconductor equipment & materials",
+        "communication equipment",
+        "computer hardware",
+        "electronic components",
+        "software - infrastructure",
+        "scientific & technical instruments",
+        "diagnostics & research",
+        "electrical equipment & parts",
+        "solar",
     }
 )
 
 _CONDITIONAL_TECH_INDUSTRIES = frozenset(
     {
-        # Yahoo Finance
+        # TradingView / FactSet
+        "packaged software",
+        "internet software/services",
+        "data processing services",
+        "alternative power generation",
+        "electric utilities",
+        "industrial machinery",
+        "medical specialties",
+        "chemicals: specialty",
+        "motor vehicles",
+        # Yahoo assetProfile enrichment
         "software - application",
         "information technology services",
         "internet content & information",
@@ -157,16 +141,6 @@ _CONDITIONAL_TECH_INDUSTRIES = frozenset(
         "electronic gaming & multimedia",
         "telecom services",
         "specialty chemicals",
-        # TradingView / FactSet
-        "packaged software",
-        "internet software/services",
-        "data processing services",
-        "alternative power generation",
-        "electric utilities",
-        "industrial machinery",
-        "medical specialties",
-        "chemicals: specialty",
-        "motor vehicles",
     }
 )
 
@@ -425,11 +399,8 @@ def _screener_tech_tier(
     industry: str,
     sources: set[str] | None = None,
 ) -> int:
-    """Classify a discovery candidate into priority tiers before spending chart/enrichment calls."""
-    src_set = sources or set()
+    """Classify a discovery candidate into priority tiers before spending headline-enrichment calls."""
     if sym in TICKER_ENTITY_PROFILES or sym in _SEMI_BENCHMARK_KNOWN_TICKERS:
-        return 2
-    if "growth_technology_stocks" in src_set or "fallback_bellwether" in src_set:
         return 2
 
     ind_low = (industry or "").strip().lower()

@@ -99,7 +99,7 @@ _OPERATIONS: dict[str, Callable[[Any, Any], bool]] = {
 
 
 class _FakeMarkets:
-    """Yahoo is rate-limited except for last-trade pages; TradingView answers from `rows`."""
+    """TradingView answers from `rows`; Yahoo answers only on last-trade quote pages (or 429)."""
 
     def __init__(
         self,
@@ -112,10 +112,8 @@ class _FakeMarkets:
         self.posts: list[tuple[str, dict[str, Any]]] = []
 
     def get(self, url: str, params=None, headers=None, timeout=12, allow_redirects=True) -> _Response:
-        if self.yahoo_blocked or "query1.finance" in url or "query2.finance" in url:
+        if self.yahoo_blocked:
             return _Response(429, text="Too Many Requests")
-        if "/history/" in url:
-            return _Response(200, text="<html></html>", url=url)
         symbol = url.rstrip("/").rsplit("/", 1)[-1]
         if symbol not in ("QQQ", "2330.TW", "8035.T", "005930.KS", "ASML.AS", "IFX.DE", "0700.HK", "AZN.L"):
             return _Response(404, url=url)
@@ -148,7 +146,7 @@ class _FakeMarkets:
 
 @pytest.fixture(autouse=True)
 def _default_market_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("MARKET_DATA_PROVIDER", "MARKET_TRADINGVIEW_REGIONS", "MARKET_DISCOVERY_MODE", "FINNHUB_API_KEY"):
+    for name in ("MARKET_TRADINGVIEW_REGIONS", "MARKET_DISCOVERY_MODE", "FINNHUB_API_KEY"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -383,33 +381,6 @@ def test_both_listings_of_a_company_share_one_alert_id(
     assert first[0].catalyst_id == second[0].catalyst_id
 
 
-def test_failover_from_yahoo_to_tradingview_keeps_the_alert_id() -> None:
-    opens = [int((datetime(2026, 12, 22, 1, 0, tzinfo=UTC) - timedelta(days=20 - i)).timestamp()) for i in range(21)]
-    flat = [100.0 + 0.5 * (i % 2) for i in range(20)]
-
-    class YahooWorks:
-        def get(self, url: str, params=None, timeout=10) -> _Response:
-            if "/v8/finance/chart/" not in url:
-                return _Response(200, {"quotes": [], "news": []})
-            closes = [*flat, 109.0 if url.endswith("/2330.TW") else 100.0]
-            quote = {"close": closes, "volume": [10_000_000] * 20 + [25_000_000]}
-            result = {"meta": {}, "timestamp": opens, "indicators": {"quote": [quote]}}
-            return _Response(200, {"chart": {"result": [result]}})
-
-    now = datetime(2026, 12, 22, 6, 0, tzinfo=UTC)
-    _signals, via_yahoo, _status = collect_market_ticker_anomalies(
-        YahooWorks(),  # type: ignore[arg-type]
-        tickers=["2330.TW"],
-        discover_market_wide=False,
-        now_utc=now,
-    )
-    tsmc = _stock("2330", "TWSE", 9.0, currency="TWD", market_cap_basic=27e12)
-    markets = _FakeMarkets(now, {"taiwan": [tsmc, _etf("0050", "TWSE", 0.1)]})
-    via_tradingview, _status = _scan(markets, "taiwan")
-    assert [c.ticker for c in via_yahoo] == [c.ticker for c in via_tradingview] == ["2330.TW"]
-    assert via_yahoo[0].catalyst_id == via_tradingview[0].catalyst_id
-
-
 # --- Selection and strength ------------------------------------------------------------------------------
 
 
@@ -446,10 +417,10 @@ def test_candidates_rejected_during_enrichment_are_replaced_by_the_next_best() -
     assert [c.catalyst_strength for c in catalysts] == sorted((c.catalyst_strength for c in catalysts), reverse=True)
 
 
-def test_market_cap_bonus_is_added_to_the_same_base_strength_as_the_yahoo_path() -> None:
+def test_market_cap_bonus_is_added_to_the_base_strength() -> None:
     sizes = {"SMALLX": 1.0e9, "MIDX": 100e9, "MEGAX": 2e12}
     rows = {"america": [_stock(s, "NASDAQ", 5.0, market_cap_basic=cap) for s, cap in sizes.items()] + _us_benchmarks(0.0)}
     catalysts, _status = _scan(_FakeMarkets(TUESDAY_EVENING, rows), "america")
     strength = {c.ticker: c.catalyst_strength for c in catalysts}
-    base = 22.0 + 5.0 * 4.2 + (5.0 / (2.8 / 1.4)) * 8.0 + 0.8 * 10.0  # formula in `collect_market_ticker_anomalies`
+    base = 22.0 + 5.0 * 4.2 + (5.0 / (2.8 / 1.4)) * 8.0 + 0.8 * 10.0
     assert strength == {"SMALLX": base, "MIDX": base + 6.0, "MEGAX": base + 8.0}
