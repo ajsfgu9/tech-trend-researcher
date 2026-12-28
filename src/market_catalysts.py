@@ -39,7 +39,6 @@ import requests
 
 from src.market_global_scanner import (
     DEFAULT_TRADINGVIEW_REGIONS,
-    _DUAL_LISTING_CANONICAL,
     _FX_PER_USD,
     _MEGA_LOCAL_INDEX_CONSTITUENTS,
     _NON_US_TO_FINNHUB_US_ADR,
@@ -49,6 +48,7 @@ from src.market_global_scanner import (
     _TRADINGVIEW_SCAN_COLUMNS,
     _TRADINGVIEW_US_EXCHANGES,
     _collect_market_anomalies_via_tradingview as _collect_global_tv_anomalies,
+    _company_key,
     _deduplicate_dual_listed_candidates,
     _enrich_ticker_via_finnhub_news,
     _fetch_finnhub_last_trade_utc,
@@ -1774,7 +1774,7 @@ def collect_market_ticker_anomalies(
         eng_score = round(20.0 + driver_move * 8.0 + abs(return_z) * 12.0, 2)
         eng_shares = round(max(0.0, rel_vol - 1.0) * 20.0, 2)
 
-        cat_id = _make_catalyst_id("market_anomaly", f"{sym}:{day_tag}")
+        cat_id = _make_catalyst_id("market_anomaly", f"{_company_key(sym)}:{day_tag}")
         catalysts.append(
             MarketCatalyst(
                 catalyst_id=cat_id,
