@@ -1,7 +1,7 @@
 """Phase 2 Layer L3 Global TradingView Valuation Shock & Polymarket Catalyst Engine.
 
-Zero extra pip dependencies (pure `requests` + stdlib + `numpy` — safe for 1 vCPU / 1 GB VPS)
-and strictly external (zero circular leakage from upstream bot SQLite databases):
+Zero extra pip dependencies (pure `requests` + stdlib + `numpy`) and strictly external
+(zero circular leakage from upstream bot SQLite databases):
 
 1. Global Market-Wide Equity Valuation-Shock Detector (`collect_market_ticker_anomalies`):
    - Queries **TradingView's Public Multi-Region Equity Scanner** (`src/market_global_scanner.py`)
@@ -10,12 +10,14 @@ and strictly external (zero circular leakage from upstream bot SQLite databases)
      fetches ONLY US (`america`) market data; outside US trading hours, fetches whichever
      configured non-US markets (`taiwan`, `japan`, `korea`, `netherlands`, `germany`,
      `hongkong`, plus optional `uk`, `france`, `switzerland`) are currently open (multiple
-     markets allowed), with exact USD FX normalization, live-session/holiday checks, and
+     markets allowed), with exact USD FX normalization (`max(volume, average_volume_10d_calc)`),
+     intraday RVOL (`relative_volume_intraday|5`), live-session/holiday checks, and
      session-aligned regional ETF / `SMH` / `QQQ` beta-adjusted excess returns.
-   - Step 6 News Enrichment: lightweight `finance.yahoo.com/quote/{sym}/` headline scraping
-     with automatic **Finnhub REST API fallback** (`/api/v1/company-news`, `FINNHUB_API_KEY`
-     via `X-Finnhub-Token` header) whenever Yahoo returns 0 fresh headlines or rate-limits
-     (`403`/`429`), plus optional Finnhub `/api/v1/quote` US last-trade freshness fallback.
+   - Step 6 News Enrichment Waterfall: Yahoo `/quote/{sym}/` metadata + legacy stream ->
+     **Finnhub REST API** (`/api/v1/company-news`, `FINNHUB_API_KEY` via `X-Finnhub-Token`) ->
+     **Yahoo Finance RSS** (`feeds.finance.yahoo.com/rss/2.0/headline`) ->
+     **Google News RSS** (`news.google.com/rss/search`), with strict `<= 72h` freshness and
+     XXE guards.
 2. Polymarket Tech/AI Odds-Shock Detector (`collect_polymarket_shocks` in `src/polymarket_and_catalyst.py`).
 3. Entity-Catalyst Reverse Retrieval (`retrieve_catalyst_db_context` in `src/polymarket_and_catalyst.py`),
    including SQLite `StateStore` LLM rejection caching (`rej:{dedup_key}`).
@@ -45,13 +47,17 @@ from src.market_global_scanner import (
     _TRADINGVIEW_REGION_REGISTRY,
     _TRADINGVIEW_SCAN_COLUMNS,
     _TRADINGVIEW_US_EXCHANGES,
+    _build_google_news_query_and_terms,
     _collect_market_anomalies_via_tradingview as _collect_global_tv_anomalies,
     _enrich_ticker_via_finnhub_news,
+    _enrich_ticker_via_google_news_rss,
+    _enrich_ticker_via_yahoo_rss,
     _fetch_finnhub_last_trade_utc,
     _fx_rate_for_row,
     _is_obvious_region_weekend_stale,
     _is_region_market_open,
     _normalize_tv_symbol_to_yahoo,
+    _parse_rss_headline_titles,
     _resolve_finnhub_api_key,
     _resolve_finnhub_news_symbol,
     _select_balanced_global_candidates,
@@ -113,7 +119,7 @@ from src.security_utils import validate_ticker_symbol
 
 log = logging.getLogger(__name__)
 
-# Browser-like UA & headers for TradingView scans and Step 6 quote-page headline enrichment
+# Browser-like UA & headers for TradingView scans and Step 6 quote-page/RSS headline enrichment
 YAHOO_BROWSER_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -130,7 +136,7 @@ _YAHOO_HTML_HEADERS: dict[str, str] = {
     "Referer": "https://finance.yahoo.com/",
 }
 _MAX_YAHOO_HTML_CHARS = 3_500_000
-_MAX_HTML_HEADLINE_CHECKS = 8
+_MAX_HTML_HEADLINE_CHECKS = 16
 
 
 class _SvelteKitFetchedExtractor(HTMLParser):
@@ -429,7 +435,7 @@ def _collect_market_anomalies_via_tradingview(
     finnhub_api_key: str | None = None,
     max_html_checks: int = _MAX_HTML_HEADLINE_CHECKS,
 ) -> tuple[list[ExternalSignal], list[MarketCatalyst], CollectorStatus]:
-    """Delegate to the multi-region global TradingView scanner + Finnhub Step 6 fallback."""
+    """Delegate to the multi-region global TradingView scanner + Step 6 news waterfall."""
     return _collect_global_tv_anomalies(
         session=session,
         pinned_tickers=pinned_tickers,
@@ -499,6 +505,13 @@ def collect_market_ticker_anomalies(
         if min_dollar_volume is not None
         else float(os.getenv("MARKET_MIN_DOLLAR_VOLUME", "5000000"))
     )
+    try:
+        eff_max_headline_checks = max(
+            0,
+            int(os.getenv("MARKET_MAX_HEADLINE_CHECKS", str(_MAX_HTML_HEADLINE_CHECKS))),
+        )
+    except ValueError:
+        eff_max_headline_checks = _MAX_HTML_HEADLINE_CHECKS
     eff_broad_bench = validate_ticker_symbol(
         broad_benchmark if broad_benchmark is not None else os.getenv("MARKET_BENCHMARK_BROAD", "QQQ")
     )
@@ -540,4 +553,5 @@ def collect_market_ticker_anomalies(
         now_utc=now,
         regions=tradingview_regions,
         finnhub_api_key=fh_key,
+        max_html_checks=eff_max_headline_checks,
     )

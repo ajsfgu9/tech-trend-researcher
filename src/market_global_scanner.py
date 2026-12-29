@@ -1,6 +1,6 @@
-"""Global Multi-Region TradingView Equity Scanner & Finnhub Step 6 News/Quote Fallback.
+"""Global Multi-Region TradingView Equity Scanner & Resilient Step 6 News Waterfall.
 
-Zero extra pip dependencies (pure `requests` + stdlib — safe for 1 vCPU / 1 GB VPS):
+Zero extra pip dependencies (pure `requests` + stdlib):
 1. Multi-Region TradingView Public Scanner (`america`, `taiwan`, `japan`, `korea`,
    `netherlands`, `germany`, `hongkong`, plus optional `uk`, `france`, `switzerland`):
    - Checks trading hours first: whenever it is US trading time (+ post-close grace window),
@@ -8,10 +8,10 @@ Zero extra pip dependencies (pure `requests` + stdlib — safe for 1 vCPU / 1 GB
      non-US markets are currently open (can be multiple markets, e.g. Asia or Europe morning).
      Separating US trading hours from non-US markets eliminates US/international dual-listing
      overlap without any deduplication stage.
-   - Converts local-currency `market_cap_basic` and daily dollar volume (`close * volume`)
-     to USD so institutional floors (`>= $1B` market cap, `>= $5M` daily volume) are exact
-     apples-to-apples across exchanges without dropping low-nominal Asian bellwethers
-     (e.g., UMC, SMIC, Lenovo, SoftBank Corp).
+   - Converts local-currency `market_cap_basic` and daily dollar volume to USD using
+     `max(volume, average_volume_10d_calc)` so institutional liquidity floors (`>= $5M`) never
+     silently drop liquid stocks during the first 30-90 minutes of market open, and uses
+     time-of-day normalized `relative_volume_intraday|5` during active intraday hours.
    - Verifies live session freshness (Yahoo `/quote/{probe}/` with immediate 403/429
      short-circuiting, optional Finnhub `/api/v1/quote` fallback for US, and TradingView
      benchmark/row `time` local-date holiday checks) so weekday holidays and halted stocks
@@ -22,23 +22,28 @@ Zero extra pip dependencies (pure `requests` + stdlib — safe for 1 vCPU / 1 GB
      `9988.HK`) use the US session that opened in the 24 hours before theirs when available,
      or else the regional ETF with self-concentration damping. A region without a benchmark
      is skipped and reported.
-2. Finnhub Official REST Fallback (`FINNHUB_API_KEY`, sent via `X-Finnhub-Token` header):
-   - Step 6 News Fallback (`GET /api/v1/company-news`): triggers automatically whenever
-     Yahoo `/quote/{sym}/` returns 0 fresh headlines or hits HTTP `403`/`429`, mapping
-     dual-listed non-US symbols to their US ADR ticker for Finnhub's US-indexed news API
-     and strictly enforcing the 72h freshness window.
-   - Step 3 US Freshness Fallback (`GET /api/v1/quote?symbol=QQQ`): supplies exact US
-     last-trade timestamp if Yahoo `/quote/QQQ/` is unavailable.
+2. Resilient Step 6 News Headline Waterfall (strict `<= 72h` freshness, XXE-hardened):
+   - Tier 1: Yahoo `/quote/{sym}/` SSR HTML (company/sector/industry metadata + legacy stream).
+   - Tier 2: Finnhub Official REST API (`GET /api/v1/company-news`, `X-Finnhub-Token` header)
+     when `FINNHUB_API_KEY` is configured (covering US + 37 dual-listed non-US ADRs).
+   - Tier 3: Yahoo Finance RSS (`feeds.finance.yahoo.com/rss/2.0/headline?s={sym}`), zero-auth
+     XML feed supporting both US and international Yahoo tickers.
+   - Tier 4: Google News RSS (`news.google.com/rss/search`), zero-auth universal fallback with
+     company-name relevance verification covering non-ADR Asian/European bellwethers as well.
 """
 
 from __future__ import annotations
 
+import html
 import logging
 import math
 import os
+import re
+import xml.etree.ElementTree as ET
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 
 try:
@@ -49,6 +54,8 @@ except ImportError:  # pragma: no cover
 import requests
 
 from src.market_taxonomy import (
+    TICKER_ENTITY_PROFILES,
+    _CORP_SUFFIX_RE,
     _SEMI_BENCHMARK_KNOWN_TICKERS,
     _SEMI_HARDWARE_INDUSTRIES,
     _derive_dynamic_company_aliases,
@@ -84,7 +91,7 @@ _TRADINGVIEW_EXCLUDED_SECTORS: tuple[str, ...] = (
     "Transportation",
 )
 
-# Core 15 columns (backwards-compatible with 15-item fixtures); the ones added below are optional
+# Core 15 columns (backwards-compatible with 15-item fixtures); trailing columns are optional
 _TRADINGVIEW_BASE_COLUMNS: list[str] = [
     "name",
     "description",
@@ -102,13 +109,26 @@ _TRADINGVIEW_BASE_COLUMNS: list[str] = [
     "industry",
     "update_mode",
 ]
-# `time` is the epoch second at which the row's latest session opened (not its last trade)
-_TRADINGVIEW_SCAN_COLUMNS: list[str] = _TRADINGVIEW_BASE_COLUMNS + ["currency", "time"]
-# Benchmarks also carry their previous session, see `_benchmark_return_for`
-_BENCHMARK_COLUMNS: list[str] = _TRADINGVIEW_SCAN_COLUMNS + ["time[1]", "change[1]"]
+# `time` is the epoch second at which the row's latest session opened (not its last trade);
+# `average_volume_10d_calc` prevents market-open liquidity drops and `relative_volume_intraday|5`
+# provides time-of-day normalized RVOL during active intraday trading.
+_TRADINGVIEW_SCAN_COLUMNS: list[str] = _TRADINGVIEW_BASE_COLUMNS + [
+    "currency",
+    "time",
+    "average_volume_10d_calc",
+    "relative_volume_intraday|5",
+]
+# Benchmarks keep exact 19-column layout (`base + currency + time + time[1] + change[1]`)
+_BENCHMARK_COLUMNS: list[str] = _TRADINGVIEW_BASE_COLUMNS + ["currency", "time", "time[1]", "change[1]"]
 
 _FINNHUB_COMPANY_NEWS_URL = "https://finnhub.io/api/v1/company-news"
 _FINNHUB_QUOTE_URL = "https://finnhub.io/api/v1/quote"
+_YAHOO_RSS_HEADLINE_URL = "https://feeds.finance.yahoo.com/rss/2.0/headline"
+_GOOGLE_NEWS_RSS_SEARCH_URL = "https://news.google.com/rss/search"
+_MAX_RSS_XML_CHARS = 1_500_000
+_RSS_HEADERS: dict[str, str] = {
+    "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+}
 
 # Default post-close grace window (minutes) so 30-min daemon runs never miss closing-bell shocks
 _DEFAULT_POST_CLOSE_GRACE_MINUTES = 45
@@ -557,15 +577,16 @@ def _enrich_ticker_via_finnhub_news(
             if not title or len(title) < 12:
                 continue
             raw_dt = art.get("datetime")
-            ts_int = 0
-            if raw_dt is not None:
-                try:
-                    ts_int = int(raw_dt)
-                    pub_dt = datetime.fromtimestamp(ts_int, tz=timezone.utc)
-                    if (now_utc - pub_dt).total_seconds() / 3600.0 > 72.0:
-                        continue
-                except (TypeError, ValueError, OSError):
+            if raw_dt is None:
+                continue
+            try:
+                ts_int = int(raw_dt)
+                pub_dt = datetime.fromtimestamp(ts_int, tz=timezone.utc)
+                age_h = (now_utc - pub_dt).total_seconds() / 3600.0
+                if age_h > 72.0 or age_h < -2.0:
                     continue
+            except (TypeError, ValueError, OSError):
+                continue
             fresh_items.append((ts_int, title))
 
         fresh_items.sort(key=lambda pair: pair[0], reverse=True)
@@ -586,6 +607,226 @@ def _enrich_ticker_via_finnhub_news(
             fh_sym,
             redact_secrets(repr(exc), extra_secrets=(key,)),
         )
+        return [], False
+
+
+def _parse_rss_headline_titles(
+    xml_text: str,
+    now_utc: datetime,
+    max_age_hours: float = 72.0,
+    required_terms: tuple[str, ...] = (),
+) -> list[str]:
+    """Parse standard RSS 2.0 XML into fresh (`<= max_age_hours`) deduplicated headline titles.
+
+    Guards strictly against XXE/entity-expansion attacks (`<!DOCTYPE`, `<!ENTITY`, 1.5 MB cap)
+    and requires valid RFC 2822 `pubDate` timestamps so undated/stale stories never leak through.
+    """
+    raw = (xml_text or "").strip()
+    if not raw or len(raw) > _MAX_RSS_XML_CHARS:
+        return []
+    upper = raw.upper()
+    if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
+        return []
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return []
+
+    req_patterns = [
+        re.compile(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", re.IGNORECASE)
+        for t in required_terms
+        if t
+    ]
+
+    fresh_items: list[tuple[int, str]] = []
+    for item in root.findall(".//item"):
+        title = sanitize_single_line(html.unescape(item.findtext("title") or ""), max_len=160)
+        if not title or len(title) < 12:
+            continue
+        pub_raw = (item.findtext("pubDate") or "").strip()
+        if not pub_raw:
+            continue
+        try:
+            pub_dt = parsedate_to_datetime(pub_raw)
+            if pub_dt.tzinfo is None:
+                pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+            else:
+                pub_dt = pub_dt.astimezone(timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        age_h = (now_utc - pub_dt).total_seconds() / 3600.0
+        if age_h > float(max_age_hours) or age_h < -2.0:
+            continue
+        if req_patterns and not any(pat.search(title) for pat in req_patterns):
+            continue
+        fresh_items.append((int(pub_dt.timestamp()), title))
+
+    fresh_items.sort(key=lambda pair: pair[0], reverse=True)
+    titles: list[str] = []
+    seen: set[str] = set()
+    for _ts, title in fresh_items:
+        low = title.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        titles.append(title)
+        if len(titles) >= 4:
+            break
+    return titles
+
+
+def _enrich_ticker_via_yahoo_rss(
+    session: requests.Session,
+    sym: str,
+    now_utc: datetime,
+) -> tuple[list[str], bool]:
+    """Fetch fresh (<=72h) company news headlines from Yahoo Finance's zero-auth RSS 2.0 endpoint.
+
+    Works for both US (`IONQ`, `NVDA`) and international Yahoo symbols (`2330.TW`, `6857.T`,
+    `ASML.AS`, `IFX.DE`, `0981.HK`) even when Yahoo quote SSR HTML omits `tickerStream`.
+    Returns `(news_titles, rate_limited)`.
+    """
+    clean_sym = str(sym or "").strip().upper()
+    if not clean_sym:
+        return [], False
+    try:
+        try:
+            resp = session.get(
+                _YAHOO_RSS_HEADLINE_URL,
+                params={"s": clean_sym, "region": "US", "lang": "en-US"},
+                headers=_RSS_HEADERS,
+                timeout=10,
+            )
+        except TypeError:
+            resp = session.get(
+                _YAHOO_RSS_HEADLINE_URL,
+                params={"s": clean_sym, "region": "US", "lang": "en-US"},
+                timeout=10,
+            )
+        if resp.status_code in (403, 429):
+            log.warning(
+                "Yahoo RSS headlines HTTP %s for %s; disabling Yahoo RSS fallback for this cycle.",
+                resp.status_code,
+                clean_sym,
+            )
+            return [], True
+        if resp.status_code != 200:
+            return [], False
+        return _parse_rss_headline_titles(str(resp.text or ""), now_utc=now_utc), False
+    except Exception as exc:
+        log.debug("Yahoo RSS headline fallback failed for %s: %s", clean_sym, redact_secrets(repr(exc)))
+        return [], False
+
+
+def _build_google_news_query_and_terms(sym: str, company_name: str) -> tuple[str, tuple[str, ...]]:
+    """Build a focused Google News RSS search query and required relevance terms for `sym`."""
+    clean_sym = str(sym or "").strip().upper()
+    base_sym = clean_sym.split(".", 1)[0]
+    is_alpha_ticker = bool(base_sym) and base_sym.isalpha() and 2 <= len(base_sym) <= 5
+    profile = TICKER_ENTITY_PROFILES.get(clean_sym)
+
+    # Prefer curated media-friendly brand name (e.g. "TSMC", "SK Hynix", "SMIC", "Foxconn") over
+    # verbose legal strings ("Taiwan Semiconductor Manufacturing Co., Ltd.") when available.
+    search_name = ""
+    if profile is not None:
+        prof_name = profile[0]
+        if "(" in prof_name and profile[1]:
+            search_name = profile[1][0].title()
+        else:
+            search_name = prof_name
+    if not search_name:
+        search_name = " ".join(str(company_name or "").split()).strip()
+        for _ in range(3):
+            stripped = _CORP_SUFFIX_RE.sub("", search_name).strip(" ,.-")
+            if not stripped or stripped == search_name:
+                break
+            search_name = stripped
+
+    if search_name and search_name.upper() != base_sym:
+        words = search_name.split()
+        if len(words) >= 2:
+            query = f'"{search_name}" when:3d'
+        elif is_alpha_ticker:
+            query = f'"{search_name}" ({base_sym} OR stock OR shares OR earnings) when:3d'
+        else:
+            query = f'"{search_name}" (stock OR shares OR earnings OR semiconductor OR chip OR AI) when:3d'
+    elif is_alpha_ticker:
+        query = f'"{base_sym}" (stock OR shares OR earnings) when:3d'
+    else:
+        return "", ()
+
+    req: list[str] = []
+    seen_req: set[str] = set()
+
+    def _add_req(term: str) -> None:
+        t = " ".join(str(term or "").lower().split()).strip(" ,.-")
+        if len(t) >= 3 and t not in seen_req:
+            seen_req.add(t)
+            req.append(t)
+
+    _add_req(search_name)
+    raw_clean = " ".join(str(company_name or "").split()).strip()
+    for _ in range(3):
+        stripped = _CORP_SUFFIX_RE.sub("", raw_clean).strip(" ,.-")
+        if not stripped or stripped == raw_clean:
+            break
+        raw_clean = stripped
+    _add_req(raw_clean)
+    if is_alpha_ticker and len(base_sym) >= 3:
+        _add_req(base_sym)
+    if profile is not None:
+        _add_req(profile[0])
+        for alias in profile[1]:
+            _add_req(alias)
+
+    return query, tuple(req)
+
+
+def _enrich_ticker_via_google_news_rss(
+    session: requests.Session,
+    sym: str,
+    company_name: str,
+    now_utc: datetime,
+) -> tuple[list[str], bool]:
+    """Fetch fresh (<=72h) company news headlines from Google News RSS (universal zero-auth fallback).
+
+    Provides headline coverage for both US stocks and non-ADR Asian/European bellwethers
+    (`8035.T`, `6857.T`, `BESI.AS`, `IFX.DE`, `0981.HK`) with strict company-name relevance checks.
+    Returns `(news_titles, rate_limited)`.
+    """
+    query, req_terms = _build_google_news_query_and_terms(sym, company_name)
+    if not query:
+        return [], False
+    try:
+        params = {"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"}
+        try:
+            resp = session.get(
+                _GOOGLE_NEWS_RSS_SEARCH_URL,
+                params=params,
+                headers=_RSS_HEADERS,
+                timeout=10,
+            )
+        except TypeError:
+            resp = session.get(_GOOGLE_NEWS_RSS_SEARCH_URL, params=params, timeout=10)
+        if resp.status_code in (403, 429):
+            log.warning(
+                "Google News RSS HTTP %s for %s; disabling Google News RSS fallback for this cycle.",
+                resp.status_code,
+                sym,
+            )
+            return [], True
+        if resp.status_code != 200:
+            return [], False
+        return (
+            _parse_rss_headline_titles(
+                str(resp.text or ""),
+                now_utc=now_utc,
+                required_terms=req_terms,
+            ),
+            False,
+        )
+    except Exception as exc:
+        log.debug("Google News RSS fallback failed for %s: %s", sym, redact_secrets(repr(exc)))
         return [], False
 
 
@@ -731,7 +972,7 @@ def _benchmark_return_for(
         if stock_open is None or bench_open is None:
             return pct if same_market else None
         if same_market:
-            if bench_open.date() == stock_open.date():
+            if bench_open.date() == stock_open.date() or abs(stock_open - bench_open) <= timedelta(hours=12):
                 return pct
         elif timedelta(0) <= stock_open - bench_open <= timedelta(hours=24):
             return pct
@@ -866,11 +1107,11 @@ def _collect_market_anomalies_via_tradingview(
     now_utc: datetime,
     fetch_yahoo_last_trade_fn: Callable[[requests.Session, str], tuple[datetime | None, int | None]],
     enrich_yahoo_html_fn: Callable[[requests.Session, str, datetime], tuple[dict[str, Any], list[str], bool]],
-    max_html_checks: int = 8,
+    max_html_checks: int = 16,
     regions: list[str] | tuple[str, ...] | None = None,
     finnhub_api_key: str | None = None,
 ) -> tuple[list[ExternalSignal], list[MarketCatalyst], CollectorStatus]:
-    """Cloud-IP friendly `$0` global multi-region equity valuation shock detector via TradingView Scanner."""
+    """Global multi-region equity valuation shock detector via TradingView Scanner + Step 6 news waterfall."""
     now_iso = now_utc.isoformat()
     broad_sym = eff_broad_bench or "QQQ"
     semi_sym = eff_semi_bench or "SMH"
@@ -1156,6 +1397,18 @@ def _collect_market_anomalies_via_tradingview(
 
         fx_per_usd = _fx_rate_for_row(row, reg)
         dollar_vol_usd = (close_p * vol) / max(1e-6, fx_per_usd)
+        avg_vol_10d = 0.0
+        raw_avg_vol = row.get("average_volume_10d_calc")
+        if raw_avg_vol is not None:
+            try:
+                av = float(raw_avg_vol)
+                if av > 0.0:
+                    avg_vol_10d = av
+            except (TypeError, ValueError):
+                avg_vol_10d = 0.0
+        # Gate liquidity on max(today's cumulative volume, 10-day average volume) so liquid stocks
+        # aren't silently dropped during the first 30-90 minutes after market open.
+        eff_dollar_vol_usd = (close_p * max(vol, avg_vol_10d)) / max(1e-6, fx_per_usd)
 
         mcap_usd: float | None = None
         if row.get("market_cap_basic") is not None:
@@ -1168,7 +1421,7 @@ def _collect_market_anomalies_via_tradingview(
                 mcap_usd = None
 
         if not is_pinned:
-            if close_p < float(reg.min_local_close) or dollar_vol_usd < float(eff_min_dollar_vol):
+            if vol <= 0.0 or close_p < float(reg.min_local_close) or eff_dollar_vol_usd < float(eff_min_dollar_vol):
                 continue
             if mcap_usd is not None and mcap_usd < float(eff_min_mcap):
                 continue
@@ -1237,6 +1490,18 @@ def _collect_market_anomalies_via_tradingview(
         except (TypeError, ValueError):
             rel_vol = 1.0
 
+        # Use time-of-day normalized intraday RVOL during active session hours so early-session
+        # volume surges aren't understated by cumulative-vs-full-day `relative_volume_10d_calc`.
+        if session_open is not None and now_utc < session_open + timedelta(hours=reg.session_hours):
+            raw_intra_rvol = row.get("relative_volume_intraday|5")
+            if raw_intra_rvol is not None:
+                try:
+                    irv = float(raw_intra_rvol)
+                    if irv > rel_vol:
+                        rel_vol = min(irv, 25.0)
+                except (TypeError, ValueError):
+                    pass
+
         if abs(return_z) < float(min_return_z) and rel_vol < float(min_rel_volume):
             continue
 
@@ -1302,8 +1567,8 @@ def _collect_market_anomalies_via_tradingview(
         )
     )
 
-    # 5. Step 6 News Enrichment: Yahoo `/quote/{sym}/` with reserved international HTML budget +
-    #    automatic Finnhub fallback whenever Yahoo returns 0 fresh headlines or is rate-limited.
+    # 5. Step 6 News Enrichment Waterfall:
+    #    Yahoo quote HTML -> Finnhub (if key set) -> Yahoo Finance RSS -> Google News RSS.
     signals: list[ExternalSignal] = []
     catalysts: list[MarketCatalyst] = []
     enrich_limit = max(0, min(int(max_items), int(max_html_checks)))
@@ -1318,7 +1583,13 @@ def _collect_market_anomalies_via_tradingview(
     html_enrich_calls = 0
     intl_html_calls = 0
     finnhub_rate_limited = False
-    finnhub_used = False
+    yahoo_rss_rate_limited = False
+    gnews_rate_limited = False
+    fallback_sources: list[str] = []
+
+    def _note_fallback(source_name: str) -> None:
+        if source_name not in fallback_sources:
+            fallback_sources.append(source_name)
 
     queue: deque[tuple[dict[str, Any], bool]] = deque((c, True) for c in primary_list)
     max_attempts = max(int(max_items), int(max_items) + 8)
@@ -1336,8 +1607,7 @@ def _collect_market_anomalies_via_tradingview(
         industry = cand["industry"]
         news_titles: list[str] = []
 
-        # Reserve `intl_html_reserve` Yahoo HTML calls for primary international shocks so US names
-        # (which also have Finnhub fallback) cannot exhaust the entire HTML budget first.
+        # Tier 1: Yahoo quote HTML (metadata + legacy stream)
         needed_for_intl = min(remaining_primary_intl, max(0, intl_html_reserve - intl_html_calls))
         allow_yahoo_html = (
             not html_rate_limited
@@ -1359,6 +1629,7 @@ def _collect_market_anomalies_via_tradingview(
                 if q_meta.get("industry"):
                     industry = q_meta["industry"]
 
+        # Tier 2: Finnhub official JSON API (when FINNHUB_API_KEY is configured)
         if not news_titles and fh_key and not finnhub_rate_limited:
             fh_titles, fh_rl = _enrich_ticker_via_finnhub_news(
                 session=session,
@@ -1370,7 +1641,34 @@ def _collect_market_anomalies_via_tradingview(
                 finnhub_rate_limited = True
             elif fh_titles:
                 news_titles = fh_titles
-                finnhub_used = True
+                _note_fallback("finnhub")
+
+        # Tier 3: Yahoo Finance RSS 2.0 headline feed (zero-auth, US + non-US Yahoo tickers)
+        if not news_titles and not yahoo_rss_rate_limited:
+            yrss_titles, yrss_rl = _enrich_ticker_via_yahoo_rss(
+                session=session,
+                sym=sym,
+                now_utc=now_utc,
+            )
+            if yrss_rl:
+                yahoo_rss_rate_limited = True
+            elif yrss_titles:
+                news_titles = yrss_titles
+                _note_fallback("yahoo_rss")
+
+        # Tier 4: Google News RSS search (universal zero-auth fallback with relevance check)
+        if not news_titles and not gnews_rate_limited:
+            gn_titles, gn_rl = _enrich_ticker_via_google_news_rss(
+                session=session,
+                sym=sym,
+                company_name=company_name,
+                now_utc=now_utc,
+            )
+            if gn_rl:
+                gnews_rate_limited = True
+            elif gn_titles:
+                news_titles = gn_titles
+                _note_fallback("google_news")
 
         if not cand["is_pinned"]:
             if not _is_tech_or_deeptech_equity(sym, company_name, sector, industry, news_titles):
@@ -1383,6 +1681,13 @@ def _collect_market_anomalies_via_tradingview(
                 elif other_q:
                     queue.append((other_q.popleft(), False))
                 continue
+
+        if not news_titles:
+            log.info(
+                "Market shock %s (%s) had 0 fresh (<=72h) headlines across HTML/Finnhub/Yahoo RSS/Google News.",
+                sym,
+                company_name or sym,
+            )
 
         company, aliases, domain_kws = _derive_dynamic_company_aliases(
             sym=sym,
@@ -1478,7 +1783,7 @@ def _collect_market_anomalies_via_tradingview(
 
     if without_benchmark:
         errors.append(f"{without_benchmark} stock(s) had no benchmark for their session")
-    fb_note = ", news_fallback=finnhub" if finnhub_used else ""
+    fb_note = f", news_fallback={','.join(fallback_sources)}" if fallback_sources else ""
     err_note = f" ({_summarize_errors(errors)})" if errors else ""
     detail = (
         f"discovered={discovered_count}, checked={checked}, shocks={len(catalysts)}, "

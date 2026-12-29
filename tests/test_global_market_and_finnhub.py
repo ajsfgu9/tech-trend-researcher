@@ -1,9 +1,10 @@
-"""Regression tests for global multi-region TradingView equity scanning and Finnhub Step 6 fallback."""
+"""Regression tests for global multi-region TradingView equity scanning and Step 6 news waterfall."""
 
 from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from typing import Any
 
 from src.market_catalysts import (
@@ -11,8 +12,11 @@ from src.market_catalysts import (
     _TRADINGVIEW_REGION_REGISTRY,
     _derive_dynamic_company_aliases,
     _enrich_ticker_via_finnhub_news,
+    _enrich_ticker_via_google_news_rss,
+    _enrich_ticker_via_yahoo_rss,
     _is_region_market_open,
     _normalize_tv_symbol_to_yahoo,
+    _parse_rss_headline_titles,
     _resolve_finnhub_news_symbol,
     _select_balanced_global_candidates,
     collect_market_ticker_anomalies,
@@ -59,6 +63,27 @@ def _quote_time_html(sym: str, ts_epoch: int) -> str:
     )
 
 
+def _metadata_only_html(sym: str, long_name: str, sector: str, industry: str) -> str:
+    """Reproduces live late-2026 Yahoo `/quote/{sym}/` SSR HTML: metadata present, zero `tickerStream`."""
+    return _sveltekit_html(
+        [
+            (
+                f"https://query1.finance.yahoo.com/v10/finance/quoteSummary/{sym}",
+                {
+                    "quoteSummary": {
+                        "result": [
+                            {
+                                "assetProfile": {"sectorDisp": sector, "industryDisp": industry},
+                                "price": {"longName": long_name, "quoteType": "EQUITY"},
+                            }
+                        ]
+                    }
+                },
+            )
+        ]
+    )
+
+
 def _headline_html(title: str, pub_iso: str) -> str:
     return _sveltekit_html(
         [
@@ -68,6 +93,14 @@ def _headline_html(title: str, pub_iso: str) -> str:
             )
         ]
     )
+
+
+def _rss_xml(items: list[tuple[str, datetime]]) -> str:
+    body = "".join(
+        f"<item><title>{title}</title><pubDate>{format_datetime(dt)}</pubDate></item>"
+        for title, dt in items
+    )
+    return f'<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>{body}</channel></rss>'
 
 
 def test_always_starts_from_tradingview_with_zero_yahoo_market_data_calls(monkeypatch) -> None:
@@ -115,6 +148,93 @@ def test_always_starts_from_tradingview_with_zero_yahoo_market_data_calls(monkey
     assert st.status == "ok" and "mode=tradingview" in st.detail
     assert len(cats) == 1 and cats[0].ticker == "PHOTX"
     assert not any("query1" in u or "query2" in u or "/history/" in u for u in seen_gets)
+
+
+def test_step6_rss_and_google_news_waterfall_recovers_headlines_when_yahoo_html_has_no_stream() -> None:
+    """Reproduces the live IONQ/HLIT VPS run: Yahoo `/quote/{sym}/` returns HTTP 200 metadata with
+    zero `tickerStream` headlines and no Finnhub key is set.
+    1) IONQ recovers fresh (<72h) headlines via Yahoo Finance RSS while skipping >72h stale items.
+    2) HLIT recovers fresh (<72h) headlines via Google News RSS when Yahoo RSS returns empty,
+       filtering out unrelated articles that do not mention Harmonic/HLIT.
+    3) XXE payloads (`<!DOCTYPE`/`<!ENTITY`) are rejected cleanly."""
+    now = datetime(2026, 12, 29, 15, 50, 0, tzinfo=timezone.utc)
+    fresh_dt = now - timedelta(hours=2)
+    stale_dt = now - timedelta(hours=96)
+    fresh_ts = int((now - timedelta(minutes=5)).timestamp())
+
+    xxe = '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><rss><channel><item><title>&xxe; IonQ surges 15% today</title></item></channel></rss>'
+    assert _parse_rss_headline_titles(xxe, now_utc=now) == []
+
+    class LiveYahooNoStreamSession:
+        def get(self, url: str, params=None, headers=None, timeout=12, allow_redirects=True) -> _DummyResponse:
+            params = params or {}
+            if "/quote/QQQ/" in url:
+                return _DummyResponse(200, text=_quote_time_html("QQQ", fresh_ts), url=url)
+            if "/quote/IONQ/" in url:
+                return _DummyResponse(200, text=_metadata_only_html("IONQ", "IonQ, Inc.", "Technology", "Computer Hardware"), url=url)
+            if "/quote/HLIT/" in url:
+                return _DummyResponse(200, text=_metadata_only_html("HLIT", "Harmonic Inc.", "Technology", "Communication Equipment"), url=url)
+            if "feeds.finance.yahoo.com/rss/2.0/headline" in url:
+                if params.get("s") == "IONQ":
+                    return _DummyResponse(
+                        200,
+                        text=_rss_xml([
+                            ("IonQ Old Recap From Last Week", stale_dt),
+                            ("IonQ Surges 14% After Next-Gen Trapped-Ion Quantum Networking Deal", fresh_dt),
+                        ]),
+                    )
+                return _DummyResponse(200, text=_rss_xml([]))
+            if "news.google.com/rss/search" in url:
+                q = str(params.get("q") or "")
+                if "Harmonic" in q:
+                    return _DummyResponse(
+                        200,
+                        text=_rss_xml([
+                            ("Symphony Orchestra Plays Classical Music - Arts Daily", fresh_dt),
+                            ("Harmonic (HLIT) Shares Climb on DOCSIS 4.0 Cable Deployment Win - Reuters", fresh_dt),
+                        ]),
+                    )
+            return _DummyResponse(404)
+
+        def post(self, url: str, json=None, timeout=12) -> _DummyResponse:
+            body = json or {}
+            if "symbols" in body:
+                return _DummyResponse(200, {"data": [
+                    {"s": "NASDAQ:QQQ", "d": ["QQQ", "Invesco QQQ", "NASDAQ", "fund", 680.0, 0.0, 18e6, 1.0, 1.0, 2.0, 1.0, None, "Misc", "ETF", "delayed", "USD", fresh_ts]},
+                    {"s": "NASDAQ:SMH", "d": ["SMH", "VanEck Semi", "NASDAQ", "fund", 450.0, -0.8, 5e6, 1.0, 1.5, 2.5, 1.0, None, "Misc", "ETF", "delayed", "USD", fresh_ts]},
+                ]})
+            if any(f.get("operation") == "greater" and f.get("left") == "change" for f in body.get("filter") or []):
+                return _DummyResponse(200, {"data": [
+                    {"s": "NYSE:IONQ", "d": ["IONQ", "IonQ, Inc.", "NYSE", "stock", 42.0, 13.6, 15e6, 1.3, 8.0, 7.5, 2.5, 13.7e9, "Electronic Technology", "Computer Processing Hardware", "delayed", "USD", fresh_ts, 12e6, 3.4]},
+                    {"s": "NASDAQ:HLIT", "d": ["HLIT", "Harmonic Inc.", "NASDAQ", "stock", 11.0, 4.3, 900_000, 1.5, 3.0, 3.2, 1.5, 1.2e9, "Electronic Technology", "Telecommunications Equipment", "delayed", "USD", fresh_ts, 1.2e6, 2.6]},
+                ]})
+            return _DummyResponse(200, {"data": []})
+
+    sigs, cats, st = collect_market_ticker_anomalies(
+        LiveYahooNoStreamSession(),  # type: ignore[arg-type]
+        tradingview_regions=["america"],
+        finnhub_api_key="",
+        now_utc=now,
+    )
+    assert st.status == "ok"
+    assert "news_fallback=yahoo_rss,google_news" in st.detail
+    by_sym = {c.ticker: c for c in cats}
+    assert set(by_sym) == {"IONQ", "HLIT"}
+    assert "IonQ Surges 14% After Next-Gen Trapped-Ion Quantum Networking Deal" in by_sym["IONQ"].summary[:160]
+    assert "Old Recap" not in by_sym["IONQ"].summary
+    assert "Harmonic (HLIT) Shares Climb on DOCSIS 4.0 Cable Deployment Win" in by_sym["HLIT"].summary[:160]
+    assert "Symphony Orchestra" not in by_sym["HLIT"].summary
+    # Intraday RVOL (`relative_volume_intraday|5`) uplifted partial-day RVOL during open hours
+    assert by_sym["IONQ"].rel_volume == 3.4
+    assert by_sym["HLIT"].rel_volume == 2.6
+
+    # Direct helper rate-limit circuit breakers
+    class RateLimitedRssStub:
+        def get(self, url, params=None, headers=None, timeout=10) -> _DummyResponse:
+            return _DummyResponse(429, text="Too Many Requests")
+
+    assert _enrich_ticker_via_yahoo_rss(RateLimitedRssStub(), "IONQ", now) == ([], True)  # type: ignore[arg-type]
+    assert _enrich_ticker_via_google_news_rss(RateLimitedRssStub(), "6857.T", "Advantest Corporation", now) == ([], True)  # type: ignore[arg-type]
 
 
 def test_global_tradingview_scans_asia_and_europe_when_us_is_closed_and_normalizes_fx() -> None:
@@ -260,25 +380,20 @@ def test_adr_aliases_finnhub_lookup_table_and_balanced_selector() -> None:
     assert {c["sym"] for c in us_chosen} == {"US0", "US1", "US2", "US3"}
 
 
-def test_us_hours_fetch_only_us_with_finnhub_overflow_and_step1_429_stops_amplification() -> None:
+def test_us_hours_fetch_only_us_full_enrichment_budget_and_step1_429_stops_amplification() -> None:
     """1) During US trading hours (15:30 UTC), even with `netherlands` and `germany` configured,
-       ONLY `america` is fetched (zero European probes or scans), Yahoo HTML enriches the top 8
-       US shocks, and Finnhub fills headlines for the remaining 4 US shocks.
+       ONLY `america` is fetched (zero European probes or scans), and the upgraded 16-check budget
+       enriches all 12 shocks without starving slots #9-#12.
     2) When Yahoo Step 1 returns 429 on QQQ, Step 5 routes directly to Finnhub with zero redundant
        Yahoo calls."""
     now = datetime(2026, 12, 22, 15, 30, 0, tzinfo=timezone.utc)  # NY 10:30 AM (EU also open, must be skipped)
     fresh_ts = int((now - timedelta(minutes=10)).timestamp())
     pub_iso = (now - timedelta(hours=2)).isoformat()
     yahoo_news_calls: list[str] = []
-    finnhub_news_calls: list[str] = []
     scanned_urls: list[str] = []
 
     class USOnlySession:
         def get(self, url: str, params=None, headers=None, timeout=12, allow_redirects=True) -> _DummyResponse:
-            if "finnhub.io/api/v1/company-news" in url:
-                sym = str((params or {}).get("symbol") or "")
-                finnhub_news_calls.append(sym)
-                return _DummyResponse(200, [{"headline": f"{sym} Finnhub breaking semiconductor earnings surge", "datetime": fresh_ts}])
             if "/quote/IFX.DE/" in url or "/quote/ASML.AS/" in url:
                 raise AssertionError(f"Must NOT probe non-US market {url} during US trading hours!")
             if "/quote/QQQ/" in url:
@@ -315,9 +430,8 @@ def test_us_hours_fetch_only_us_with_finnhub_overflow_and_step1_429_stops_amplif
     )
     assert st.status == "ok" and len(cats) == 12
     assert all("america/scan" in u for u in scanned_urls)
-    assert len(yahoo_news_calls) == 8
-    assert len(finnhub_news_calls) == 4
-    assert all("Yahoo live chip breakthrough" in c.summary or "Finnhub breaking semiconductor" in c.summary for c in cats)
+    assert len(yahoo_news_calls) == 12
+    assert all("Yahoo live chip breakthrough" in c.summary for c in cats)
 
     yahoo_429_gets: list[str] = []
     fh_quote_calls = 0
@@ -353,9 +467,9 @@ def test_us_hours_fetch_only_us_with_finnhub_overflow_and_step1_429_stops_amplif
 
 
 def test_finnhub_step6_news_fallback_adr_mapping_and_429_circuit_breaker() -> None:
-    """Verifies X-Finnhub-Token header auth (never ?token=), 72h freshness filter, restored ADR
-    mappings (`2330.TW` -> `TSM`, `SAP.DE` -> `SAP`, `9866.HK` -> `NIO`), secret redaction, and
-    Finnhub 401/429 per-cycle circuit breaking."""
+    """Verifies X-Finnhub-Token header auth (never ?token=), 72h freshness + non-null timestamp
+    filter, restored ADR mappings (`2330.TW` -> `TSM`, `SAP.DE` -> `SAP`, `9866.HK` -> `NIO`),
+    secret redaction, and Finnhub 401/429 per-cycle circuit breaking."""
     now = datetime(2026, 12, 24, 17, 30, 0, tzinfo=timezone.utc)
     fresh_ts = int((now - timedelta(hours=3)).timestamp())
     stale_ts = int((now - timedelta(hours=96)).timestamp())
@@ -372,6 +486,7 @@ def test_finnhub_step6_news_fallback_adr_mapping_and_429_circuit_breaker() -> No
                 sym = (params or {}).get("symbol")
                 if sym == "MU":
                     return _DummyResponse(200, [
+                        {"headline": "Undated Micron blurb with null datetime", "datetime": None},
                         {"headline": "Old Micron quarterly recap from last week", "datetime": stale_ts},
                         {"headline": "Micron HBM4 12-Hi qualification passes NVIDIA Rubin thermal validation", "datetime": fresh_ts},
                     ])
@@ -418,6 +533,7 @@ def test_finnhub_step6_news_fallback_adr_mapping_and_429_circuit_breaker() -> No
     assert len(cats) == 1 and cats[0].ticker == "MU"
     assert "Micron HBM4 12-Hi qualification passes NVIDIA Rubin" in sigs[0].summary[:220]
     assert "Old Micron quarterly recap" not in sigs[0].summary
+    assert "Undated Micron blurb" not in sigs[0].summary
     assert len(captured_fh_calls) == 1
     fh_url, fh_params, fh_headers = captured_fh_calls[0]
     assert "token=" not in fh_url and "token" not in fh_params

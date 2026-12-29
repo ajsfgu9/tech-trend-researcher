@@ -157,6 +157,7 @@ def _default_market_settings(monkeypatch: pytest.MonkeyPatch) -> None:
         "MARKET_DISCOVERY_MODE",
         "FINNHUB_API_KEY",
         "MARKET_POST_CLOSE_GRACE_MINUTES",
+        "MARKET_MAX_HEADLINE_CHECKS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -266,6 +267,52 @@ def test_weekday_holiday_is_skipped_immediately_using_benchmark_local_date() -> 
     catalysts, status = _scan(markets, "america")
     assert catalysts == []
     assert status.status == "ok" and "market_closed_stale_benchmark" in status.detail
+
+
+def test_market_open_liquid_stocks_survive_via_10d_avg_volume_and_intraday_rvol() -> None:
+    """30 minutes into US open (15:00 UTC), a liquid $10B stock normally trading $30M/day only has
+    $2.5M traded so far and `relative_volume_10d_calc=0.35`, but `average_volume_10d_calc` preserves
+    it while `relative_volume_intraday|5` reflects its true 2.8x early-session surge. A truly illiquid
+    stock ($1M/day avg) and a zero-volume stock (`volume=0`) are still dropped."""
+    open_30m = datetime(2026, 12, 22, 15, 0, tzinfo=UTC)  # 10:00 AM ET
+    rows = {
+        "america": [
+            # Liquid early-open mover: $100 * 25k = $2.5M so far (< $5M), but 10d avg = $30M/day -> KEEP
+            _stock(
+                "ALAB",
+                "NASDAQ",
+                6.2,
+                close=100.0,
+                volume=25_000,
+                average_volume_10d_calc=300_000,
+                relative_volume_10d_calc=0.35,
+                **{"relative_volume_intraday|5": 2.8, "Volatility.M": 6.5},
+            ),
+            # Truly illiquid stock: $100 * 10k = $1M/day avg -> DROP
+            _stock(
+                "ILLIQ",
+                "NASDAQ",
+                9.5,
+                close=100.0,
+                volume=5_000,
+                average_volume_10d_calc=10_000,
+            ),
+            # Zero volume traded today -> DROP even with high 10d avg
+            _stock(
+                "ZEROV",
+                "NASDAQ",
+                8.0,
+                close=100.0,
+                volume=0,
+                average_volume_10d_calc=500_000,
+            ),
+            *_us_benchmarks(0.1),
+        ]
+    }
+    cats, st = _scan(_FakeMarkets(open_30m, rows), "america")
+    assert st.status == "ok"
+    assert _tickers(cats) == {"ALAB"}
+    assert cats[0].rel_volume == 2.8
 
 
 # --- Outages ---------------------------------------------------------------------------------------
