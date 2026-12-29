@@ -110,11 +110,13 @@ class _FakeMarkets:
     ) -> None:
         self.now, self.rows, self.fail, self.yahoo_blocked = now, rows, fail, yahoo_blocked
         self.posts: list[tuple[str, dict[str, Any]]] = []
+        self.quote_pages: list[str] = []
 
     def get(self, url: str, params=None, headers=None, timeout=12, allow_redirects=True) -> _Response:
         if self.yahoo_blocked:
             return _Response(429, text="Too Many Requests")
         symbol = url.rstrip("/").rsplit("/", 1)[-1]
+        self.quote_pages.append(symbol)
         if symbol not in ("QQQ", "2330.TW", "8035.T", "005930.KS", "ASML.AS", "IFX.DE", "0700.HK", "AZN.L"):
             return _Response(404, url=url)
         body = {"quoteSummary": {"result": [{"price": {"regularMarketTime": {"raw": int(self.now.timestamp()) - 600}}}]}}
@@ -415,6 +417,23 @@ def test_candidates_rejected_during_enrichment_are_replaced_by_the_next_best() -
     catalysts, _status = _scan(_FakeMarkets(TUESDAY_EVENING, rows), "america", "japan", max_items=6)
     assert len(catalysts) == 6 and not any(c.ticker.startswith("CAR") for c in catalysts)
     assert [c.catalyst_strength for c in catalysts] == sorted((c.catalyst_strength for c in catalysts), reverse=True)
+
+
+@pytest.mark.parametrize("market, rejected", [("america", "US0X"), ("japan", "6800.T")])
+def test_rejected_candidate_is_replaced_from_its_own_side(market: str, rejected: str) -> None:
+    """A property trust with "data center" in its name ranks as tech until the check after its headlines."""
+    yen = {"currency": "JPY", "close": 5000.0, "market_cap_basic": 9e12}
+    rows = {
+        "america": [_stock(f"US{i}X", "NASDAQ", 5.0) for i in range(8)] + _us_benchmarks(),
+        "japan": [_stock(str(6800 + i), "TSE", 6.0, **yen) for i in range(8)] + [_etf("1321", "TSE", 0.1)],
+    }
+    trust = {"description": "Data Center Realty", "sector": "Finance", "industry": "Real Estate Investment Trusts"}
+    rows[market][0].update(trust, change=9.0)
+    markets = _FakeMarkets(TUESDAY_EVENING, rows)
+    catalysts, _status = _scan(markets, "america", "japan", max_items=6)
+    assert rejected in markets.quote_pages and rejected not in _tickers(catalysts)
+    japanese = sum(c.ticker.endswith(".T") for c in catalysts)
+    assert (len(catalysts) - japanese, japanese) == (4, 2)
 
 
 def test_market_cap_bonus_is_added_to_the_base_strength() -> None:

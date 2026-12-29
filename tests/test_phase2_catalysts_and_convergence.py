@@ -115,6 +115,45 @@ def test_ticker_validator_and_tradingview_market_anomaly_collector_filters_norma
     assert sigs[0].platform == "market_anomaly"
 
 
+def test_baidu_and_sap_match_their_own_products_but_not_moon_missions_or_tree_sap() -> None:
+    owners = {
+        "Apollo 17 regolith samples reveal trapped helium-3": None,
+        "Xylem sap flow sensor runs on 2 uW": None,
+        "Apollo Go robotaxi fleet passes 10M rides": "Baidu",
+        "Joule agents reach S/4HANA customers": "SAP",
+    }
+    seen = datetime(2026, 12, 14, 5, 0, 0, tzinfo=timezone.utc).isoformat()
+    for sym, raw_name, owner in (
+        ("BIDU", "Baidu, Inc.", "Baidu"),
+        ("9888.HK", "Baidu, Inc.", "Baidu"),
+        ("SAP", "SAP SE", "SAP"),
+        ("SAP.DE", "SAP SE", "SAP"),
+    ):
+        catalyst = MarketCatalyst(
+            catalyst_id=f"cat_{sym}",
+            catalyst_type="ticker_anomaly",
+            platform="market_anomaly",
+            label=f"${sym} surges +7.0%",
+            url=f"https://finance.yahoo.com/quote/{sym}",
+            observed_at_utc=seen,
+            ticker=sym,
+            company_name=raw_name,
+            entity_aliases=_derive_dynamic_company_aliases(sym, raw_name)[1],
+        )
+        matched = {
+            title
+            for title in owners
+            if _match_catalyst_entities_in_item(
+                catalyst,
+                BotDBItem(
+                    "frontier_deeptech", 1, "frontier_deeptech:1", "https://example.com/item", title,
+                    "Nature", "rss", seen, "Deep tech", "", "", 9.0, "", "", "", seen,
+                ),
+            )[0]
+        }
+        assert matched == {title for title, company in owners.items() if company == owner}, sym
+
+
 def test_dynamic_aliases_block_short_ambiguous_tokens_and_dedicated_catalyst_llm_prompt() -> None:
     """Verify safe alias derivation (never emitting 'ai', 'on', 'block', 'arm'), defense-in-depth
     entity matching, cache-stable embedding strings, 72h equity lookback, and dedicated LLM prompt."""

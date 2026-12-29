@@ -14,7 +14,7 @@
   * Mastodon Tech Instances (`hachyderm.io`, `sigmoid.social`, `fosstodon.org` `/api/v1/trends/links`)
 - L3 (Media, Market & Real-Money Shocks):
   * Techmeme Frontpage Clusters (`techmeme.com/feed.xml` with clustered coverage reaction counts)
-  * Dynamic Market-Wide Valuation Shocks (`src/market_catalysts.py` via Yahoo Finance public JSON)
+  * Dynamic Market-Wide Valuation Shocks (`src/market_catalysts.py` via TradingView's public scanner)
   * Polymarket Tech/AI Odds Shocks (`src/market_catalysts.py` via public Gamma `/events` API)
   * Optional X API v2 (`X_BEARER_TOKEN`) and retired Reddit OAuth (disabled by default)
 
@@ -1849,7 +1849,7 @@ def collect_all_external_signals(
     else:
         statuses.append(CollectorStatus("mastodon", False, "disabled"))
 
-    # --- Layer L3: Media, Market & Real-Money Shocks (Techmeme, Yahoo anomalies, Polymarket) ---
+    # --- Layer L3: Media, Market & Real-Money Shocks (Techmeme, TradingView anomalies, Polymarket) ---
     if _env_bool("ENABLE_TECHMEME_COLLECTOR", True):
         sigs, st = collect_techmeme_clusters(
             session=http,

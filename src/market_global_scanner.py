@@ -26,9 +26,9 @@ Zero extra pip dependencies (pure `requests` + stdlib — safe for 1 vCPU / 1 GB
      crowded out or starved of headlines.
 2. Finnhub Official REST Fallback (`FINNHUB_API_KEY`, sent via `X-Finnhub-Token` header):
    - Step 6 News Fallback (`GET /api/v1/company-news`): triggers automatically whenever
-     Yahoo `/quote/{sym}/` (or `/v1/finance/search`) returns 0 fresh headlines or hits
-     HTTP `403`/`429`, mapping dual-listed non-US symbols to their US ADR ticker when
-     available and strictly enforcing the 72h freshness window.
+     Yahoo `/quote/{sym}/` returns 0 fresh headlines or hits HTTP `403`/`429`, mapping
+     dual-listed non-US symbols to their US ADR ticker when available and strictly
+     enforcing the 72h freshness window.
    - Step 3 US Freshness Fallback (`GET /api/v1/quote?symbol=QQQ`): supplies exact US
      last-trade timestamp if Yahoo `/quote/QQQ/` is unavailable.
 """
@@ -1403,7 +1403,7 @@ def _collect_market_anomalies_via_tradingview(
             )
         )
 
-    # Strongest first, as the Yahoo and Polymarket collectors return them; spares were appended last
+    # Strongest first, as the Polymarket collector returns them; spares were appended last
     paired = sorted(zip(catalysts, signals), key=lambda pair: pair[0].catalyst_strength, reverse=True)
     catalysts = [cat for cat, _sig in paired]
     signals = [sig for _cat, sig in paired]
