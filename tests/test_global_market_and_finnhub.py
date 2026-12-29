@@ -7,12 +7,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from src.market_catalysts import (
+    _NON_US_TO_FINNHUB_US_ADR,
     _TRADINGVIEW_REGION_REGISTRY,
-    _deduplicate_by_company_name,
     _derive_dynamic_company_aliases,
     _enrich_ticker_via_finnhub_news,
     _is_region_market_open,
     _normalize_tv_symbol_to_yahoo,
+    _resolve_finnhub_news_symbol,
     _select_balanced_global_candidates,
     collect_market_ticker_anomalies,
 )
@@ -119,8 +120,9 @@ def test_always_starts_from_tradingview_with_zero_yahoo_market_data_calls(monkey
 def test_global_tradingview_scans_asia_and_europe_when_us_is_closed_and_normalizes_fx() -> None:
     """During Asia open hours (Mon 05:00 UTC) when US markets are closed by market-hour schedule:
     1) US receives ZERO Yahoo probes and ZERO TradingView scans.
-    2) Taiwan (`2330.TW` TSMC) & Japan (`6857.T` Advantest) fire with exact USD market-cap
-       conversion (`$850B`, `$58B`), local penny-stock floors, and microcap rejection (`<$1B USD`).
+    2) Multiple open Asian markets — Taiwan (`2330.TW` TSMC) & Japan (`6857.T` Advantest) — fire
+       together with exact USD market-cap conversion (`$850B`, `$58B`), local penny-stock floors,
+       and microcap rejection (`<$1B USD`).
     3) HKEX numeric tickers zero-pad cleanly (`981` -> `0981.HK`)."""
     now = datetime(2026, 12, 28, 5, 0, 0, tzinfo=timezone.utc)
     fresh_asia_trade = int((now - timedelta(minutes=15)).timestamp())
@@ -220,35 +222,25 @@ def test_global_tradingview_scans_asia_and_europe_when_us_is_closed_and_normaliz
     assert "vs N225" in adv_cat.label
 
 
-def test_dynamic_company_name_volume_dedup_balanced_allocation_and_adr_aliases() -> None:
-    """1) Dynamic company-name deduplication drops the lower USD trading volume listing with ZERO
-       hardcoded ticker maps (`TSM`/`2330.TW`, `ASML`/`ASML.AS`, `GOOG`/`GOOGL`).
-    2) Unrelated companies sharing generic/industry words (`Applied Materials` vs
-       `Applied Optoelectronics`, `Amazon.com` vs `JD.com`, `Taiwan Semiconductor` vs
-       `BE Semiconductor`) are NEVER falsely collapsed.
-    3) Curated ADR aliases (`SKHY`, `BABA`) stay intact, and balanced slot allocation reserves
-       ~67% US and ~33% international."""
+def test_adr_aliases_finnhub_lookup_table_and_balanced_selector() -> None:
+    """1) Curated ADR aliases (`SKHY`, `BABA`) stay intact.
+    2) Full 37-company Finnhub ADR lookup table resolves Taiwan/Japan/Korea/HK/Europe symbols
+       while excluding OTC-only `0700.HK` (`TCEHY`).
+    3) `_select_balanced_global_candidates` reserves ~67% US and ~33% international when given a mixed pool."""
     _, skhy_aliases, _ = _derive_dynamic_company_aliases("SKHY", "SK Hynix Inc.", "Semiconductors")
     _, baba_aliases, _ = _derive_dynamic_company_aliases("BABA", "Alibaba Group Holding", "Internet Software/Services")
     assert "hbm4" in skhy_aliases and "sk hynix" in skhy_aliases
     assert "qwen" in baba_aliases and "alicloud" in baba_aliases
 
-    pool = [
-        {"sym": "2330.TW", "company_name": "Taiwan Semiconductor Manufacturing Co., Ltd.", "dollar_vol_usd": 1.6e9, "is_us": False, "region": "taiwan", "tier": 2, "strength": 85.0, "driver_move": 7.0},
-        {"sym": "TSM", "company_name": "Taiwan Semiconductor Manufacturing Company Ltd.", "dollar_vol_usd": 2.9e9, "is_us": True, "region": "america", "tier": 2, "strength": 84.0, "driver_move": 6.8},
-        {"sym": "ASML.AS", "company_name": "ASML Holding N.V.", "dollar_vol_usd": 950e6, "is_us": False, "region": "netherlands", "tier": 2, "strength": 91.0, "driver_move": 11.0},
-        {"sym": "ASML", "company_name": "ASML Holding N.V. - NY Registry Shares", "dollar_vol_usd": 420e6, "is_us": True, "region": "america", "tier": 2, "strength": 82.0, "driver_move": 6.0},
-        {"sym": "GOOG", "company_name": "Alphabet Inc.", "dollar_vol_usd": 2.1e9, "is_us": True, "region": "america", "tier": 2, "strength": 88.0, "driver_move": 7.5},
-        {"sym": "GOOGL", "company_name": "Alphabet Inc. Class A", "dollar_vol_usd": 3.4e9, "is_us": True, "region": "america", "tier": 2, "strength": 87.0, "driver_move": 7.2},
-        # Unrelated firms sharing generic words must all survive
-        {"sym": "AMAT", "company_name": "Applied Materials, Inc.", "dollar_vol_usd": 1.2e9, "is_us": True, "region": "america", "tier": 2, "strength": 80.0, "driver_move": 6.0},
-        {"sym": "AAOI", "company_name": "Applied Optoelectronics, Inc.", "dollar_vol_usd": 80e6, "is_us": True, "region": "america", "tier": 2, "strength": 79.0, "driver_move": 5.8},
-        {"sym": "AMZN", "company_name": "Amazon.com, Inc.", "dollar_vol_usd": 4.5e9, "is_us": True, "region": "america", "tier": 2, "strength": 86.0, "driver_move": 6.5},
-        {"sym": "JD", "company_name": "JD.com, Inc.", "dollar_vol_usd": 600e6, "is_us": True, "region": "america", "tier": 2, "strength": 78.0, "driver_move": 5.5},
-        {"sym": "BESI.AS", "company_name": "BE Semiconductor Industries N.V.", "dollar_vol_usd": 120e6, "is_us": False, "region": "netherlands", "tier": 2, "strength": 81.0, "driver_move": 6.2},
-    ]
-    deduped = _deduplicate_by_company_name(pool)
-    assert {c["sym"] for c in deduped} == {"TSM", "ASML.AS", "GOOGL", "AMAT", "AAOI", "AMZN", "JD", "BESI.AS"}
+    assert len(_NON_US_TO_FINNHUB_US_ADR) == 37
+    assert _resolve_finnhub_news_symbol("2330.TW") == "TSM"
+    assert _resolve_finnhub_news_symbol("000660.KS") == "SKHY"
+    assert _resolve_finnhub_news_symbol("SAP.DE") == "SAP"
+    assert _resolve_finnhub_news_symbol("9866.HK") == "NIO"
+    assert _resolve_finnhub_news_symbol("9999.HK") == "NTES"
+    assert _resolve_finnhub_news_symbol("LOGN.SW") == "LOGI"
+    assert _resolve_finnhub_news_symbol("7203.T") == "TM"
+    assert _resolve_finnhub_news_symbol("0700.HK") is None  # OTC TCEHY excluded from Finnhub
 
     mixed_pool = [
         {"sym": f"US{i}", "is_us": True, "region": "america", "tier": 2, "strength": 95.0 - i, "driver_move": 10.0 - 0.5 * i}
@@ -268,26 +260,29 @@ def test_dynamic_company_name_volume_dedup_balanced_allocation_and_adr_aliases()
     assert {c["sym"] for c in us_chosen} == {"US0", "US1", "US2", "US3"}
 
 
-def test_step6_html_budget_reserves_international_headlines_and_step1_429_stops_amplification() -> None:
-    """1) During EU+US overlap (15:30 UTC), at max_items=12 (8 US + 4 Germany) with 8-call Yahoo HTML
-       cap, US shocks cannot starve non-ADR German shocks of Yahoo headlines: 3 German shocks get
-       Yahoo headlines while remaining US shocks fall back cleanly to Finnhub.
-    2) When Yahoo Step 1 returns 429 on QQQ, remaining open regions are NOT probed on Yahoo and Step 5
-       routes directly to Finnhub with zero redundant Yahoo calls."""
-    now = datetime(2026, 12, 22, 15, 30, 0, tzinfo=timezone.utc)  # NY 10:30 AM + Berlin/Amsterdam 16:30 CET
+def test_us_hours_fetch_only_us_with_finnhub_overflow_and_step1_429_stops_amplification() -> None:
+    """1) During US trading hours (15:30 UTC), even with `netherlands` and `germany` configured,
+       ONLY `america` is fetched (zero European probes or scans), Yahoo HTML enriches the top 8
+       US shocks, and Finnhub fills headlines for the remaining 4 US shocks.
+    2) When Yahoo Step 1 returns 429 on QQQ, Step 5 routes directly to Finnhub with zero redundant
+       Yahoo calls."""
+    now = datetime(2026, 12, 22, 15, 30, 0, tzinfo=timezone.utc)  # NY 10:30 AM (EU also open, must be skipped)
     fresh_ts = int((now - timedelta(minutes=10)).timestamp())
     pub_iso = (now - timedelta(hours=2)).isoformat()
     yahoo_news_calls: list[str] = []
     finnhub_news_calls: list[str] = []
+    scanned_urls: list[str] = []
 
-    class SharedBudgetSession:
+    class USOnlySession:
         def get(self, url: str, params=None, headers=None, timeout=12, allow_redirects=True) -> _DummyResponse:
             if "finnhub.io/api/v1/company-news" in url:
                 sym = str((params or {}).get("symbol") or "")
                 finnhub_news_calls.append(sym)
                 return _DummyResponse(200, [{"headline": f"{sym} Finnhub breaking semiconductor earnings surge", "datetime": fresh_ts}])
-            if "/quote/QQQ/" in url or "/quote/IFX.DE/" in url or "/quote/ASML.AS/" in url:
-                return _DummyResponse(200, text=_quote_time_html("PROBE", fresh_ts), url=url)
+            if "/quote/IFX.DE/" in url or "/quote/ASML.AS/" in url:
+                raise AssertionError(f"Must NOT probe non-US market {url} during US trading hours!")
+            if "/quote/QQQ/" in url:
+                return _DummyResponse(200, text=_quote_time_html("QQQ", fresh_ts), url=url)
             if "/quote/" in url:
                 sym = url.rstrip("/").rsplit("/", 1)[-1]
                 yahoo_news_calls.append(sym)
@@ -295,46 +290,34 @@ def test_step6_html_budget_reserves_international_headlines_and_step1_429_stops_
             return _DummyResponse(404)
 
         def post(self, url: str, json=None, timeout=12) -> _DummyResponse:
+            scanned_urls.append(url)
+            if "america/scan" not in url:
+                raise AssertionError(f"Must NOT scan {url} during US trading hours!")
             body = json or {}
-            if "america/scan" in url:
-                if "symbols" in body:
-                    return _DummyResponse(200, {"data": [
-                        {"s": "NASDAQ:QQQ", "d": ["QQQ", "Invesco QQQ", "NASDAQ", "fund", 680.0, 0.1, 18e6, 1.0, 1.0, 2.0, 1.0, None, "Misc", "ETF", "delayed", "USD", fresh_ts]},
-                        {"s": "NASDAQ:SMH", "d": ["SMH", "VanEck Semi", "NASDAQ", "fund", 450.0, 0.1, 5e6, 1.0, 1.5, 2.5, 1.0, None, "Misc", "ETF", "delayed", "USD", fresh_ts]},
-                    ]})
-                if any(f.get("operation") == "greater" and f.get("left") == "change" for f in body.get("filter") or []):
-                    return _DummyResponse(200, {"data": [
-                        {"s": f"NASDAQ:US{i:02d}X", "d": [f"US{i:02d}X", f"US Semi {i} Corp", "NASDAQ", "stock", 120.0, 12.0 - 0.2 * i, 20e6, 2.5, 6.0, 2.5, 1.0, 80e9, "Electronic Technology", "Semiconductors", "delayed", "USD", fresh_ts]}
-                        for i in range(10)
-                    ]})
-                return _DummyResponse(200, {"data": []})
-            if "germany/scan" in url:
-                if "symbols" in body:
-                    return _DummyResponse(200, {"data": [
-                        {"s": "XETR:EXS1", "d": ["EXS1", "DAX ETF", "XETR", "fund", 180.0, 0.1, 5e5, 1.0, 1.0, 1.8, 1.0, None, "Misc", "ETF", "delayed", "EUR", fresh_ts]},
-                    ]})
-                if any(f.get("operation") == "greater" and f.get("left") == "change" for f in body.get("filter") or []):
-                    return _DummyResponse(200, {"data": [
-                        {"s": f"XETR:DE{i:02d}X", "d": [f"DE{i:02d}X", f"Bavaria{i} Wafer AG", "XETR", "stock", 85.0, 7.5 - 0.1 * i, 4e6, 2.2, 5.0, 2.8, 1.0, 40e9, "Electronic Technology", "Semiconductors", "delayed", "EUR", fresh_ts]}
-                        for i in range(4)
-                    ]})
-                return _DummyResponse(200, {"data": []})
+            if "symbols" in body:
+                return _DummyResponse(200, {"data": [
+                    {"s": "NASDAQ:QQQ", "d": ["QQQ", "Invesco QQQ", "NASDAQ", "fund", 680.0, 0.1, 18e6, 1.0, 1.0, 2.0, 1.0, None, "Misc", "ETF", "delayed", "USD", fresh_ts]},
+                    {"s": "NASDAQ:SMH", "d": ["SMH", "VanEck Semi", "NASDAQ", "fund", 450.0, 0.1, 5e6, 1.0, 1.5, 2.5, 1.0, None, "Misc", "ETF", "delayed", "USD", fresh_ts]},
+                ]})
+            if any(f.get("operation") == "greater" and f.get("left") == "change" for f in body.get("filter") or []):
+                return _DummyResponse(200, {"data": [
+                    {"s": f"NASDAQ:US{i:02d}X", "d": [f"US{i:02d}X", f"US Semi {i} Corp", "NASDAQ", "stock", 120.0, 12.0 - 0.2 * i, 20e6, 2.5, 6.0, 2.5, 1.0, 80e9, "Electronic Technology", "Semiconductors", "delayed", "USD", fresh_ts]}
+                    for i in range(12)
+                ]})
             return _DummyResponse(200, {"data": []})
 
     sigs, cats, st = collect_market_ticker_anomalies(
-        SharedBudgetSession(),  # type: ignore[arg-type]
+        USOnlySession(),  # type: ignore[arg-type]
         max_items=12,
-        tradingview_regions=["america", "germany"],
+        tradingview_regions=["america", "netherlands", "germany"],
         finnhub_api_key="fh_budget_key_123456",
         now_utc=now,
     )
     assert st.status == "ok" and len(cats) == 12
+    assert all("america/scan" in u for u in scanned_urls)
     assert len(yahoo_news_calls) == 8
-    de_yahoo = [s for s in yahoo_news_calls if s.endswith(".DE")]
-    assert len(de_yahoo) == 3
-    assert len(finnhub_news_calls) == 3
-    de_cats_with_news = [c for c in cats if c.ticker.endswith(".DE") and "Yahoo live chip breakthrough" in c.summary]
-    assert len(de_cats_with_news) == 3
+    assert len(finnhub_news_calls) == 4
+    assert all("Yahoo live chip breakthrough" in c.summary or "Finnhub breaking semiconductor" in c.summary for c in cats)
 
     yahoo_429_gets: list[str] = []
     fh_quote_calls = 0
@@ -354,7 +337,7 @@ def test_step6_html_budget_reserves_international_headlines_and_step1_429_stops_
             return _DummyResponse(404)
 
         def post(self, url: str, json=None, timeout=12) -> _DummyResponse:
-            return SharedBudgetSession().post(url, json=json, timeout=timeout)
+            return USOnlySession().post(url, json=json, timeout=timeout)
 
     sigs2, cats2, st2 = collect_market_ticker_anomalies(
         Step1RateLimitedSession(),  # type: ignore[arg-type]
@@ -370,8 +353,9 @@ def test_step6_html_budget_reserves_international_headlines_and_step1_429_stops_
 
 
 def test_finnhub_step6_news_fallback_adr_mapping_and_429_circuit_breaker() -> None:
-    """Verifies X-Finnhub-Token header auth (never ?token=), 72h freshness filter, ADR mapping
-    (`2330.TW` -> `TSM`), secret redaction, and Finnhub 401/429 per-cycle circuit breaking."""
+    """Verifies X-Finnhub-Token header auth (never ?token=), 72h freshness filter, restored ADR
+    mappings (`2330.TW` -> `TSM`, `SAP.DE` -> `SAP`, `9866.HK` -> `NIO`), secret redaction, and
+    Finnhub 401/429 per-cycle circuit breaking."""
     now = datetime(2026, 12, 24, 17, 30, 0, tzinfo=timezone.utc)
     fresh_ts = int((now - timedelta(hours=3)).timestamp())
     stale_ts = int((now - timedelta(hours=96)).timestamp())
@@ -394,6 +378,14 @@ def test_finnhub_step6_news_fallback_adr_mapping_and_429_circuit_breaker() -> No
                 if sym == "TSM":
                     return _DummyResponse(200, [
                         {"headline": "TSMC expands CoWoS-L 3.5x reticle packaging capacity 40% for 2027", "datetime": fresh_ts},
+                    ])
+                if sym == "SAP":
+                    return _DummyResponse(200, [
+                        {"headline": "SAP S/4HANA cloud AI backlog accelerates 28% in Q4 enterprise bookings", "datetime": fresh_ts},
+                    ])
+                if sym == "NIO":
+                    return _DummyResponse(200, [
+                        {"headline": "NIO unveils 5nm Shenji autonomous driving chip mass production ramp", "datetime": fresh_ts},
                     ])
                 return _DummyResponse(200, [])
             if "/quote/QQQ/" in url:
@@ -431,14 +423,14 @@ def test_finnhub_step6_news_fallback_adr_mapping_and_429_circuit_breaker() -> No
     assert "token=" not in fh_url and "token" not in fh_params
     assert fh_headers.get("X-Finnhub-Token") == secret_key
 
-    tw_titles, tw_rl = _enrich_ticker_via_finnhub_news(
-        FinnhubFallbackSession(),  # type: ignore[arg-type]
-        "2330.TW",
-        now,
-        api_key=secret_key,
-    )
-    assert tw_rl is False
-    assert tw_titles == ["TSMC expands CoWoS-L 3.5x reticle packaging capacity 40% for 2027"]
+    tw_titles, tw_rl = _enrich_ticker_via_finnhub_news(FinnhubFallbackSession(), "2330.TW", now, api_key=secret_key)  # type: ignore[arg-type]
+    assert tw_rl is False and tw_titles == ["TSMC expands CoWoS-L 3.5x reticle packaging capacity 40% for 2027"]
+
+    sap_titles, sap_rl = _enrich_ticker_via_finnhub_news(FinnhubFallbackSession(), "SAP.DE", now, api_key=secret_key)  # type: ignore[arg-type]
+    assert sap_rl is False and sap_titles == ["SAP S/4HANA cloud AI backlog accelerates 28% in Q4 enterprise bookings"]
+
+    nio_titles, nio_rl = _enrich_ticker_via_finnhub_news(FinnhubFallbackSession(), "9866.HK", now, api_key=secret_key)  # type: ignore[arg-type]
+    assert nio_rl is False and nio_titles == ["NIO unveils 5nm Shenji autonomous driving chip mass production ramp"]
 
     class Finnhub401Stub:
         def get(self, url, params=None, headers=None, timeout=10) -> _DummyResponse:
@@ -467,7 +459,7 @@ def test_pr22_us_only_stub_compatibility_and_holiday_short_circuit_preserved() -
     assert st_h.status == "ok" and sigs_h == [] and cats_h == []
     assert "market_closed_stale_benchmark" in st_h.detail and "mode=tradingview" in st_h.detail
 
-    active_now = datetime(2026, 12, 24, 17, 30, 0, tzinfo=timezone.utc)  # Thu 12:30 ET (US open, EU/Asia closed)
+    active_now = datetime(2026, 12, 24, 17, 30, 0, tzinfo=timezone.utc)  # Thu 12:30 ET (US open)
     fresh_trade = int((active_now - timedelta(minutes=5)).timestamp())
     tv_posts = 0
 
