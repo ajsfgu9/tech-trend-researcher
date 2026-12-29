@@ -6,13 +6,12 @@ and strictly external (zero circular leakage from upstream bot SQLite databases)
 1. Global Market-Wide Equity Valuation-Shock Detector (`collect_market_ticker_anomalies`):
    - Queries **TradingView's Public Multi-Region Equity Scanner** (`src/market_global_scanner.py`)
      directly with zero Yahoo Finance market-data/chart/screener dependency.
-   - Scans US (`america`) and international AI/semiconductor hubs (`taiwan`, `japan`, `korea`,
-     `netherlands`, `germany`, `hongkong` via `MARKET_TRADINGVIEW_REGIONS`; `uk`, `france`,
-     and `switzerland` also available) strictly during each region's own open market hours
-     (+ post-close grace window), with exact USD FX normalization, live-session/holiday checks,
-     session-aligned regional ETF / `SMH` / `QQQ` beta-adjusted excess returns, dynamic
-     company-name deduplication keeping the higher USD trading volume listing, and balanced
-     US + International slot & headline-budget allocation.
+   - Checks trading hours first: whenever it is US trading time (+ post-close grace window),
+     fetches ONLY US (`america`) market data; outside US trading hours, fetches whichever
+     configured non-US markets (`taiwan`, `japan`, `korea`, `netherlands`, `germany`,
+     `hongkong`, plus optional `uk`, `france`, `switzerland`) are currently open (multiple
+     markets allowed), with exact USD FX normalization, live-session/holiday checks, and
+     session-aligned regional ETF / `SMH` / `QQQ` beta-adjusted excess returns.
    - Step 6 News Enrichment: lightweight `finance.yahoo.com/quote/{sym}/` headline scraping
      with automatic **Finnhub REST API fallback** (`/api/v1/company-news`, `FINNHUB_API_KEY`
      via `X-Finnhub-Token` header) whenever Yahoo returns 0 fresh headlines or rate-limits
@@ -47,9 +46,7 @@ from src.market_global_scanner import (
     _TRADINGVIEW_SCAN_COLUMNS,
     _TRADINGVIEW_US_EXCHANGES,
     _collect_market_anomalies_via_tradingview as _collect_global_tv_anomalies,
-    _deduplicate_by_company_name,
     _enrich_ticker_via_finnhub_news,
-    _extract_company_name_signature,
     _fetch_finnhub_last_trade_utc,
     _fx_rate_for_row,
     _is_obvious_region_weekend_stale,
