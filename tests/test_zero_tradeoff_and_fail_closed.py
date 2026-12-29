@@ -1,0 +1,894 @@
+"""Regression tests for zero-trade-off scoring fixes, fail-closed retry-then-Telegram LLM
+verification (Track 2A & Catalyst), and TTL-based Track 2A verdict caching."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import numpy as np
+
+import src.llm_client as llm_client_mod
+from src.llm_client import DualLLMClient
+from src.market_catalysts import _match_catalyst_entities_in_item, retrieve_catalyst_db_context
+from src.matcher import match_db_items_to_external_trends
+from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, MarketCatalyst, SourceDBConfig
+from src.previral_x import (
+    _extract_entities_and_cashtags,
+    _score_source_asymmetry,
+    select_previral_standalone_picks,
+)
+from src.researcher import run_pipeline
+from src.similarity import EmbeddingEngine, tokenize_technical
+from src.specialist_convergence import detect_specialist_convergence
+from src.state_store import StateStore
+from src.telegram_notifier import format_telegram_report_html
+from src.time_utils import resolve_item_freshness_utc
+from src.trend_detector import detect_external_trends
+
+
+class _DummyResponse:
+    def __init__(self, status_code: int = 200, payload: Any = None, text: str = "") -> None:
+        self.status_code = status_code
+        self.ok = 200 <= status_code < 300
+        self._payload = payload
+        self.text = text or (json.dumps(payload) if payload is not None else "")
+
+    def json(self) -> Any:
+        return self._payload
+
+
+def _make_item(
+    idx: int,
+    *,
+    bot_name: str = "ai_hardware",
+    url: str = "",
+    title: str = "",
+    source: str = "Semiconductor Engineering",
+    source_type: str = "specialist_rss",
+    published_at: str = "",
+    tech: str = "TSMC CoWoS-L",
+    bottleneck: str = "Interposer warpage yield cliff",
+    rel: float = 9.0,
+    why: str = "Measured 35% yield improvement in silicon packaging.",
+) -> BotDBItem:
+    now_iso = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+    pub = published_at or now_iso
+    return BotDBItem(
+        bot_name=bot_name,
+        item_id=idx,
+        composite_id=f"{bot_name}:{idx}",
+        url=url or f"https://semiengineering.com/item-{idx}",
+        title=title or f"Technical Breakthrough #{idx}",
+        source=source,
+        source_type=source_type,
+        published_at=pub,
+        created_at=pub,
+        domain="Semiconductors",
+        bottleneck_addressed=bottleneck,
+        specific_tech=tech,
+        relevance_score=rel,
+        why_it_matters=why,
+        thesis="Hardware bottleneck shift.",
+        raw_summary=title or f"Technical Breakthrough #{idx}",
+    )
+
+
+def _make_cluster(
+    cid: str,
+    title: str,
+    url: str,
+    *,
+    platforms: list[str] | None = None,
+    trend_score: float = 78.0,
+    evidence_confidence: float = 0.70,
+    centroid: list[float] | None = None,
+    backend: str = "",
+) -> ExternalTrendCluster:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    plats = platforms or ["hacker_news"]
+    sig = ExternalSignal(
+        signal_id=f"{cid}_sig",
+        platform=plats[0],
+        source_name=plats[0],
+        url=url,
+        title=title,
+        summary=title,
+        published_at_utc=now_iso,
+        fetched_at_utc=now_iso,
+        score=120.0,
+        comments=40.0,
+        age_hours=2.0,
+    )
+    return ExternalTrendCluster(
+        cluster_id=cid,
+        label=title,
+        signals=[sig],
+        platforms=plats,
+        trend_score=trend_score,
+        evidence_confidence=evidence_confidence,
+        top_terms=tokenize_technical(title)[:8],
+        centroid_embedding=centroid,
+        centroid_backend=backend,
+    )
+
+
+def test_tokenize_technical_splits_hyphenated_compounds_and_short_plurals() -> None:
+    """CoWoS-L matches CoWoS, KV-cache matches KV cache, GPUs matches GPU without breaking SaaS/Gbps."""
+    toks_cowos = set(tokenize_technical("TSMC CoWoS-L 3.5x reticle interposer"))
+    assert "cowos-l" in toks_cowos
+    assert "cowos" in toks_cowos
+
+    toks_kv = set(tokenize_technical("Disaggregated KV-cache serving on GPUs and CPUs"))
+    assert {"kv-cache", "kv", "cache", "gpu", "cpu"} <= toks_kv
+
+    toks_safe = set(tokenize_technical("SaaS cloud 800 Gbps optical BLAS TOPS"))
+    assert {"saas", "gbps", "blas", "tops"} <= toks_safe
+
+
+def test_future_dates_rejected_by_freshness_gate_and_excluded_from_archive() -> None:
+    """Future dates beyond clock-skew tolerance fail closed instead of clamping to 0h old."""
+    now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+    ok_fut, _, _, reason_fut = resolve_item_freshness_utc(
+        published_at="March 2027",
+        created_at=now.isoformat(),
+        url="https://example.com/future-conference",
+        now_utc=now,
+        lookback_hours=72,
+    )
+    assert ok_fut is False
+    assert reason_fut == "future_published_at"
+
+    ok_fut_created, _, _, reason_fc = resolve_item_freshness_utc(
+        published_at="",
+        created_at=(now + timedelta(days=5)).isoformat(),
+        url="https://example.com/future-created",
+        now_utc=now,
+        lookback_hours=72,
+    )
+    assert ok_fut_created is False
+    assert reason_fc == "future_created_at"
+
+    # Mild clock skew (+30 minutes) remains accepted
+    ok_skew, _, age_skew, reason_skew = resolve_item_freshness_utc(
+        published_at=(now + timedelta(minutes=30)).isoformat(),
+        created_at=now.isoformat(),
+        url="https://example.com/clock-skew",
+        now_utc=now,
+        lookback_hours=72,
+    )
+    assert ok_skew is True
+    assert reason_skew == "ok"
+    assert age_skew == 0.0
+
+
+def test_source_asymmetry_matches_url_host_not_path_substrings() -> None:
+    """A Verge link with 'signature' in the URL must score 1.5 (not 9.0 for 'nature')."""
+    verge_sig = _make_item(
+        1,
+        url="https://www.theverge.com/2026/12/29/apple-digital-signature-patch",
+        source="The Verge",
+        source_type="rss",
+    )
+    pts_verge, _ = _score_source_asymmetry(verge_sig)
+    assert pts_verge == 1.5
+
+    nature_item = _make_item(
+        2,
+        url="https://www.nature.com/articles/s41586-026-01234-5",
+        source="RSS",
+        source_type="rss",
+    )
+    pts_nature, _ = _score_source_asymmetry(nature_item)
+    assert pts_nature == 9.0
+
+    semi_item = _make_item(
+        3,
+        url="https://semiengineering.com/glass-core-warpage",
+        source="RSS",
+        source_type="rss",
+    )
+    pts_semi, _ = _score_source_asymmetry(semi_item)
+    assert pts_semi == 7.5
+
+
+def test_amd_and_rubin_context_guards_block_eye_disease_and_observatory() -> None:
+    """Wet AMD (eye disease) must not map to $AMD, and Rubin Observatory must not map to $NVDA."""
+    _, tags_eye = _extract_entities_and_cashtags(
+        "phase 3 clinical trial shows anti-vegf gene therapy slows wet amd macular degeneration progression 42%"
+    )
+    assert "$AMD" not in tags_eye
+
+    _, tags_astro = _extract_entities_and_cashtags(
+        "vera c. rubin observatory telescope sky survey discovers 1,200 new asteroids and supernovae"
+    )
+    assert "$NVDA" not in tags_astro
+
+    _, tags_real = _extract_entities_and_cashtags(
+        "amd instinct mi350x gpu and nvidia rubin nvlink rack architecture double inference throughput"
+    )
+    assert "$AMD" in tags_real
+    assert "$NVDA" in tags_real
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    amd_cat = MarketCatalyst(
+        catalyst_id="cat_amd",
+        catalyst_type="ticker_anomaly",
+        platform="market_anomaly",
+        label="$AMD drops -5.0%",
+        url="https://finance.yahoo.com/quote/AMD",
+        observed_at_utc=now_iso,
+        ticker="AMD",
+        company_name="AMD",
+        entity_aliases=["amd", "mi350"],
+    )
+    nvda_cat = MarketCatalyst(
+        catalyst_id="cat_nvda",
+        catalyst_type="ticker_anomaly",
+        platform="market_anomaly",
+        label="$NVDA surges +6.0%",
+        url="https://finance.yahoo.com/quote/NVDA",
+        observed_at_utc=now_iso,
+        ticker="NVDA",
+        company_name="NVIDIA",
+        entity_aliases=["nvidia", "rubin"],
+    )
+    eye_item = _make_item(
+        10,
+        title="Novel Anti-VEGF Therapy Halts Wet AMD Retinal Progression",
+        tech="Intravitreal anti-VEGF",
+        bottleneck="Age-related macular degeneration",
+        why="Improves vision stability in wet AMD patients.",
+    )
+    astro_item = _make_item(
+        11,
+        title="Vera C. Rubin Observatory Captures First Deep-Field Supernova Survey",
+        tech="LSST optical telescope",
+        bottleneck="Wide-field astronomy cadence",
+        why="Maps billions of galaxies.",
+    )
+    assert _match_catalyst_entities_in_item(amd_cat, eye_item)[0] == []
+    assert _match_catalyst_entities_in_item(nvda_cat, astro_item)[0] == []
+
+
+def test_exact_link_self_echo_does_not_lose_to_cross_platform_lookalike() -> None:
+    """An HN DB item whose exact URL is trending on HN must pair with its exact HN cluster
+    rather than being hijacked by a weaker cross-platform lookalike."""
+    exact_url = "https://blog.example.com/rust-arena-allocator-2026"
+    hn_exact_cluster = _make_cluster(
+        cid="ext_hn_exact",
+        title="Show HN: Zero-overhead Rust arena allocator for low-latency kernels",
+        url=exact_url,
+        platforms=["hacker_news"],
+        trend_score=65.0,
+        evidence_confidence=0.80,
+        centroid=[1.0, 0.0, 0.0],
+        backend="fake-3d",
+    )
+    gh_lookalike_cluster = _make_cluster(
+        cid="ext_gh_lookalike",
+        title="Rust arena memory toolkit for distributed web apps",
+        url="https://github.com/other/rust-web-arena",
+        platforms=["github"],
+        trend_score=65.0,
+        evidence_confidence=0.80,
+        centroid=[0.74, float(np.sqrt(1.0 - 0.74**2)), 0.0],
+        backend="fake-3d",
+    )
+    hn_db_item = _make_item(
+        1,
+        url=exact_url,
+        title="Show HN: Zero-overhead Rust arena allocator for low-latency kernels",
+        source="Hacker News",
+        source_type="hn",
+        tech="Rust arena allocator",
+        bottleneck="Low-latency memory allocation",
+        rel=9.2,
+    )
+
+    class ExactVecEmbedder:
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            return np.asarray([[1.0, 0.0, 0.0] for _ in texts], dtype=np.float32), "fake-3d"
+
+    res = match_db_items_to_external_trends(
+        external_trends=[hn_exact_cluster, gh_lookalike_cluster],
+        db_items=[hn_db_item],
+        embedding_engine=ExactVecEmbedder(),  # type: ignore[arg-type]
+        llm_client=None,
+        min_match_utility=32.0,
+    )
+    assert res["has_viral_db_matches"] == "YES"
+    assert res["matched_database_items"][0]["matched_cluster_id"] == "ext_hn_exact"
+
+
+def test_hf_trending_models_do_not_collapse_across_distinct_repos(tmp_path) -> None:
+    """Distinct `hf_trending_models` repos must stay isolated even with identical dense vectors,
+    unless they share an exact arXiv ID, while still merging with cross-platform HN links."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    pub_iso = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    signals = [
+        ExternalSignal(
+            signal_id="hf_llama",
+            platform="hf_trending_models",
+            source_name="Hugging Face Trending Models",
+            url="https://huggingface.co/meta-llama/Llama-4-8B",
+            title="HF Model meta-llama/Llama-4-8B (text-generation)",
+            summary="meta-llama/Llama-4-8B | text-generation | transformers",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=80.0,
+            shares=50.0,
+            tags=["text-generation", "transformers"],
+            age_hours=2.0,
+        ),
+        ExternalSignal(
+            signal_id="hf_qwen",
+            platform="hf_trending_models",
+            source_name="Hugging Face Trending Models",
+            url="https://huggingface.co/Qwen/Qwen3-Coder-32B",
+            title="HF Model Qwen/Qwen3-Coder-32B (text-generation)",
+            summary="Qwen/Qwen3-Coder-32B | text-generation | transformers",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=75.0,
+            shares=48.0,
+            tags=["text-generation", "transformers"],
+            age_hours=2.0,
+        ),
+        ExternalSignal(
+            signal_id="hf_mistral",
+            platform="hf_trending_models",
+            source_name="Hugging Face Trending Models",
+            url="https://huggingface.co/mistralai/Mistral-Small-4",
+            title="HF Model mistralai/Mistral-Small-4 (text-generation)",
+            summary="mistralai/Mistral-Small-4 | text-generation | transformers",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=70.0,
+            shares=45.0,
+            tags=["text-generation", "transformers"],
+            age_hours=2.0,
+        ),
+        # Cross-platform HN discussion pointing to Qwen's exact HF URL -> MUST merge with hf_qwen only
+        ExternalSignal(
+            signal_id="hn_qwen",
+            platform="hacker_news",
+            source_name="Hacker News",
+            url="https://huggingface.co/Qwen/Qwen3-Coder-32B",
+            title="Qwen3-Coder-32B open weights released on Hugging Face",
+            summary="Developers testing Qwen3-Coder-32B coding benchmarks.",
+            published_at_utc=pub_iso,
+            fetched_at_utc=now_iso,
+            score=210.0,
+            comments=85.0,
+            age_hours=2.0,
+        ),
+    ]
+
+    class IdenticalTemplateEmbedder:
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            # Extreme worst case: every HF model embeds to the exact same vector (cosine = 1.0)
+            return np.asarray([[1.0, 0.0, 0.0, 0.0] for _ in texts], dtype=np.float32), "fake-qwen3"
+
+    clusters = detect_external_trends(
+        signals=signals,
+        state_store=StateStore(str(tmp_path / "hf_iso.db")),
+        embedding_engine=IdenticalTemplateEmbedder(),  # type: ignore[arg-type]
+        top_n=12,
+    )
+    # Three distinct HF models must produce 3 separate clusters (with hn_qwen merged into Qwen's cluster)
+    assert len(clusters) == 3
+    qwen_cluster = next(c for c in clusters if "Qwen3-Coder" in c.label)
+    assert set(qwen_cluster.platforms) == {"hacker_news", "hf_trending_models"}
+    assert len(qwen_cluster.signals) == 2
+
+
+def test_previral_archive_novelty_balances_across_bots_past_600_rows() -> None:
+    """With 700 older items in bot #1, repeats in bot #2 and bot #3 must still be seen by novelty."""
+    now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+    old_ts = (now - timedelta(days=5)).isoformat()
+    fresh_ts = (now - timedelta(hours=3)).isoformat()
+
+    db_items: list[BotDBItem] = []
+    # 700 unrelated historical items in bot #1
+    for i in range(700):
+        db_items.append(
+            _make_item(
+                i + 1,
+                bot_name="ai_hardware",
+                url=f"https://example.com/hw-old-{i}",
+                title=f"Historical Wafer Metrology Note Alpha{i}",
+                published_at=old_ts,
+                tech=f"Metrology tool {i}",
+                bottleneck=f"Wafer step {i}",
+                rel=8.2,
+            )
+        )
+    # Historical item in bot #3
+    db_items.append(
+        _make_item(
+            900,
+            bot_name="ai_software_stack",
+            url="https://arxiv.org/abs/2612.00001",
+            title="Sparse FlashAttention-4 Triton Kernel Cuts HBM Bandwidth 45% on Blackwell",
+            published_at=old_ts,
+            tech="Sparse FlashAttention-4 Triton FP4 kernel",
+            bottleneck="HBM memory bandwidth saturation on Blackwell",
+            rel=9.5,
+        )
+    )
+    # Fresh near-verbatim repeat in bot #3 (different URL so not URL-deduped)
+    repeat_fresh = _make_item(
+        901,
+        bot_name="ai_software_stack",
+        url="https://semiengineering.com/sparse-flashattention-4-triton-blackwell-repeat",
+        title="Sparse FlashAttention-4 Triton Kernel Cuts HBM Bandwidth 45% on Blackwell",
+        published_at=fresh_ts,
+        tech="Sparse FlashAttention-4 Triton FP4 kernel",
+        bottleneck="HBM memory bandwidth saturation on Blackwell",
+        rel=9.5,
+    )
+    db_items.append(repeat_fresh)
+
+    picks = select_previral_standalone_picks(
+        db_items=db_items,
+        llm_client=None,
+        min_quant_score=10.0,
+        now_utc=now,
+    )
+    assert len(picks) == 1
+    # Previously, 600-row truncation hid bot #3's archive and gave ~95% novelty; now it must detect the repeat.
+    assert picks[0]["corpus_novelty"] < 0.25
+
+
+def test_platform_rate_baseline_spans_full_14_days_without_1000_row_cap(tmp_path) -> None:
+    """StateStore baseline must aggregate all snapshots in the 14-day window, not stop at 1,000 rows."""
+    store = StateStore(str(tmp_path / "baseline.db"))
+    now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Insert 1,200 snapshots spanning 10 days (600 older at rate=10.0, 600 recent at rate=30.0)
+    with store._connect() as conn:
+        rows = []
+        for i in range(600):
+            ts_old = (now - timedelta(days=10) + timedelta(minutes=i)).isoformat()
+            rows.append((f"old_{i}", "hacker_news", ts_old, 10.0, 0.0, 0.0, 10.0, 10.0))
+        for i in range(600):
+            ts_new = (now - timedelta(hours=10) + timedelta(minutes=i)).isoformat()
+            rows.append((f"new_{i}", "hacker_news", ts_new, 30.0, 0.0, 0.0, 30.0, 30.0))
+        conn.executemany(
+            """
+            INSERT INTO signal_snapshots (
+                signal_id, platform, observed_at_utc,
+                score, comments, shares, engagement_total, engagement_rate_per_hour
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+
+    baseline = store.get_platform_rate_baseline("hacker_news", lookback_days=14, now_utc=now)
+    assert baseline is not None
+    mean, std, count = baseline
+    assert count == 1200
+    assert abs(mean - 20.0) < 1e-6
+    assert abs(std - 10.0) < 0.05
+
+
+def test_track2c_suppresses_realert_when_same_publisher_posts_stronger_followup(tmp_path) -> None:
+    """When Publisher A posts a higher-relevance follow-up rotating the lead story (still 2 venues),
+    Track 2C must NOT re-alert until a 3rd independent publisher joins."""
+    now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+    t1 = (now - timedelta(hours=4)).isoformat()
+    t2 = (now - timedelta(hours=1)).isoformat()
+    store = StateStore(str(tmp_path / "conv_followup.db"))
+
+    pub_a_v1 = _make_item(
+        1,
+        bot_name="ai_hardware",
+        url="https://semiengineering.com/hbm4-hybrid-bonding-yield-part1",
+        title="HBM4 16-Hi Hybrid Bonding Micro-Bump Warpage Cuts Yield 22%",
+        source="Semiconductor Engineering",
+        published_at=t1,
+        tech="HBM4 16-Hi hybrid bonding",
+        bottleneck="HBM4 16-Hi hybrid bonding warpage",
+        rel=9.0,
+    )
+    pub_b = _make_item(
+        2,
+        bot_name="ai_software_stack",
+        url="https://trendforce.com/hbm4-hybrid-bonding-warpage-report",
+        title="HBM4 16-Hi Hybrid Bonding Warpage Yield Constraints Delay Accelerator Memory",
+        source="TrendForce",
+        published_at=t1,
+        tech="HBM4 16-Hi hybrid bonding",
+        bottleneck="HBM4 16-Hi hybrid bonding warpage",
+        rel=8.8,
+    )
+    # Cycle 1 surfaces the 2-venue convergence wave
+    c1 = detect_specialist_convergence(
+        db_items=[pub_a_v1, pub_b],
+        external_trends=[],
+        state_store=store,
+        now_utc=now,
+    )
+    assert len(c1) == 1
+
+    # Cycle 2: Publisher A posts a stronger follow-up (rel=9.7 > 9.0), rotating lead URL, still 2 venues
+    pub_a_v2 = _make_item(
+        3,
+        bot_name="ai_hardware",
+        url="https://semiengineering.com/hbm4-hybrid-bonding-yield-followup",
+        title="HBM4 16-Hi Hybrid Bonding Micro-Bump Warpage Cuts Yield 25% in Wafer Update",
+        source="Semiconductor Engineering",
+        published_at=t2,
+        tech="HBM4 16-Hi hybrid bonding",
+        bottleneck="HBM4 16-Hi hybrid bonding warpage",
+        rel=9.7,
+    )
+    c2 = detect_specialist_convergence(
+        db_items=[pub_a_v1, pub_a_v2, pub_b],
+        external_trends=[],
+        state_store=store,
+        now_utc=now + timedelta(minutes=30),
+    )
+    assert c2 == []
+
+    # Cycle 3: A genuinely new 3rd independent publisher joins -> MUST re-alert!
+    pub_c = _make_item(
+        4,
+        bot_name="frontier_deeptech",
+        url="https://eetimes.com/hbm4-hybrid-bonding-warpage-foundry-impact",
+        title="HBM4 16-Hi Hybrid Bonding Warpage Forces Foundry Redesign Across 2027 Stacks",
+        source="EE Times",
+        published_at=t2,
+        tech="HBM4 16-Hi hybrid bonding",
+        bottleneck="HBM4 16-Hi hybrid bonding warpage",
+        rel=9.1,
+    )
+    c3 = detect_specialist_convergence(
+        db_items=[pub_a_v1, pub_a_v2, pub_b, pub_c],
+        external_trends=[],
+        state_store=store,
+        now_utc=now + timedelta(hours=1),
+    )
+    assert len(c3) == 1
+    assert c3[0]["independent_publishers"] == 3
+
+
+def test_track2a_verdict_cache_ttl_and_cluster_id_stability(tmp_path) -> None:
+    """Track 2A caches verified verdicts by (article URL, lead trend URL) across cluster_id shifts,
+    skips repeat LLM calls inside TTL, and re-evaluates automatically after TTL expires."""
+    store = StateStore(str(tmp_path / "t2a_cache.db"))
+    now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+    trend_url = "https://news.ycombinator.com/item?id=88801"
+    trend_v1 = _make_cluster(
+        cid="ext_old_cid",
+        title="TSMC CoWoS-L interposer warpage packaging limits",
+        url=trend_url,
+    )
+    # Same lead URL, different cluster_id (simulating cluster label/platform shift)
+    trend_v2 = _make_cluster(
+        cid="ext_rotated_cid",
+        title="TSMC CoWoS-L interposer warpage packaging limits update",
+        url=trend_url,
+    )
+
+    good_item = _make_item(
+        1,
+        url="https://semiengineering.com/cowos-l-real",
+        title="TSMC CoWoS-L Interposer Warpage Yield Study",
+        tech="TSMC CoWoS-L",
+        bottleneck="CoWoS-L interposer warpage",
+        rel=9.4,
+    )
+    bad_item = _make_item(
+        2,
+        url="https://semiengineering.com/cowos-l-false-pos",
+        title="TSMC CoWoS-L Unrelated Packaging Commentary",
+        tech="TSMC CoWoS-L",
+        bottleneck="CoWoS-L interposer warpage",
+        rel=9.1,
+    )
+
+    calls = 0
+
+    class CountingVerifySession:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+            nonlocal calls
+            calls += 1
+            prompt = json["messages"][1]["content"].lower()
+            is_real = "yield study" in prompt
+            payload = {
+                "is_true_match": is_real,
+                "match_type": "direct" if is_real else "none",
+                "rationale": "Match." if is_real else "Not a match.",
+            }
+            return _DummyResponse(200, {"choices": [{"message": {"content": __import__("json").dumps(payload)}}]})
+
+    llm = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=CountingVerifySession(),
+        max_retries=1,
+    )
+
+    # Cycle 1 (t=0): calls LLM twice (1 accept, 1 reject)
+    r1 = match_db_items_to_external_trends(
+        external_trends=[trend_v1],
+        db_items=[good_item, bad_item],
+        llm_client=llm,
+        state_store=store,
+        verdict_cache_ttl_hours=6.0,
+        now_utc=now,
+    )
+    assert calls == 2
+    assert [m["db_item_id"] for m in r1["matched_database_items"]] == [1]
+
+    # Cycle 2 (t=+1h, cluster_id rotated): 0 new LLM calls, cached verdicts reused!
+    r2 = match_db_items_to_external_trends(
+        external_trends=[trend_v2],
+        db_items=[good_item, bad_item],
+        llm_client=llm,
+        state_store=store,
+        verdict_cache_ttl_hours=6.0,
+        now_utc=now + timedelta(hours=1),
+    )
+    assert calls == 2
+    assert r2["verdict_cache_hits"] == 2
+    assert [m["db_item_id"] for m in r2["matched_database_items"]] == [1]
+
+    # Cycle 3 (t=+7h, past 6h TTL): cache expired -> both pairs re-evaluated!
+    r3 = match_db_items_to_external_trends(
+        external_trends=[trend_v2],
+        db_items=[good_item, bad_item],
+        llm_client=llm,
+        state_store=store,
+        verdict_cache_ttl_hours=6.0,
+        now_utc=now + timedelta(hours=7),
+    )
+    assert calls == 4
+    assert r3["verdict_cache_hits"] == 0
+    assert [m["db_item_id"] for m in r3["matched_database_items"]] == [1]
+
+
+def test_track2a_retries_then_fails_closed_and_reports_via_telegram(monkeypatch, tmp_path) -> None:
+    """Transient failures retry and recover; persistent failures hold fail-closed (never auto-published,
+    never cached as rejected) and render explicitly in Telegram HTML."""
+    monkeypatch.setattr(llm_client_mod.time, "sleep", lambda _s: None)
+    store = StateStore(str(tmp_path / "fail_closed.db"))
+    now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+    trend = _make_cluster(
+        cid="ext_cowos",
+        title="TSMC CoWoS-L interposer warpage packaging limits",
+        url="https://news.ycombinator.com/item?id=90001",
+    )
+    item = _make_item(
+        1,
+        url="https://semiengineering.com/cowos-l-retry",
+        title="TSMC CoWoS-L Interposer Warpage Yield Study",
+        tech="TSMC CoWoS-L",
+        bottleneck="CoWoS-L interposer warpage",
+        rel=9.4,
+    )
+
+    # Case A: Fails twice with 503, succeeds on 3rd retry -> published cleanly
+    flaky_calls = 0
+
+    class FlakyThenOkSession:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+            nonlocal flaky_calls
+            flaky_calls += 1
+            if flaky_calls < 3:
+                return _DummyResponse(503, text="Service Unavailable")
+            return _DummyResponse(
+                200,
+                {"choices": [{"message": {"content": '{"is_true_match": true, "match_type": "direct", "rationale": "ok"}'}}]},
+            )
+
+    llm_ok = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=FlakyThenOkSession(),
+        max_retries=3,
+    )
+    res_ok = match_db_items_to_external_trends(
+        external_trends=[trend],
+        db_items=[item],
+        llm_client=llm_ok,
+        state_store=store,
+        verdict_cache_ttl_hours=0.0,
+        now_utc=now,
+    )
+    assert flaky_calls == 3
+    assert res_ok["has_viral_db_matches"] == "YES"
+    assert res_ok["llm_verification_failure_count"] == 0
+
+    # Case B: Fails all 3 retries -> held fail-closed, NOT cached, and rendered in Telegram HTML
+    always_fail_calls = 0
+
+    class Always503Session:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+            nonlocal always_fail_calls
+            always_fail_calls += 1
+            return _DummyResponse(503, text="Upstream Gateway Timeout")
+
+    llm_fail = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=Always503Session(),
+        max_retries=3,
+    )
+    res_fail = match_db_items_to_external_trends(
+        external_trends=[trend],
+        db_items=[item],
+        llm_client=llm_fail,
+        state_store=store,
+        verdict_cache_ttl_hours=6.0,
+        now_utc=now,
+    )
+    assert always_fail_calls == 3
+    assert res_fail["has_viral_db_matches"] == "NO"
+    assert res_fail["matched_database_items"] == []
+    assert res_fail["llm_verification_failure_count"] == 1
+    assert res_fail["llm_verification_failures"][0]["attempts"] == 3
+    assert "HTTP 503" in res_fail["llm_verification_failures"][0]["error"]
+    # Failed LLM attempt must NOT be cached
+    assert store.get_track2a_verdict_cache(ttl_hours=6.0, now_utc=now) == {}
+
+    html_msg = format_telegram_report_html(
+        {
+            "generated_at_utc": now.isoformat(),
+            "source_health": {},
+            "output_1_external_trends": [],
+            "output_2_database_viral_matches": res_fail,
+        },
+        trigger_reason="test",
+    )
+    assert "LLM VERIFICATION FAILURES (HELD — NOT AUTO-PUBLISHED)" in html_msg
+    assert "TSMC CoWoS-L Interposer Warpage Yield Study" in html_msg
+    assert "HTTP 503" in html_msg
+
+
+def test_catalyst_stops_on_budget_exhaustion_and_fails_closed_with_telegram_report(monkeypatch, tmp_path) -> None:
+    """Catalyst reverse retrieval must stop at max_llm_checks (never publish unchecked pairs),
+    retry transient errors, and report persistent LLM verification failures."""
+    monkeypatch.setattr(llm_client_mod.time, "sleep", lambda _s: None)
+    now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+    fresh = (now - timedelta(hours=3)).isoformat()
+
+    cat = MarketCatalyst(
+        catalyst_id="cat_asml_budget",
+        catalyst_type="ticker_anomaly",
+        platform="market_anomaly",
+        label="$ASML (ASML) drops -7.2% (-6.5% vs SMH, z=-3.2σ, 2.9x vol)",
+        url="https://finance.yahoo.com/quote/ASML?anomaly=20261229",
+        observed_at_utc=now.isoformat(),
+        ticker="ASML",
+        company_name="ASML",
+        entity_aliases=["asml", "high-na", "euv"],
+        domain_keywords=["lithography", "pellicle"],
+        pct_change=-7.2,
+        return_z_score=-3.2,
+        rel_volume=2.9,
+        catalyst_strength=90.0,
+        summary="ASML EUV shipments delayed — $ASML drops -7.2%.",
+    )
+    # 15 candidates; max_total_matches=5 -> max_llm_checks=10
+    db_items = [
+        _make_item(
+            i,
+            url=f"https://semiengineering.com/asml-item-{i}",
+            title=f"ASML High-NA EUV Lithography Note #{i}",
+            published_at=fresh,
+            tech="ASML High-NA EUV",
+            bottleneck="EUV pellicle yield",
+            rel=9.2,
+        )
+        for i in range(1, 16)
+    ]
+
+    # 1. LLM rejects every pair -> after 10 checks, remaining 5 MUST NOT pass unchecked
+    reject_calls = 0
+
+    class RejectAllSession:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+            nonlocal reject_calls
+            reject_calls += 1
+            return _DummyResponse(
+                200,
+                {"choices": [{"message": {"content": '{"is_true_catalyst_context": false, "match_type": "none", "rationale": "no"}'}}]},
+            )
+
+    llm_rej = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=RejectAllSession(),
+        max_retries=1,
+    )
+    rej_matches = retrieve_catalyst_db_context(
+        catalysts=[cat],
+        db_items=db_items,
+        llm_client=llm_rej,
+        max_per_catalyst=15,
+        max_total_matches=5,
+        now_utc=now,
+    )
+    assert reject_calls == 10
+    assert rej_matches == []
+
+    # 2. Persistent LLM failure -> retries exhausted, 0 auto-published, failure reported for Telegram
+    fail_calls = 0
+
+    class AlwaysFailSession:
+        def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+            nonlocal fail_calls
+            fail_calls += 1
+            return _DummyResponse(502, text="Bad Gateway")
+
+    llm_err = DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=AlwaysFailSession(),
+        max_retries=2,
+    )
+    failures: list[dict[str, Any]] = []
+    err_matches = retrieve_catalyst_db_context(
+        catalysts=[cat],
+        db_items=[db_items[0]],
+        llm_client=llm_err,
+        max_total_matches=5,
+        verification_failures_out=failures,
+        now_utc=now,
+    )
+    assert fail_calls == 2
+    assert err_matches == []
+    assert len(failures) == 1
+    assert failures[0]["track"] == "Track 2A-Catalyst"
+    assert failures[0]["attempts"] == 2
+    assert "HTTP 502" in failures[0]["error"]
+
+
+def test_telegram_displays_all_5_catalysts_and_5_convergences_matching_cooldown() -> None:
+    """Telegram must render all 5 catalyst and 5 convergence alerts so nothing enters cooldown unseen."""
+    payload = {
+        "generated_at_utc": "2026-12-29T12:00:00+00:00",
+        "source_health": {},
+        "output_1_external_trends": [],
+        "output_2_database_viral_matches": {
+            "has_viral_db_matches": "NO",
+            "summary": "NO",
+            "matched_database_items": [],
+            "catalyst_context_matches": [
+                {
+                    "catalyst_metric": f"$SYM{i} +8.0%",
+                    "title": f"Catalyst Story Number {i}",
+                    "url": f"https://example.com/cat-{i}",
+                    "context_score": 80.0 - i,
+                    "bot_name": "ai_hardware",
+                    "db_item_id": i,
+                    "published_age_hours": 2.0,
+                }
+                for i in range(1, 6)
+            ],
+            "specialist_convergence": [
+                {
+                    "label": f"Convergence Wave Number {i}",
+                    "lead_url": f"https://example.com/conv-{i}",
+                    "already_in_output1": False,
+                    "independent_publishers": 2,
+                    "convergence_score": 75.0 - i,
+                    "newest_age_hours": 3.0,
+                    "publishers": ["semiengineering.com", "trendforce.com"],
+                }
+                for i in range(1, 6)
+            ],
+            "previral_standalone_picks": [],
+        },
+    }
+    html_msg = format_telegram_report_html(payload, trigger_reason="test")
+    assert "Catalyst Story Number 5" in html_msg
+    assert "Convergence Wave Number 5" in html_msg
