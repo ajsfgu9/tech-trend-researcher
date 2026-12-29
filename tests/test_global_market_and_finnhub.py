@@ -315,7 +315,7 @@ def test_step6_html_budget_reserves_international_headlines_and_step1_429_stops_
                     ]})
                 if any(f.get("operation") == "greater" and f.get("left") == "change" for f in body.get("filter") or []):
                     return _DummyResponse(200, {"data": [
-                        {"s": f"XETR:DE{i:02d}X", "d": [f"DE{i:02d}X", f"Munich Wafer {i} AG", "XETR", "stock", 85.0, 7.5 - 0.1 * i, 4e6, 2.2, 5.0, 2.8, 1.0, 40e9, "Electronic Technology", "Semiconductors", "delayed", "EUR", fresh_ts]}
+                        {"s": f"XETR:DE{i:02d}X", "d": [f"DE{i:02d}X", f"Bavaria{i} Wafer AG", "XETR", "stock", 85.0, 7.5 - 0.1 * i, 4e6, 2.2, 5.0, 2.8, 1.0, 40e9, "Electronic Technology", "Semiconductors", "delayed", "EUR", fresh_ts]}
                         for i in range(4)
                     ]})
                 return _DummyResponse(200, {"data": []})
