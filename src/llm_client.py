@@ -12,8 +12,9 @@ Security & reliability:
 - Validates structured LLM outputs strictly (booleans, cashtags, single-line drivers).
 - Filters Gemini `thought: true` parts before JSON parsing.
 - Supports configurable `OPENROUTER_MODEL` and `GEMINI_MODEL` (default `gemini-3.5-flash-lite`).
-- Retries transient 429/5xx failures with exponential backoff and fails over to
-  `LLM_FALLBACK_PROVIDER` if configured.
+- Retries transient 408/429/5xx and parse failures with exponential backoff and fails over to
+  `LLM_FALLBACK_PROVIDER` if configured, tracking redacted failure reasons and attempt counts
+  so callers can fail closed and report persistent failures directly via Telegram.
 - Trips a per-provider circuit breaker on non-retryable auth/billing errors
   (HTTP 401/402/403) so an expired API key fails fast once instead of spamming
   dozens of doomed requests every pipeline cycle.
@@ -46,6 +47,7 @@ log = logging.getLogger(__name__)
 
 SUPPORTED_LLM_PROVIDERS = {"openrouter", "gemini", "none"}
 AUTH_FAILURE_STATUS_CODES = frozenset({401, 402, 403})
+RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_AUTH_COOLDOWN_SECONDS = 3600.0
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
@@ -95,7 +97,7 @@ class DualLLMClient:
         gemini_api_key: str | None = None,
         gemini_model: str | None = None,
         session: requests.Session | None = None,
-        max_retries: int = 3,
+        max_retries: int | None = None,
         auth_cooldown_seconds: float | None = None,
     ) -> None:
         raw_primary = provider if provider is not None else os.getenv("LLM_PROVIDER", "openrouter")
@@ -128,7 +130,14 @@ class DualLLMClient:
         )
 
         self.session = session or build_http_session(total_retries=1)
-        self.max_retries = max(1, int(max_retries))
+        if max_retries is None:
+            try:
+                resolved_retries = int(os.getenv("LLM_MAX_RETRIES", "3"))
+            except ValueError:
+                resolved_retries = 3
+        else:
+            resolved_retries = int(max_retries)
+        self.max_retries = max(1, resolved_retries)
 
         raw_cooldown = (
             auth_cooldown_seconds
@@ -139,6 +148,8 @@ class DualLLMClient:
         self._provider_disabled_until: dict[str, float] = {}
         self._provider_disabled_reason: dict[str, str] = {}
         self._warned_missing_key: set[str] = set()
+        self.last_error: str = ""
+        self.last_attempts: int = 0
 
     def provider_chain(self) -> list[str]:
         if self.primary == "none":
@@ -184,6 +195,17 @@ class DualLLMClient:
             return False
         return True
 
+    def _unavailable_reason(self) -> str:
+        parts: list[str] = []
+        for prov in self.provider_chain():
+            label = "Gemini" if prov == "gemini" else "OpenRouter"
+            if not self._has_api_key(prov):
+                parts.append(f"{label} missing API key")
+            elif self._is_provider_disabled(prov):
+                reason = self._provider_disabled_reason.get(prov, "auth error")
+                parts.append(f"{label} disabled ({reason})")
+        return "; ".join(parts) or "No configured LLM provider available"
+
     def available_providers(self) -> list[str]:
         """Return configured providers that have credentials and are not tripped by auth failures."""
         avail: list[str] = []
@@ -215,13 +237,21 @@ class DualLLMClient:
             labels.append(base)
         return " -> fallback ".join(labels)
 
-    def _call_openrouter(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | None:
+    def _call_openrouter(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_retries: int | None = None,
+    ) -> dict[str, Any] | None:
         if not self.openrouter_api_key:
             if "openrouter" not in self._warned_missing_key:
                 self._warned_missing_key.add("openrouter")
                 log.warning("Missing OPENROUTER_API_KEY; skipping OpenRouter calls.")
+            self.last_error = "OpenRouter missing API key"
             return None
         if self._is_provider_disabled("openrouter"):
+            reason = self._provider_disabled_reason.get("openrouter", "auth error")
+            self.last_error = f"OpenRouter disabled ({reason})"
             return None
 
         url = "https://openrouter.ai/api/v1/chat/completions"
@@ -239,7 +269,9 @@ class DualLLMClient:
             "response_format": {"type": "json_object"},
         }
 
-        for attempt in range(self.max_retries):
+        attempts_limit = max(1, int(max_retries)) if max_retries is not None else self.max_retries
+        for attempt in range(attempts_limit):
+            self.last_attempts += 1
             try:
                 resp = self.session.post(url, headers=headers, json=payload, timeout=60)
                 if resp.status_code == 200:
@@ -247,36 +279,42 @@ class DualLLMClient:
                     return parse_llm_json(text, provider_name="OpenRouter")
                 if resp.status_code in AUTH_FAILURE_STATUS_CODES:
                     self._trip_provider("openrouter", resp.status_code, resp.text[:300])
+                    self.last_error = f"OpenRouter HTTP {resp.status_code} (auth/billing failure)"
                     return None
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries - 1:
+                if resp.status_code in RETRYABLE_STATUS_CODES and attempt < attempts_limit - 1:
                     wait_s = 2 ** (attempt + 1)
                     log.warning("OpenRouter HTTP %s; retrying in %ss.", resp.status_code, wait_s)
                     time.sleep(wait_s)
                     continue
-                log.error(
-                    "OpenRouter HTTP %s: %s",
-                    resp.status_code,
-                    redact_secrets(resp.text[:300], extra_secrets=(self.openrouter_api_key,)),
-                )
+                safe_body = redact_secrets(resp.text[:300], extra_secrets=(self.openrouter_api_key,))
+                self.last_error = f"OpenRouter HTTP {resp.status_code}: {safe_body[:120]}"
+                log.error("OpenRouter HTTP %s: %s", resp.status_code, safe_body)
                 return None
             except Exception as exc:
-                if attempt < self.max_retries - 1:
+                safe_exc = redact_secrets(exc, extra_secrets=(self.openrouter_api_key,))
+                if attempt < attempts_limit - 1:
                     time.sleep(2 ** (attempt + 1))
                     continue
-                log.warning(
-                    "OpenRouter exception: %s",
-                    redact_secrets(exc, extra_secrets=(self.openrouter_api_key,)),
-                )
+                self.last_error = f"OpenRouter exception: {safe_exc}"
+                log.warning("OpenRouter exception: %s", safe_exc)
                 return None
         return None
 
-    def _call_gemini(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | None:
+    def _call_gemini(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_retries: int | None = None,
+    ) -> dict[str, Any] | None:
         if not self.gemini_api_key:
             if "gemini" not in self._warned_missing_key:
                 self._warned_missing_key.add("gemini")
                 log.warning("Missing GEMINI_API_KEY; skipping Gemini calls.")
+            self.last_error = "Gemini missing API key"
             return None
         if self._is_provider_disabled("gemini"):
+            reason = self._provider_disabled_reason.get("gemini", "auth error")
+            self.last_error = f"Gemini disabled ({reason})"
             return None
 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model}:generateContent"
@@ -293,7 +331,9 @@ class DualLLMClient:
             },
         }
 
-        for attempt in range(self.max_retries):
+        attempts_limit = max(1, int(max_retries)) if max_retries is not None else self.max_retries
+        for attempt in range(attempts_limit):
+            self.last_attempts += 1
             try:
                 resp = self.session.post(url, headers=headers, json=payload, timeout=60)
                 if resp.status_code == 200:
@@ -311,41 +351,55 @@ class DualLLMClient:
                     return parse_llm_json(text, provider_name="Gemini")
                 if resp.status_code in AUTH_FAILURE_STATUS_CODES:
                     self._trip_provider("gemini", resp.status_code, resp.text[:300])
+                    self.last_error = f"Gemini HTTP {resp.status_code} (auth/billing failure)"
                     return None
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries - 1:
+                if resp.status_code in RETRYABLE_STATUS_CODES and attempt < attempts_limit - 1:
                     wait_s = 2 ** (attempt + 1)
                     log.warning("Gemini HTTP %s; retrying in %ss.", resp.status_code, wait_s)
                     time.sleep(wait_s)
                     continue
-                log.error(
-                    "Gemini HTTP %s: %s",
-                    resp.status_code,
-                    redact_secrets(resp.text[:300], extra_secrets=(self.gemini_api_key,)),
-                )
+                safe_body = redact_secrets(resp.text[:300], extra_secrets=(self.gemini_api_key,))
+                self.last_error = f"Gemini HTTP {resp.status_code}: {safe_body[:120]}"
+                log.error("Gemini HTTP %s: %s", resp.status_code, safe_body)
                 return None
             except Exception as exc:
-                if attempt < self.max_retries - 1:
+                safe_exc = redact_secrets(exc, extra_secrets=(self.gemini_api_key,))
+                if attempt < attempts_limit - 1:
                     time.sleep(2 ** (attempt + 1))
                     continue
-                log.warning(
-                    "Gemini exception: %s",
-                    redact_secrets(exc, extra_secrets=(self.gemini_api_key,)),
-                )
+                self.last_error = f"Gemini exception: {safe_exc}"
+                log.warning("Gemini exception: %s", safe_exc)
                 return None
         return None
 
-    def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any] | None:
+    def generate_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_retries: int | None = None,
+    ) -> dict[str, Any] | None:
+        self.last_error = ""
+        self.last_attempts = 0
         chain = self.available_providers()
+        if not chain:
+            self.last_error = self._unavailable_reason()
+            return None
+        errors: list[str] = []
         for idx, prov in enumerate(chain):
             if idx > 0:
                 log.warning("Primary LLM failed; failing over to %s.", prov)
             result = (
-                self._call_gemini(system_prompt, user_prompt)
+                self._call_gemini(system_prompt, user_prompt, max_retries=max_retries)
                 if prov == "gemini"
-                else self._call_openrouter(system_prompt, user_prompt)
+                else self._call_openrouter(system_prompt, user_prompt, max_retries=max_retries)
             )
             if result is not None:
+                self.last_error = ""
                 return result
+            if self.last_error:
+                errors.append(self.last_error)
+        if errors:
+            self.last_error = " | ".join(errors)
         return None
 
     def analyze_external_trend(self, cluster: ExternalTrendCluster) -> dict[str, Any]:
@@ -398,20 +452,33 @@ class DualLLMClient:
         self,
         cluster: ExternalTrendCluster,
         db_item: BotDBItem,
+        max_retries: int | None = None,
     ) -> dict[str, Any]:
-        """Verify direct or adjacent technical causal link between a DB item and a live external trend."""
+        """Verify direct or adjacent technical causal link between a DB item and a live external trend.
+
+        Distinguishes intentional deterministic mode (`verification_status='disabled'`) from
+        retry-exhausted provider failures (`verification_status='failed'`) so callers fail closed
+        and report failed verifications directly via Telegram instead of auto-publishing them.
+        """
         if not self.provider_chain():
             return {
                 "is_true_match": None,
                 "match_type": "direct",
                 "rationale": "",
+                "verification_status": "disabled",
+                "attempts": 0,
+                "error": "",
             }
 
         if not self.has_available_provider():
+            reason = self._unavailable_reason()
             return {
                 "is_true_match": None,
-                "match_type": "direct",
-                "rationale": "LLM verification unavailable; kept based on similarity threshold.",
+                "match_type": "none",
+                "rationale": reason,
+                "verification_status": "failed",
+                "attempts": 0,
+                "error": reason,
             }
 
         system_prompt = (
@@ -445,12 +512,16 @@ class DualLLMClient:
             '  "match_type": "direct" | "adjacent" | "none",\n'
             '  "rationale": "1 concise sentence explaining the exact direct or second-order technical link (or why false positive)"'
         )
-        parsed = self.generate_json(system_prompt, user_prompt)
+        parsed = self.generate_json(system_prompt, user_prompt, max_retries=max_retries)
         if not parsed:
+            err = self.last_error or "LLM verification failed after retries"
             return {
                 "is_true_match": None,
-                "match_type": "direct",
-                "rationale": "LLM verification unavailable; kept based on similarity threshold.",
+                "match_type": "none",
+                "rationale": err,
+                "verification_status": "failed",
+                "attempts": self.last_attempts,
+                "error": err,
             }
         is_match = parse_strict_bool(parsed.get("is_true_match"), default=False)
         raw_type = str(parsed.get("match_type") or "").strip().lower()
@@ -459,6 +530,9 @@ class DualLLMClient:
             "is_true_match": is_match,
             "match_type": match_type,
             "rationale": str(parsed.get("rationale") or "").strip(),
+            "verification_status": "verified",
+            "attempts": self.last_attempts,
+            "error": "",
         }
 
     def score_previral_db_items_with_status(
@@ -547,14 +621,14 @@ class DualLLMClient:
             "- 75-89: High-conviction technical breakthrough with hard empirical proof primed to travel on X.\n"
             "- 55-74: Solid routine research, survey, or incremental improvement — DO NOT SELECT.\n"
             "- <55: Routine news, PR fluff, or commentary — REJECT.\n"
-            "SILENCE-BY-DEFAULT EDITORIAL RULE: Returning {\"picks\": []} is the expected, preferred "
+            'SILENCE-BY-DEFAULT EDITORIAL RULE: Returning {"picks": []} is the expected, preferred '
             "outcome on quiet cycles. NEVER pad up to max_picks with mediocre items.\n"
             "Return strict JSON only. Do NOT write tweets or drafts."
         )
         user_prompt = (
             f"Evaluate these {len(shortlist)} fresh (<72h) database items and select ONLY true outlier "
             f"breakthroughs (0 to {max_picks} items; strictly require score >= {int(round(score_bar))}; "
-            f"return {{\"picks\": []}} if none unmistakably qualify):\n\n"
+            f'return {{"picks": []}} if none unmistakably qualify):\n\n'
             f"{items_block}\n\n"
             "Return JSON with exact schema:\n"
             "{\n"
