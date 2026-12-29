@@ -76,6 +76,18 @@ class StateStore:
                     PRIMARY KEY (model_id, dimensions)
                 );
 
+                CREATE TABLE IF NOT EXISTS track2a_verdict_cache (
+                    pair_key TEXT PRIMARY KEY,
+                    article_key TEXT NOT NULL,
+                    trend_url TEXT NOT NULL,
+                    is_true_match INTEGER NOT NULL,
+                    match_type TEXT NOT NULL DEFAULT 'direct',
+                    rationale TEXT NOT NULL DEFAULT '',
+                    evaluated_at_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_track2a_verdict_cache_time
+                    ON track2a_verdict_cache (evaluated_at_utc DESC);
+
                 CREATE TABLE IF NOT EXISTS previral_history (
                     url TEXT PRIMARY KEY,
                     composite_id TEXT NOT NULL,
@@ -116,14 +128,15 @@ class StateStore:
                     independent_publishers INTEGER NOT NULL DEFAULT 2,
                     already_in_output1 INTEGER NOT NULL DEFAULT 0,
                     last_surfaced_at_utc TEXT NOT NULL,
-                    surface_count INTEGER NOT NULL DEFAULT 1
+                    surface_count INTEGER NOT NULL DEFAULT 1,
+                    member_keys TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_convergence_alert_history_time
                     ON convergence_alert_history (last_surfaced_at_utc DESC);
                 """
             )
 
-            # Safe idempotent migration for pre-existing previral_history tables
+            # Safe idempotent migrations for pre-existing tables
             existing_cols = {
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(previral_history)").fetchall()
@@ -139,6 +152,15 @@ class StateStore:
                     conn.execute(
                         f"ALTER TABLE previral_history ADD COLUMN {col_name} {col_def}"
                     )
+
+            conv_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(convergence_alert_history)").fetchall()
+            }
+            if "member_keys" not in conv_cols:
+                conn.execute(
+                    "ALTER TABLE convergence_alert_history ADD COLUMN member_keys TEXT NOT NULL DEFAULT ''"
+                )
 
     def get_state(self, key: str) -> str | None:
         with self._connect() as conn:
@@ -220,34 +242,124 @@ class StateStore:
         self,
         platform: str,
         lookback_days: int = 14,
+        now_utc: datetime | None = None,
     ) -> tuple[float, float, int] | None:
-        """Return (mean, std, sample_count) from real historical snapshots only.
+        """Return (mean, std, sample_count) across the full `lookback_days` window in O(1) RAM.
 
-        Returns None when fewer than MIN_BASELINE_SAMPLES real observations exist
-        so callers never fabricate z-scores from hardcoded guesses.
+        Uses two-pass indexed SQLite aggregation with no row cap so high-volume platforms
+        span the full 14-day window rather than truncating after 1,000 rows (~8 hours).
+        Returns None when fewer than MIN_BASELINE_SAMPLES real observations exist.
         """
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).isoformat()
+        now = now_utc or datetime.now(timezone.utc)
+        cutoff = (now - timedelta(days=lookback_days)).isoformat()
+        with self._connect() as conn:
+            summary = conn.execute(
+                """
+                SELECT COUNT(*) AS n, AVG(engagement_rate_per_hour) AS mean
+                FROM signal_snapshots
+                WHERE platform = ? AND observed_at_utc >= ?
+                """,
+                (platform, cutoff),
+            ).fetchone()
+            n = int(summary["n"] or 0) if summary else 0
+            if n < self.MIN_BASELINE_SAMPLES or summary is None or summary["mean"] is None:
+                return None
+
+            mean = float(summary["mean"])
+            sse_row = conn.execute(
+                """
+                SELECT SUM((engagement_rate_per_hour - ?) * (engagement_rate_per_hour - ?)) AS sse
+                FROM signal_snapshots
+                WHERE platform = ? AND observed_at_utc >= ?
+                """,
+                (mean, mean, platform, cutoff),
+            ).fetchone()
+
+        sse = float(sse_row["sse"] or 0.0) if sse_row else 0.0
+        variance = max(0.0, sse / max(1, n - 1))
+        std = math.sqrt(variance)
+        return mean, max(std, 1e-6), n
+
+    def get_track2a_verdict_cache(
+        self,
+        ttl_hours: float = 6.0,
+        now_utc: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Return unexpired Track 2A LLM verdicts keyed by `(article_key||trend_url)` pair_key.
+
+        Entries older than `ttl_hours` age out automatically so pairs are re-evaluated when
+        live trend clusters accumulate new context.
+        """
+        if float(ttl_hours) <= 0.0:
+            return {}
+        now = now_utc or datetime.now(timezone.utc)
+        cutoff = (now - timedelta(hours=float(ttl_hours))).isoformat()
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT engagement_rate_per_hour
-                FROM signal_snapshots
-                WHERE platform = ? AND observed_at_utc >= ?
-                ORDER BY observed_at_utc DESC
-                LIMIT 1000
+                SELECT pair_key, article_key, trend_url, is_true_match, match_type, rationale, evaluated_at_utc
+                FROM track2a_verdict_cache
+                WHERE evaluated_at_utc >= ?
                 """,
-                (platform, cutoff),
+                (cutoff,),
             ).fetchall()
+        return {
+            str(r["pair_key"]): {
+                "article_key": str(r["article_key"]),
+                "trend_url": str(r["trend_url"]),
+                "is_true_match": bool(r["is_true_match"]),
+                "match_type": str(r["match_type"] or "direct"),
+                "rationale": str(r["rationale"] or ""),
+                "evaluated_at_utc": str(r["evaluated_at_utc"]),
+            }
+            for r in rows
+        }
 
-        values = [float(r["engagement_rate_per_hour"]) for r in rows]
-        n = len(values)
-        if n < self.MIN_BASELINE_SAMPLES:
-            return None
-
-        mean = sum(values) / n
-        variance = sum((v - mean) ** 2 for v in values) / max(1, n - 1)
-        std = math.sqrt(variance)
-        return mean, max(std, 1e-6), n
+    def record_track2a_verdicts(
+        self,
+        records: list[dict[str, Any]],
+        evaluated_at_utc: str | None = None,
+    ) -> None:
+        """Persist verified Track 2A LLM verdicts (`True`/`False` only; never failed calls)."""
+        if not records:
+            return
+        now_iso = evaluated_at_utc or datetime.now(timezone.utc).isoformat()
+        rows = []
+        for r in records:
+            pkey = str(r.get("pair_key") or "").strip()
+            verdict = r.get("is_true_match")
+            if not pkey or verdict is None:
+                continue
+            rows.append(
+                (
+                    pkey,
+                    str(r.get("article_key") or "").strip(),
+                    str(r.get("trend_url") or "").strip(),
+                    1 if bool(verdict) else 0,
+                    str(r.get("match_type") or ("direct" if verdict else "none")).strip(),
+                    str(r.get("rationale") or "").strip()[:300],
+                    now_iso,
+                )
+            )
+        if not rows:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO track2a_verdict_cache (
+                    pair_key, article_key, trend_url, is_true_match, match_type, rationale, evaluated_at_utc
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pair_key) DO UPDATE SET
+                    article_key = excluded.article_key,
+                    trend_url = excluded.trend_url,
+                    is_true_match = excluded.is_true_match,
+                    match_type = excluded.match_type,
+                    rationale = excluded.rationale,
+                    evaluated_at_utc = excluded.evaluated_at_utc
+                """,
+                rows,
+            )
 
     def get_previral_history(
         self,
@@ -468,22 +580,32 @@ class StateStore:
             rows = conn.execute(
                 """
                 SELECT cluster_key, label, independent_publishers, already_in_output1,
-                       last_surfaced_at_utc, surface_count
+                       last_surfaced_at_utc, surface_count, member_keys
                 FROM convergence_alert_history
                 WHERE last_surfaced_at_utc >= ?
                 """,
                 (cutoff,),
             ).fetchall()
-        return {
-            str(r["cluster_key"]): {
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            raw_mkeys = str(r["member_keys"] or "").strip()
+            parsed_mkeys: list[str] = []
+            if raw_mkeys:
+                try:
+                    loaded = json.loads(raw_mkeys)
+                    if isinstance(loaded, list):
+                        parsed_mkeys = [str(k) for k in loaded if str(k).strip()]
+                except json.JSONDecodeError:
+                    parsed_mkeys = []
+            out[str(r["cluster_key"])] = {
                 "label": str(r["label"] or ""),
                 "independent_publishers": int(r["independent_publishers"] or 2),
                 "already_in_output1": bool(r["already_in_output1"]),
                 "last_surfaced_at_utc": str(r["last_surfaced_at_utc"]),
                 "surface_count": int(r["surface_count"] or 1),
+                "member_keys": parsed_mkeys,
             }
-            for r in rows
-        }
+        return out
 
     def record_convergence_alerts(
         self,
@@ -494,17 +616,24 @@ class StateStore:
         if not records:
             return
         now_iso = surfaced_at_utc or datetime.now(timezone.utc).isoformat()
-        rows = [
-            (
-                str(r.get("cluster_key") or "").strip(),
-                str(r.get("label") or "").strip(),
-                int(r.get("independent_publishers") or 2),
-                1 if r.get("already_in_output1") else 0,
-                now_iso,
+        rows = []
+        for r in records:
+            ckey = str(r.get("cluster_key") or "").strip()
+            if not ckey:
+                continue
+            mkeys = [str(k).strip() for k in (r.get("member_keys") or []) if str(k).strip()]
+            if ckey not in mkeys:
+                mkeys.insert(0, ckey)
+            rows.append(
+                (
+                    ckey,
+                    str(r.get("label") or "").strip(),
+                    int(r.get("independent_publishers") or 2),
+                    1 if r.get("already_in_output1") else 0,
+                    now_iso,
+                    json.dumps(list(dict.fromkeys(mkeys))),
+                )
             )
-            for r in records
-            if str(r.get("cluster_key") or "").strip()
-        ]
         if not rows:
             return
         with self._connect() as conn:
@@ -512,15 +641,16 @@ class StateStore:
                 """
                 INSERT INTO convergence_alert_history (
                     cluster_key, label, independent_publishers, already_in_output1,
-                    last_surfaced_at_utc, surface_count
+                    last_surfaced_at_utc, surface_count, member_keys
                 )
-                VALUES (?, ?, ?, ?, ?, 1)
+                VALUES (?, ?, ?, ?, ?, 1, ?)
                 ON CONFLICT(cluster_key) DO UPDATE SET
                     label = excluded.label,
                     independent_publishers = MAX(convergence_alert_history.independent_publishers, excluded.independent_publishers),
                     already_in_output1 = MAX(convergence_alert_history.already_in_output1, excluded.already_in_output1),
                     last_surfaced_at_utc = excluded.last_surfaced_at_utc,
-                    surface_count = convergence_alert_history.surface_count + 1
+                    surface_count = convergence_alert_history.surface_count + 1,
+                    member_keys = CASE WHEN excluded.member_keys != '' THEN excluded.member_keys ELSE convergence_alert_history.member_keys END
                 """,
                 rows,
             )
@@ -636,6 +766,10 @@ class StateStore:
         with self._connect() as conn:
             cur = conn.execute(
                 "DELETE FROM signal_snapshots WHERE observed_at_utc < ?",
+                (cutoff,),
+            )
+            conn.execute(
+                "DELETE FROM track2a_verdict_cache WHERE evaluated_at_utc < ?",
                 (cutoff,),
             )
             conn.execute(

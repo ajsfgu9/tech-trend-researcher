@@ -255,6 +255,55 @@ _META_COMPANY_CTX_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Contextual AMD (Advanced Micro Devices) guard: excludes ophthalmology / macular degeneration
+# ("wet AMD", "dry AMD", "age-related macular degeneration (AMD)", retinal/anti-VEGF trials).
+_AMD_TOKEN_RE = re.compile(r"(?<![a-z0-9-])amd(?:'s)?(?![a-z0-9-])", re.IGNORECASE)
+_AMD_MEDICAL_NOISE_RE = re.compile(
+    r"(?:\b(?:wet|dry|neovascular|exudative|non-?exudative|intermediate|early|late|geographic)\s+amd\b"
+    r"|\bamd\s+(?:patients?|eyes?|retina|retinal|vision|blindness|lesions?|progression|therapy|treatment|injection|drug|trial)\b"
+    r"|\b(?:macular\s+degeneration|retinal\s+pigment|ophthalmolog|intravitreal|anti-?vegf|photoreceptor|drusen|choroidal|fovea|ocular|eye\s+disease)\b)",
+    re.IGNORECASE,
+)
+_AMD_SILICON_CTX_RE = re.compile(
+    r"\b(?:ryzen|epyc|radeon|instinct|rocm|mi\d{3}[a-z]?|threadripper|xilinx|fpga|gpu|gpus|cpu|cpus|"
+    r"chip|chips|silicon|foundry|tsmc|nvidia|intel|semiconductor|server|datacenter|data\s+center|"
+    r"accelerator|processor|interconnect|hbm\d?|cowos|chiplet|cuda|kernel|inference|training)\b",
+    re.IGNORECASE,
+)
+
+# Contextual NVIDIA Rubin architecture guard: excludes astronomy / Vera C. Rubin Observatory (LSST).
+_RUBIN_TOKEN_RE = re.compile(r"(?<![a-z0-9-])rubin(?:'s)?(?![a-z0-9-])", re.IGNORECASE)
+_RUBIN_ASTRO_NOISE_RE = re.compile(
+    r"\b(?:vera\s+(?:c\.?\s+)?rubin\s+observatory|rubin\s+observatory|lsst|telescope|astronomy|"
+    r"astrophysic\w*|supernova\w*|galax(?:y|ies)|exoplanet\w*|asteroid\w*|cosmos|sky\s+survey|cosmolog\w*)\b",
+    re.IGNORECASE,
+)
+_RUBIN_NVIDIA_CTX_RE = re.compile(
+    r"\b(?:nvidia|blackwell|nvlink|cuda|gb200|gb300|vr200|r100|r200|gpu|gpus|accelerator|chip|chips|"
+    r"silicon|tsmc|cowos|interposer|hbm\d?|packaging|wafer|rack|server|datacenter|data\s+center|"
+    r"inference|training|foundry|tape-?out|yield|architecture|ultra)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_amd_company_mention(low_text: str) -> bool:
+    """Return True when `amd` refers to AMD the semiconductor company rather than macular degeneration."""
+    if not low_text or not _AMD_TOKEN_RE.search(low_text):
+        return False
+    if _AMD_MEDICAL_NOISE_RE.search(low_text) and not _AMD_SILICON_CTX_RE.search(low_text):
+        return False
+    return True
+
+
+def _is_nvidia_rubin_mention(low_text: str) -> bool:
+    """Return True when `rubin` refers to NVIDIA's Rubin silicon architecture rather than Rubin Observatory."""
+    if not low_text or not _RUBIN_TOKEN_RE.search(low_text):
+        return False
+    if _RUBIN_ASTRO_NOISE_RE.search(low_text) and not _RUBIN_NVIDIA_CTX_RE.search(low_text):
+        return False
+    return bool(_RUBIN_NVIDIA_CTX_RE.search(low_text))
+
+
 _POLY_STOPWORDS = frozenset(
     {
         "will", "what", "when", "where", "which", "before", "after", "above", "below",

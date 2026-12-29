@@ -43,22 +43,53 @@ STOPWORDS = frozenset(
 
 TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9\-\.\+/]{1,}")
 
+# Explicit safe singularization for 4-char technical plurals (avoids corrupting
+# acronyms/terms such as `saas`, `blas`, `gbps`, `tbps`, `tops`, `mips`, `news`).
+_SHORT_TECH_PLURALS: dict[str, str] = {
+    "gpus": "gpu",
+    "cpus": "cpu",
+    "tpus": "tpu",
+    "npus": "npu",
+    "xpus": "xpu",
+    "llms": "llm",
+    "socs": "soc",
+    "fabs": "fab",
+    "labs": "lab",
+    "dies": "die",
+    "bits": "bit",
+}
+
 
 def normalize_embedding_provider(name: str | None) -> str:
     return (name or "").strip().lower()
 
 
+def _normalize_single_token(raw: str) -> str:
+    t = raw.strip(".-+/")
+    if len(t) < 2 or t in STOPWORDS or t.isdigit():
+        return ""
+    if t in _SHORT_TECH_PLURALS:
+        return _SHORT_TECH_PLURALS[t]
+    if len(t) > 4 and t.endswith("s") and not t.endswith(("ss", "us", "is", "os", "ics")):
+        t = t[:-1]
+    return t
+
+
 def tokenize_technical(text: str) -> list[str]:
-    """Tokenize technical prose while preserving domain identifiers (hbm4, 2nm, cowos-l, fp4, c++)."""
+    """Tokenize technical prose while preserving domain identifiers (hbm4, 2nm, cowos-l, fp4, c++)
+    and emitting hyphenated sub-components so `CoWoS-L` matches `CoWoS` and `KV-cache` matches `KV cache`."""
     raw_tokens = TOKEN_RE.findall((text or "").lower())
     cleaned: list[str] = []
     for tok in raw_tokens:
-        t = tok.strip(".-+/")
-        if len(t) < 2 or t in STOPWORDS or t.isdigit():
+        t = _normalize_single_token(tok)
+        if not t:
             continue
-        if len(t) > 4 and t.endswith("s") and not t.endswith(("ss", "us", "is", "os", "ics")):
-            t = t[:-1]
         cleaned.append(t)
+        if "-" in t:
+            for part in t.split("-"):
+                sub = _normalize_single_token(part)
+                if sub and sub != t:
+                    cleaned.append(sub)
     return cleaned
 
 

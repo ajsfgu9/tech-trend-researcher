@@ -15,6 +15,9 @@ Key guarantees:
   (across `arxiv.org` and `huggingface.co/papers`, and case-insensitively on `github.com`
   / `huggingface.co`) at similarity `1.0` before UPGMA clustering so cross-platform
   corroboration is never missed due to paraphrased titles.
+- Isolates distinct `hf_trending_models` repositories structurally so unrelated open-weight
+  releases sharing template/tag formatting never collapse into a single mega-cluster unless
+  they share an exact arXiv ID.
 - Applies dependence-discounted Empirical-Bayes Noisy-OR evidence confidence:
       C = 1 - prod((1 - c_i) ** w_i),   N_eff = sum(w_i),
       P_eff = sum_p max_{i in p} w_i,   L_eff = sum_L max_{i in L} w_i
@@ -66,6 +69,7 @@ _ARXIV_ID_RE = re.compile(
     r"(?:arxiv\.org/(?:abs|pdf|html)|huggingface\.co/papers)/(\d{4}\.\d{4,5})(?:v\d+)?",
     re.IGNORECASE,
 )
+_ARXIV_TAG_RE = re.compile(r"\barxiv:(\d{4}\.\d{4,5})(?:v\d+)?\b", re.IGNORECASE)
 _HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\s*[:\-–—]?\s*", re.IGNORECASE)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _INDEX_SUFFIX_RE = re.compile(r"/index\.(?:html?|php)$", re.IGNORECASE)
@@ -129,6 +133,37 @@ def _extract_host(url: str) -> str:
 def _extract_arxiv_id(url: str) -> str:
     m = _ARXIV_ID_RE.search((url or "").strip())
     return m.group(1) if m else ""
+
+
+def _extract_hf_model_repo_id(url: str) -> str:
+    """Return canonical `org/repo` for a Hugging Face model URL, else `""`."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlsplit(raw)
+    host = parsed.netloc.lower().removeprefix("www.")
+    if host != "huggingface.co":
+        return ""
+    parts = [p for p in (parsed.path or "").split("/") if p]
+    if len(parts) < 2:
+        return ""
+    if parts[0].lower() in {"papers", "spaces", "datasets", "collections", "blog"}:
+        return ""
+    return f"{parts[0].lower()}/{parts[1].lower()}"
+
+
+def _extract_signal_arxiv_ids(sig: ExternalSignal) -> set[str]:
+    """Return any arXiv IDs referenced by a signal's URL, tags, or summary."""
+    ids: set[str] = set()
+    url_aid = _extract_arxiv_id(sig.url)
+    if url_aid:
+        ids.add(url_aid)
+    for tag in sig.tags or []:
+        for m in _ARXIV_TAG_RE.findall(str(tag)):
+            ids.add(m)
+    for m in _ARXIV_TAG_RE.findall(sig.summary or ""):
+        ids.add(m)
+    return ids
 
 
 def _artifact_key(url: str) -> str:
@@ -246,18 +281,61 @@ def _apply_exact_artifact_links(
         akey = _artifact_key(sig.url)
         if akey:
             by_artifact[akey].append(idx)
+        for aid in _extract_signal_arxiv_ids(sig):
+            by_artifact[f"arxiv:{aid}"].append(idx)
 
     linked = False
     for idxs in by_artifact.values():
-        if len(idxs) < 2:
+        uniq_idxs = list(dict.fromkeys(idxs))
+        if len(uniq_idxs) < 2:
             continue
         if not linked:
             sim_matrix = sim_matrix.copy()
             linked = True
-        for i in idxs:
-            for j in idxs:
+        for i in uniq_idxs:
+            for j in uniq_idxs:
                 if i != j:
                     sim_matrix[i, j] = 1.0
+    return sim_matrix
+
+
+def _apply_hf_model_isolation(
+    sim_matrix: np.ndarray,
+    signals: list[ExternalSignal],
+) -> np.ndarray:
+    """Prevent distinct `hf_trending_models` repositories from collapsing into one cluster.
+
+    Hugging Face trending model cards share highly uniform metadata (`HF Model org/repo`,
+    pipeline tags, library tags), which pushes unrelated models (Llama, Qwen, Mistral, etc.)
+    above dense clustering cutoffs. Zeroing pairwise similarity between distinct HF model
+    repo IDs (unless they share an exact arXiv ID) stops false mega-clusters while still
+    letting each model merge freely with HN/GitHub/Bluesky/HF Papers discussing it.
+    """
+    hf_entries: list[tuple[int, str, set[str]]] = []
+    for idx, sig in enumerate(signals):
+        if (sig.platform or "").strip().lower() != "hf_trending_models":
+            continue
+        repo_id = _extract_hf_model_repo_id(sig.url)
+        if repo_id:
+            hf_entries.append((idx, repo_id, _extract_signal_arxiv_ids(sig)))
+
+    if len(hf_entries) < 2:
+        return sim_matrix
+
+    modified = False
+    for pos_a in range(len(hf_entries)):
+        idx_a, repo_a, arxiv_a = hf_entries[pos_a]
+        for pos_b in range(pos_a + 1, len(hf_entries)):
+            idx_b, repo_b, arxiv_b = hf_entries[pos_b]
+            if repo_a == repo_b:
+                continue
+            if arxiv_a and arxiv_b and (arxiv_a & arxiv_b):
+                continue
+            if not modified:
+                sim_matrix = sim_matrix.copy()
+                modified = True
+            sim_matrix[idx_a, idx_b] = 0.0
+            sim_matrix[idx_b, idx_a] = 0.0
     return sim_matrix
 
 
@@ -580,8 +658,9 @@ def detect_external_trends(
         backend = "tfidf_bm25"
 
     # Guarantee cross-platform signals referencing the exact same URL or arXiv ID merge together
-    # while preserving `raw_sim_matrix` for near-verbatim syndication detection.
+    # while isolating distinct Hugging Face model repos so unrelated models never collapse together.
     sim_matrix = _apply_exact_artifact_links(raw_sim_matrix, signals)
+    sim_matrix = _apply_hf_model_isolation(sim_matrix, signals)
 
     # Order-independent Average-Linkage Agglomerative Clustering (UPGMA) + pairwise cohesion guard
     cluster_indices = _agglomerative_average_linkage(
