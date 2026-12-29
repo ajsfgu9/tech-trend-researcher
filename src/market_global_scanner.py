@@ -6,6 +6,12 @@ Zero extra pip dependencies (pure `requests` + stdlib — safe for 1 vCPU / 1 GB
    - Scans each region strictly during its own local Mon-Fri open market hours (plus a
      configurable post-close grace window so closing-bell shocks are never missed on
      30-minute daemon intervals), eliminating unnecessary calls to closed exchanges.
+   - Drops dual-listed foreign companies from the US (`america`) discovery scan whenever
+     their base/home exchange is covered by an active non-US region (using TradingView's
+     `is_primary`, `country`, and `type` metadata with zero hardcoded ticker tables), so
+     they are fetched solely from their own base exchange without cross-market duplication,
+     while preserving US-only foreign listings (`ARM`, `NXPI`, `BNTX`, `PDD`) and ADRs of
+     countries outside the configured regions (`NVO`, `CLS`, etc.).
    - Converts local-currency `market_cap_basic` and daily dollar volume (`close * volume`)
      to USD so institutional floors (`>= $1B` market cap, `>= $5M` daily volume) are exact
      apples-to-apples across exchanges without dropping low-nominal Asian bellwethers
@@ -20,9 +26,9 @@ Zero extra pip dependencies (pure `requests` + stdlib — safe for 1 vCPU / 1 GB
      `9988.HK`) use the US session that opened in the 24 hours before theirs when available,
      or else the regional ETF with self-concentration damping. A region without a benchmark
      is skipped and reported.
-   - Dynamically deduplicates overlapping multi-market or dual-class listings by normalized
-     company name (zero hardcoded ticker-pair deduplication tables), keeping the listing with
-     higher USD trading volume and dropping the lower-volume duplicate.
+   - Dynamically deduplicates remaining overlapping or dual-class listings (e.g. `GOOG`/`GOOGL`)
+     by normalized company name (zero hardcoded ticker-pair deduplication tables), keeping the
+     listing with higher USD trading volume and dropping the lower-volume duplicate.
 2. Finnhub Official REST Fallback (`FINNHUB_API_KEY`, sent via `X-Finnhub-Token` header):
    - Step 6 News Fallback (`GET /api/v1/company-news`): triggers automatically whenever
      Yahoo `/quote/{sym}/` returns 0 fresh headlines or hits HTTP `403`/`429`, strictly
@@ -227,6 +233,7 @@ class _TradingViewRegion:
     timezone_name: str = ""
     open_hour: int = 9
     open_minute: int = 0
+    countries: frozenset[str] = frozenset()
     is_us: bool = False
     hk_pad_digits: int = 0
     security_types: tuple[str, ...] = ("stock",)
@@ -252,10 +259,13 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         timezone_name="America/New_York",
         open_hour=9,
         open_minute=30,
+        countries=frozenset({"United States"}),
         is_us=True,
-        # ADRs such as TSM, ASML and ARM are typed `dr`, and often flagged as non-primary
+        # Fetch both stocks and ADRs (`dr`), then drop dual-listed foreign names whose base exchange
+        # is already covered by an active non-US region via `is_primary` + `country`.
         security_types=("stock", "dr"),
         home_listing_filter=None,
+        extra_columns=("is_primary", "country"),
     ),
     "taiwan": _TradingViewRegion(
         slug="taiwan",
@@ -273,6 +283,7 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         timezone_name="Asia/Taipei",
         open_hour=9,
         open_minute=0,
+        countries=frozenset({"Taiwan"}),
     ),
     "japan": _TradingViewRegion(
         slug="japan",
@@ -290,6 +301,7 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         timezone_name="Asia/Tokyo",
         open_hour=9,
         open_minute=0,
+        countries=frozenset({"Japan"}),
     ),
     "korea": _TradingViewRegion(
         slug="korea",
@@ -307,6 +319,7 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         timezone_name="Asia/Seoul",
         open_hour=9,
         open_minute=0,
+        countries=frozenset({"South Korea", "Korea"}),
         extra_columns=("indexes",),  # see `_is_kosdaq_listing`
     ),
     "netherlands": _TradingViewRegion(
@@ -325,6 +338,7 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         timezone_name="Europe/Amsterdam",
         open_hour=9,
         open_minute=0,
+        countries=frozenset({"Netherlands"}),
     ),
     "germany": _TradingViewRegion(
         slug="germany",
@@ -342,6 +356,7 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         timezone_name="Europe/Berlin",
         open_hour=9,
         open_minute=0,
+        countries=frozenset({"Germany"}),
     ),
     "hongkong": _TradingViewRegion(
         slug="hongkong",
@@ -359,6 +374,7 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         timezone_name="Asia/Hong_Kong",
         open_hour=9,
         open_minute=30,
+        countries=frozenset({"Hong Kong", "China"}),
         hk_pad_digits=4,
         # Alibaba, BYD, Baidu and JD are not `is_primary` here; HKD drops only the yuan counters
         home_listing_filter=("currency", "HKD"),
@@ -379,6 +395,7 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         timezone_name="Europe/London",
         open_hour=8,
         open_minute=0,
+        countries=frozenset({"United Kingdom"}),
     ),
     "france": _TradingViewRegion(
         slug="france",
@@ -396,6 +413,7 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         timezone_name="Europe/Paris",
         open_hour=9,
         open_minute=0,
+        countries=frozenset({"France"}),
     ),
     "switzerland": _TradingViewRegion(
         slug="switzerland",
@@ -413,6 +431,7 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         timezone_name="Europe/Zurich",
         open_hour=9,
         open_minute=0,
+        countries=frozenset({"Switzerland"}),
     ),
 }
 
@@ -464,6 +483,40 @@ def resolve_tradingview_regions(
     if not resolved:
         resolved.append(_TRADINGVIEW_REGION_REGISTRY["america"])
     return resolved
+
+
+def _is_us_dual_listed_foreign_row(
+    row: dict[str, Any],
+    covered_non_us_countries: set[str],
+    hongkong_covered: bool = False,
+) -> bool:
+    """Return True when a US (`america`) discovery row is a dual-listed foreign equity whose
+    base/home exchange is already covered by an active non-US region.
+
+    - Any non-primary US listing (`is_primary is False`) of a company from a covered non-US
+      region (e.g. `TSM`/`UMC`/`ASX` Taiwan, `ASML` Netherlands, `SAP` Germany, `SONY`/`TM`
+      Japan, `LPL`/`KEP` Korea, `AZN` UK, `STM` France, `LOGI` Switzerland) is dropped from
+      `america` so it is fetched solely from its home exchange.
+    - When `hongkong` is covered, US depositary receipts (`type == "dr"`) of China/Hong Kong
+      companies (`BABA`, `JD`, `BIDU`, `NIO`, `XPEV`, `LI`, `BILI`, `NTES`, etc.) are also
+      dropped from `america` because TradingView flags their US ADR as `is_primary=True` while
+      the `hongkong` scan fetches their HKEX `HKD` shares (`9988.HK`, `9618.HK`, `9888.HK`, ...).
+    - US-only single-listed foreign companies (`ARM`, `NXPI`, `BNTX`, `PDD` with `is_primary=True`
+      outside China/HK) and foreign ADRs whose home region is NOT enabled (e.g. `NVO` Denmark,
+      `CLS` Canada, or `TSM` in US-only mode) are preserved.
+    """
+    if not covered_non_us_countries:
+        return False
+    country = str(row.get("country") or "").strip().lower()
+    if not country or country not in covered_non_us_countries:
+        return False
+    if row.get("is_primary") is False:
+        return True
+    if hongkong_covered and country in {"china", "hong kong"}:
+        sec_type = str(row.get("type") or "").strip().lower()
+        if sec_type == "dr":
+            return True
+    return False
 
 
 def _region_local_now(region: _TradingViewRegion, now_utc: datetime) -> datetime:
@@ -986,6 +1039,17 @@ def _collect_market_anomalies_via_tradingview(
             active_region_configs.append(_TRADINGVIEW_REGION_REGISTRY[extra_slug])
             configured_slugs.add(extra_slug)
 
+    # Track ALL configured non-US discovery regions' home countries (even when currently closed)
+    # so dual-listed foreign ADRs on US exchanges are always dropped and fetched solely from
+    # their own base exchange during that exchange's open hours.
+    covered_non_us_countries: set[str] = {
+        country.lower()
+        for r in active_region_configs
+        if not r.is_us and r.slug in discovery_slugs
+        for country in r.countries
+    }
+    hongkong_covered = "hongkong" in discovery_slugs
+
     # Gate strictly by each region's own open market hours (+ post-close grace window) so closed
     # markets consume 0 Yahoo probes and 0 TradingView scans.
     needed_regions = [
@@ -1157,6 +1221,12 @@ def _collect_market_anomalies_via_tradingview(
                 successful_tv_scans += 1
                 reg_scanned = True
                 for r in m_rows:
+                    if reg.is_us and _is_us_dual_listed_foreign_row(
+                        r,
+                        covered_non_us_countries,
+                        hongkong_covered=hongkong_covered,
+                    ):
+                        continue
                     exch = str(r.get("exchange") or "").strip().upper()
                     sym = _normalize_tv_symbol_to_yahoo(r.get("name"), exch, reg, r.get("indexes"))
                     if not sym:

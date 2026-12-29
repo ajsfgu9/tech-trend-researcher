@@ -9,10 +9,11 @@ and strictly external (zero circular leakage from upstream bot SQLite databases)
    - Scans US (`america`) and international AI/semiconductor hubs (`taiwan`, `japan`, `korea`,
      `netherlands`, `germany`, `hongkong` via `MARKET_TRADINGVIEW_REGIONS`; `uk`, `france`,
      and `switzerland` also available) strictly during each region's own open market hours
-     (+ post-close grace window), with exact USD FX normalization, live-session/holiday checks,
-     session-aligned regional ETF / `SMH` / `QQQ` beta-adjusted excess returns, dynamic
-     company-name deduplication keeping the higher USD trading volume listing, and balanced
-     US + International slot & headline-budget allocation.
+     (+ post-close grace window), dropping dual-listed foreign companies from the US discovery
+     scan whenever their base exchange is covered by an active non-US region, with exact USD FX
+     normalization, live-session/holiday checks, session-aligned regional ETF / `SMH` / `QQQ`
+     beta-adjusted excess returns, dynamic company-name volume deduplication, and balanced US +
+     International slot & headline-budget allocation.
    - Step 6 News Enrichment: lightweight `finance.yahoo.com/quote/{sym}/` headline scraping
      with automatic **Finnhub REST API fallback** (`/api/v1/company-news`, `FINNHUB_API_KEY`
      via `X-Finnhub-Token` header) whenever Yahoo returns 0 fresh headlines or rate-limits
@@ -54,6 +55,7 @@ from src.market_global_scanner import (
     _fx_rate_for_row,
     _is_obvious_region_weekend_stale,
     _is_region_market_open,
+    _is_us_dual_listed_foreign_row,
     _normalize_tv_symbol_to_yahoo,
     _resolve_finnhub_api_key,
     _resolve_finnhub_news_symbol,

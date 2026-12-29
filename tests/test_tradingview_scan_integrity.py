@@ -294,6 +294,54 @@ def test_foreign_cross_listings_do_not_crowd_out_native_stocks() -> None:
     assert _tickers(_scan(_FakeMarkets(EUROPE_OPEN, rows), "germany")[0]) == {"IFX.DE"}
 
 
+def test_us_scan_drops_dual_listed_foreign_stocks_covered_by_active_base_regions() -> None:
+    """When international base regions are configured (even while currently closed), dual-listed
+    foreign ADRs on US exchanges are dropped so they are fetched solely from their own base exchange,
+    while US-only foreign listings (`ARM`, `NXPI`, `BNTX`, `PDD`) and uncovered countries (`NVO`) stay."""
+    us_rows = [
+        # Dual-listed with active default base regions -> MUST BE DROPPED from US
+        _stock("TSM", "NYSE", 8.0, type="dr", is_primary=False, country="Taiwan", description="Taiwan Semiconductor Manufacturing"),
+        _stock("UMC", "NYSE", 7.8, type="dr", is_primary=False, country="Taiwan", description="United Microelectronics"),
+        _stock("ASML", "NASDAQ", 7.6, type="dr", is_primary=False, country="Netherlands", description="ASML Holding N.V."),
+        _stock("SAP", "NYSE", 7.4, type="dr", is_primary=False, country="Germany", description="SAP SE"),
+        _stock("SONY", "NYSE", 7.2, type="dr", is_primary=False, country="Japan", description="Sony Group Corporation"),
+        _stock("LPL", "NYSE", 7.0, type="dr", is_primary=False, country="South Korea", description="LG Display Co., Ltd."),
+        _stock("BABA", "NYSE", 7.5, type="dr", is_primary=True, country="China", description="Alibaba Group Holding", sector="Retail Trade", industry="Internet Retail"),
+        # Dual-listed with UK (NOT in default 7 regions -> kept by default, dropped when `uk` is enabled)
+        _stock("AZN", "NASDAQ", 6.8, type="dr", is_primary=False, country="United Kingdom", description="AstraZeneca PLC", sector="Health Technology", industry="Biotechnology"),
+        # US-only single-listed foreign companies & uncovered countries -> MUST STAY in US
+        _stock("ARM", "NASDAQ", 8.2, type="dr", is_primary=True, country="United Kingdom", description="Arm Holdings plc"),
+        _stock("NXPI", "NASDAQ", 6.6, type="stock", is_primary=True, country="Netherlands", description="NXP Semiconductors N.V."),
+        _stock("BNTX", "NASDAQ", 6.4, type="dr", is_primary=True, country="Germany", description="BioNTech SE", sector="Health Technology", industry="Biotechnology"),
+        _stock("PDD", "NASDAQ", 6.2, type="dr", is_primary=True, country="Ireland", description="PDD Holdings Inc.", sector="Technology Services", industry="Internet Software/Services"),
+        _stock("NVO", "NYSE", 6.0, type="dr", is_primary=False, country="Denmark", description="Novo Nordisk A/S", sector="Health Technology", industry="Biotechnology"),
+        _stock("NVDA", "NASDAQ", 5.8, type="stock", is_primary=True, country="United States", description="NVIDIA Corporation"),
+        *_us_benchmarks(0.1),
+    ]
+    default_regions = ("america", "taiwan", "japan", "korea", "netherlands", "germany", "hongkong")
+    cats_default, st_default = _scan(_FakeMarkets(US_ONLY_OPEN, {"america": us_rows}), *default_regions)
+    assert st_default.status == "ok"
+    assert _tickers(cats_default) == {"AZN", "ARM", "NXPI", "BNTX", "PDD", "NVO", "NVDA"}
+
+    # Enabling `uk` drops `AZN` (is_primary=False, UK) from US while keeping `ARM` (is_primary=True, US-only)
+    cats_with_uk, st_uk = _scan(_FakeMarkets(US_ONLY_OPEN, {"america": us_rows}), *default_regions, "uk")
+    assert st_uk.status == "ok"
+    assert _tickers(cats_with_uk) == {"ARM", "NXPI", "BNTX", "PDD", "NVO", "NVDA"}
+
+    # In US-only mode (`america` only), base exchanges are not configured so ADRs like TSM/ASML/BABA stay
+    cats_us_only, _st = _scan(_FakeMarkets(US_ONLY_OPEN, {"america": us_rows}), "america", max_items=20)
+    assert {"TSM", "ASML", "SAP", "SONY", "BABA", "ARM", "NVDA"}.issubset(_tickers(cats_us_only))
+
+    # Explicitly pinned US ADRs are never dropped even when their home exchange is enabled
+    cats_pinned, _st = _scan(
+        _FakeMarkets(US_ONLY_OPEN, {"america": us_rows}),
+        *default_regions,
+        tickers=["TSM"],
+        discover_market_wide=False,
+    )
+    assert _tickers(cats_pinned) == {"TSM"}
+
+
 def test_non_tech_sectors_and_volatile_movers_do_not_truncate_mega_cap_tech_shocks() -> None:
     """Banks/oil/miners are filtered server-side, widened range prevents noisy movers from truncating
     mega-cap tech shocks (`NVDA`, `2330.TW`), and Retail Trade hyperscalers (`AMZN`, `9988.HK`) survive."""
