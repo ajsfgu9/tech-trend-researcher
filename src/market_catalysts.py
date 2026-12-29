@@ -13,7 +13,8 @@ Zero extra pip dependencies (pure `requests` + stdlib + `numpy`) and strictly ex
      markets allowed), with exact USD FX normalization (`max(volume, average_volume_10d_calc)`),
      intraday RVOL (`relative_volume_intraday|5`), live-session/holiday checks, and
      session-aligned regional ETF / `SMH` / `QQQ` beta-adjusted excess returns.
-   - Step 6 News Enrichment Waterfall: Yahoo `/quote/{sym}/` metadata + legacy stream ->
+   - Step 6 News Enrichment Waterfall: Yahoo `/quote/{sym}/` metadata + legacy stream, then
+     the ticker's own `/quote/{sym}/news/` page ->
      **Finnhub REST API** (`/api/v1/company-news`, `FINNHUB_API_KEY` via `X-Finnhub-Token`) ->
      **Yahoo Finance RSS** (`feeds.finance.yahoo.com/rss/2.0/headline`) ->
      **Google News RSS** (`news.google.com/rss/search`), with strict `<= 72h` freshness and
@@ -28,8 +29,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
+from html import unescape
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -137,6 +140,14 @@ _YAHOO_HTML_HEADERS: dict[str, str] = {
 }
 _MAX_YAHOO_HTML_CHARS = 3_500_000
 _MAX_HTML_HEADLINE_CHECKS = 16
+
+
+# Story list on `finance.yahoo.com/quote/{sym}/news/`: headline, then "Zacks • 7d ago" (also `m`, `h` and `mo`)
+_YAHOO_STORY_MARKER = 'data-testid="storyitem"'
+_YAHOO_STORY_TITLE_RE = re.compile(r"<h3[^>]*>(.*?)</h3>", re.DOTALL)
+_YAHOO_STORY_BYLINE_RE = re.compile(r'class="publishing[^"]*"[^>]*>(.*?)</div>', re.DOTALL)
+_YAHOO_STORY_AGE_RE = re.compile(r"\b(\d+)(m|h|d) ago\b")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
 class _SvelteKitFetchedExtractor(HTMLParser):
@@ -314,12 +325,36 @@ def _fetch_yahoo_last_trade_utc_with_status(
     return _extract_yahoo_last_trade_utc(_extract_sveltekit_fetched_json(html_text)), 200
 
 
+def _parse_yahoo_news_page_titles(html_text: str) -> list[str]:
+    """Return up to 4 headlines younger than 72h from a ticker's Yahoo `/news/` page, in Yahoo's order."""
+    titles: list[str] = []
+    for item in html_text.split(_YAHOO_STORY_MARKER)[1:]:
+        head = _YAHOO_STORY_TITLE_RE.search(item)
+        byline = _YAHOO_STORY_BYLINE_RE.search(item)
+        age = _YAHOO_STORY_AGE_RE.search(_HTML_TAG_RE.sub(" ", byline[1])) if byline else None
+        if not head or not age:
+            continue
+        # Yahoo rounds ages down, so "3d ago" is already past 72h
+        if int(age[1]) * {"m": 1 / 60, "h": 1, "d": 24}[age[2]] >= 72:
+            continue
+        title = " ".join(unescape(_HTML_TAG_RE.sub(" ", head[1])).split())[:160]
+        if len(title) >= 12 and title not in titles:
+            titles.append(title)
+        if len(titles) >= 4:
+            break
+    return titles
+
+
 def _enrich_ticker_via_yahoo_html(
     session: requests.Session,
     sym: str,
     now_utc: datetime,
 ) -> tuple[dict[str, Any], list[str], bool]:
-    """Scrape company metadata (`sector`, `industry`, `longName`) and live headlines from Yahoo quote HTML."""
+    """Scrape company metadata (`sector`, `industry`, `longName`) and live headlines from Yahoo quote HTML.
+
+    When the quote page has no headlines, the ticker's `/news/` page is read as well. If only that page is
+    refused (403/429), the metadata is still returned together with `rate_limited=True`.
+    """
     enc_sym = quote(sym, safe="")
     html_text, status = _yahoo_get_html(session, f"https://finance.yahoo.com/quote/{enc_sym}/", timeout=14)
     if status in (403, 429):
@@ -412,7 +447,13 @@ def _enrich_ticker_via_yahoo_html(
                     if len(news_titles) >= 4:
                         break
 
-    return meta, news_titles[:4], False
+    if news_titles:
+        return meta, news_titles[:4], False
+
+    news_html, news_status = _yahoo_get_html(
+        session, f"https://finance.yahoo.com/quote/{enc_sym}/news/", timeout=14
+    )
+    return meta, _parse_yahoo_news_page_titles(news_html), news_status in (403, 429)
 
 
 def _collect_market_anomalies_via_tradingview(

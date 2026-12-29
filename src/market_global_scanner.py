@@ -23,13 +23,15 @@ Zero extra pip dependencies (pure `requests` + stdlib):
      or else the regional ETF with self-concentration damping. A region without a benchmark
      is skipped and reported.
 2. Resilient Step 6 News Headline Waterfall (strict `<= 72h` freshness, XXE-hardened):
-   - Tier 1: Yahoo `/quote/{sym}/` SSR HTML (company/sector/industry metadata + legacy stream).
+   - Tier 1: Yahoo `/quote/{sym}/` SSR HTML (company/sector/industry metadata + legacy stream),
+     then the ticker's own `/quote/{sym}/news/` page when the quote page has no headlines.
    - Tier 2: Finnhub Official REST API (`GET /api/v1/company-news`, `X-Finnhub-Token` header)
      when `FINNHUB_API_KEY` is configured (covering US + 37 dual-listed non-US ADRs).
    - Tier 3: Yahoo Finance RSS (`feeds.finance.yahoo.com/rss/2.0/headline?s={sym}`), zero-auth
      XML feed supporting both US and international Yahoo tickers.
    - Tier 4: Google News RSS (`news.google.com/rss/search`), zero-auth universal fallback with
      company-name relevance verification covering non-ADR Asian/European bellwethers as well.
+     A headline must contain the full company name or an unmistakable ticker form (`NYSE:SNAP`).
 """
 
 from __future__ import annotations
@@ -55,7 +57,7 @@ import requests
 
 from src.market_taxonomy import (
     TICKER_ENTITY_PROFILES,
-    _CORP_SUFFIX_RE,
+    _AMBIGUOUS_SINGLE_WORD_ALIASES,
     _SEMI_BENCHMARK_KNOWN_TICKERS,
     _SEMI_HARDWARE_INDUSTRIES,
     _derive_dynamic_company_aliases,
@@ -632,8 +634,9 @@ def _parse_rss_headline_titles(
     except ET.ParseError:
         return []
 
+    # Terms such as `:SNAP` or `(HLIT)` may directly follow a letter (`NYSE:SNAP`), names may not
     req_patterns = [
-        re.compile(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", re.IGNORECASE)
+        re.compile(rf"{'(?<![a-z0-9])' if t[0].isalnum() else ''}{re.escape(t)}(?![a-z0-9])", re.IGNORECASE)
         for t in required_terms
         if t
     ]
@@ -718,68 +721,82 @@ def _enrich_ticker_via_yahoo_rss(
         return [], False
 
 
+# TradingView names end like "XPeng, Inc. ADR Sponsored Class A", which no headline repeats. "Holdings", "Industries"
+# and "Group" stay: without them SCREEN Holdings, Powell Industries and Match Group are everyday words.
+_LEGAL_NAME_TAIL_RE = re.compile(
+    r"[\s,]+(?:inc|incorporated|corp|corporation|co|company|ltd|limited|plc|llc|lp|n\.?v|s\.?a|s\.?e|a\.?g|ab|asa|oyj|spa"
+    r"|kgaa|pbc|sponsored|adr|ads|class|depositary|depository|registered|registry|shs|ordinary|common|pref|pfd)\b.*$",
+    re.IGNORECASE,
+)
+_LEGAL_SUFFIX_SHORT_FORMS = {"incorporated": "Inc", "corporation": "Corp", "company": "Co", "limited": "Ltd"}
+
+# One-word names that are also everyday words or part of another listed company's name (Siemens Energy)
+_EVERYDAY_ONE_WORD_NAMES = (_AMBIGUOUS_SINGLE_WORD_ALIASES - {"meta"}) | {
+    "cadence", "canon", "coherent", "disco", "fuji", "glory", "go", "ly", "m3", "max", "olympus", "shibuya", "siemens",
+    "sphere",
+}
+
+
 def _build_google_news_query_and_terms(sym: str, company_name: str) -> tuple[str, tuple[str, ...]]:
-    """Build a focused Google News RSS search query and required relevance terms for `sym`."""
+    """Build a focused Google News RSS search query and the terms a headline must contain one of.
+
+    Accepted are the full company name, a curated alias, or an unmistakable ticker form such as `(HLIT)` or
+    `NYSE:SNAP`. A bare one-word name is not enough for US stocks (Box, Snap, Dow and Vertex also mean something
+    else) or for `_EVERYDAY_ONE_WORD_NAMES`; those need "Box, Inc" or the ticker.
+    """
     clean_sym = str(sym or "").strip().upper()
     base_sym = clean_sym.split(".", 1)[0]
-    is_alpha_ticker = bool(base_sym) and base_sym.isalpha() and 2 <= len(base_sym) <= 5
+    is_alpha_ticker = base_sym.isalpha() and len(base_sym) <= 5
     profile = TICKER_ENTITY_PROFILES.get(clean_sym)
+    full_name = " ".join(str(company_name or "").split())
+    short_name = _LEGAL_NAME_TAIL_RE.sub("", full_name).strip(" ,.-") or full_name
 
     # Prefer curated media-friendly brand name (e.g. "TSMC", "SK Hynix", "SMIC", "Foxconn") over
     # verbose legal strings ("Taiwan Semiconductor Manufacturing Co., Ltd.") when available.
-    search_name = ""
+    search_name = short_name
     if profile is not None:
-        prof_name = profile[0]
-        if "(" in prof_name and profile[1]:
-            search_name = profile[1][0].title()
-        else:
-            search_name = prof_name
-    if not search_name:
-        search_name = " ".join(str(company_name or "").split()).strip()
-        for _ in range(3):
-            stripped = _CORP_SUFFIX_RE.sub("", search_name).strip(" ,.-")
-            if not stripped or stripped == search_name:
-                break
-            search_name = stripped
+        search_name = profile[1][0].title() if "(" in profile[0] and profile[1] else profile[0]
+    if not search_name and not is_alpha_ticker:
+        return "", ()
+    needs_exact_match = " " not in search_name and (
+        search_name.lower() in _EVERYDAY_ONE_WORD_NAMES or (profile is None and "." not in clean_sym)
+    )
 
-    if search_name and search_name.upper() != base_sym:
-        words = search_name.split()
-        if len(words) >= 2:
-            query = f'"{search_name}" when:3d'
-        elif is_alpha_ticker:
-            query = f'"{search_name}" ({base_sym} OR stock OR shares OR earnings) when:3d'
-        else:
-            query = f'"{search_name}" (stock OR shares OR earnings OR semiconductor OR chip OR AI) when:3d'
-    elif is_alpha_ticker:
+    legal_names: list[str] = []
+    suffix = re.match(rf"{re.escape(short_name)}[\s,]+([A-Za-z.]+)", full_name) if short_name else None
+    if suffix:
+        word = suffix[1].replace(".", "")  # N.V. -> NV
+        for form in dict.fromkeys((word, _LEGAL_SUFFIX_SHORT_FORMS.get(word.lower(), word))):
+            legal_names += [f"{short_name} {form}", f"{short_name}, {form}"]
+
+    ticker_forms: list[str] = []
+    if is_alpha_ticker:
+        ticker_forms = [f":{base_sym}", f"NYSE: {base_sym}", f"NASDAQ: {base_sym}"]
+        if len(base_sym) >= 3:
+            # "(SNAP)" alone is also the US food aid programme, so a ticker equal to the name needs the name before it
+            same = base_sym == search_name.upper()
+            ticker_forms += [f"${base_sym}", f"{search_name} ({base_sym})" if same else f"({base_sym})"]
+
+    names = [search_name, short_name, *((profile[0], *profile[1]) if profile is not None else ())]
+    if needs_exact_match:
+        phrases = legal_names[:1]
+        if is_alpha_ticker:
+            phrases += [f"{search_name or base_sym} stock", f"NYSE:{base_sym}", f"NASDAQ:{base_sym}"]
+        if not phrases:
+            return "", ()
+        query = "(" + " OR ".join(f'"{p}"' for p in phrases) + ") when:3d"
+        names = [n for n in names if n.lower() != search_name.lower()]
+    elif " " in search_name:
+        query = f'"{search_name}" when:3d'
+    elif not is_alpha_ticker:
+        query = f'"{search_name}" (stock OR shares OR earnings OR semiconductor OR chip OR AI) when:3d'
+    elif search_name.upper() == base_sym:
         query = f'"{base_sym}" (stock OR shares OR earnings) when:3d'
     else:
-        return "", ()
+        query = f'"{search_name}" ({base_sym} OR stock OR shares OR earnings) when:3d'
 
-    req: list[str] = []
-    seen_req: set[str] = set()
-
-    def _add_req(term: str) -> None:
-        t = " ".join(str(term or "").lower().split()).strip(" ,.-")
-        if len(t) >= 3 and t not in seen_req:
-            seen_req.add(t)
-            req.append(t)
-
-    _add_req(search_name)
-    raw_clean = " ".join(str(company_name or "").split()).strip()
-    for _ in range(3):
-        stripped = _CORP_SUFFIX_RE.sub("", raw_clean).strip(" ,.-")
-        if not stripped or stripped == raw_clean:
-            break
-        raw_clean = stripped
-    _add_req(raw_clean)
-    if is_alpha_ticker and len(base_sym) >= 3:
-        _add_req(base_sym)
-    if profile is not None:
-        _add_req(profile[0])
-        for alias in profile[1]:
-            _add_req(alias)
-
-    return query, tuple(req)
+    terms = [n for n in (" ".join(str(raw or "").split()) for raw in (*names, *legal_names)) if len(n) >= 3]
+    return query, tuple(dict.fromkeys(t.lower() for t in (*terms, *ticker_forms)))
 
 
 def _enrich_ticker_via_google_news_rss(
@@ -1607,7 +1624,7 @@ def _collect_market_anomalies_via_tradingview(
         industry = cand["industry"]
         news_titles: list[str] = []
 
-        # Tier 1: Yahoo quote HTML (metadata + legacy stream)
+        # Tier 1: Yahoo quote HTML (metadata + legacy stream), then the ticker's Yahoo news page
         needed_for_intl = min(remaining_primary_intl, max(0, intl_html_reserve - intl_html_calls))
         allow_yahoo_html = (
             not html_rate_limited
@@ -1621,13 +1638,10 @@ def _collect_market_anomalies_via_tradingview(
             q_meta, news_titles, s_rl = enrich_yahoo_html_fn(session, sym, now_utc)
             if s_rl:
                 html_rate_limited = True
-            else:
-                if q_meta.get("company_name"):
-                    company_name = q_meta["company_name"]
-                if q_meta.get("sector"):
-                    sector = q_meta["sector"]
-                if q_meta.get("industry"):
-                    industry = q_meta["industry"]
+            # Kept even when rate-limited: the quote page may have loaded and only the news page been refused
+            company_name = q_meta.get("company_name") or company_name
+            sector = q_meta.get("sector") or sector
+            industry = q_meta.get("industry") or industry
 
         # Tier 2: Finnhub official JSON API (when FINNHUB_API_KEY is configured)
         if not news_titles and fh_key and not finnhub_rate_limited:

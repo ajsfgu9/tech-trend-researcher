@@ -7,12 +7,16 @@ from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from typing import Any
 
+import pytest
+
 from src.market_catalysts import (
     _NON_US_TO_FINNHUB_US_ADR,
     _TRADINGVIEW_REGION_REGISTRY,
+    _build_google_news_query_and_terms,
     _derive_dynamic_company_aliases,
     _enrich_ticker_via_finnhub_news,
     _enrich_ticker_via_google_news_rss,
+    _enrich_ticker_via_yahoo_html,
     _enrich_ticker_via_yahoo_rss,
     _is_region_market_open,
     _normalize_tv_symbol_to_yahoo,
@@ -235,6 +239,151 @@ def test_step6_rss_and_google_news_waterfall_recovers_headlines_when_yahoo_html_
 
     assert _enrich_ticker_via_yahoo_rss(RateLimitedRssStub(), "IONQ", now) == ([], True)  # type: ignore[arg-type]
     assert _enrich_ticker_via_google_news_rss(RateLimitedRssStub(), "6857.T", "Advantest Corporation", now) == ([], True)  # type: ignore[arg-type]
+
+
+def _yahoo_news_page(stories: list[tuple[str, str]]) -> str:
+    """Same markup as live `/quote/{sym}/news/` pages: headline, then publisher and rounded-down age."""
+    return "<html><body><h3>U.S. markets close in 5h</h3>" + "".join(
+        f'<section class="container yf-28d2hc" data-testid="storyitem" role="article"><a href="https://example.com/">'
+        f'<h3 class="clamp yf-28d2hc">{title}</h3> </a> <div class="footer yf-28d2hc"> <div class="publishing yf-bmkwve">'
+        f'Zacks <i aria-hidden="true">•</i> {age} ago</div> <div class="taxonomy-links"></div></div></section>'
+        for title, age in stories
+    ) + "</body></html>"
+
+
+def _us_mover_rows(fresh_ts: int, movers: list[list[Any]]) -> Any:
+    """TradingView stub: QQQ/SMH flat, plus the given US movers."""
+
+    def post(url: str, json=None, timeout=12) -> _DummyResponse:
+        body = json or {}
+        if "symbols" in body:
+            return _DummyResponse(200, {"data": [
+                {"s": f"NASDAQ:{s}", "d": [s, s, "NASDAQ", "fund", 500.0, 0.0, 18e6, 1.0, 1.0, 2.0, 1.0, None, "Misc", "ETF", "delayed", "USD", fresh_ts]}
+                for s in ("QQQ", "SMH")
+            ]})
+        if any(f.get("operation") == "greater" and f.get("left") == "change" for f in body.get("filter") or []):
+            return _DummyResponse(200, {"data": [{"s": f"NYSE:{m[0]}", "d": m} for m in movers]})
+        return _DummyResponse(200, {"data": []})
+
+    return post
+
+
+def test_yahoo_news_page_fills_headlines_missing_from_the_quote_page() -> None:
+    """Live 2026-12-29 case: XPeng's quote page has no headlines, so a carmaker cannot count as tech. Its news page
+    does list the AI chip deal. Only stories younger than 72h count, and no RSS or Google request is needed."""
+    now = datetime(2026, 12, 29, 16, 0, 0, tzinfo=timezone.utc)
+    fresh_ts = int((now - timedelta(minutes=5)).timestamp())
+    gets: list[str] = []
+    news_page = _yahoo_news_page([
+        ("XPeng Rises 5% on Turing AI Chip Pact That Pushes “Beyond Passenger Vehicles”", "51m"),
+        ("XPeng &amp; Senior Auto <b>Widen</b> Robotaxi Tie-Up", "2d"),
+        ("XPeng Recall Story Already Older Than Three Days", "3d"),
+        ("XPeng Story From Last Month", "1mo"),
+    ])
+
+    class XPengSession:
+        def get(self, url: str, params=None, headers=None, timeout=12, allow_redirects=True) -> _DummyResponse:
+            gets.append(url)
+            if "/quote/QQQ/" in url:
+                return _DummyResponse(200, text=_quote_time_html("QQQ", fresh_ts), url=url)
+            if url.endswith("/quote/XPEV/news/"):
+                return _DummyResponse(200, text=news_page, url=url)
+            if url.endswith("/quote/XPEV/"):
+                return _DummyResponse(200, text=_metadata_only_html("XPEV", "XPeng Inc.", "Consumer Cyclical", "Auto Manufacturers"), url=url)
+            return _DummyResponse(404)
+
+        post = staticmethod(_us_mover_rows(fresh_ts, [
+            ["XPEV", "XPeng, Inc. ADR Sponsored Class A", "NYSE", "dr", 20.0, 5.0, 9e6, 1.9, 2.4, 2.6, 1.0, 19e9, "Consumer Durables", "Motor Vehicles", "delayed", "USD", fresh_ts, 8e6, 2.0],
+        ]))
+
+    _sigs, cats, st = collect_market_ticker_anomalies(
+        XPengSession(),  # type: ignore[arg-type]
+        tradingview_regions=["america"],
+        finnhub_api_key="",
+        now_utc=now,
+    )
+    assert st.status == "ok"
+    assert [c.ticker for c in cats] == ["XPEV"]
+    assert cats[0].summary.startswith(
+        "XPeng Rises 5% on Turing AI Chip Pact That Pushes “Beyond Passenger Vehicles” | XPeng & Senior Auto Widen Robotaxi Tie-Up — "
+    )
+    assert "Three Days" not in cats[0].summary and "Last Month" not in cats[0].summary
+    assert not [u for u in gets if "feeds.finance.yahoo.com" in u or "news.google.com" in u]
+
+
+def test_refused_yahoo_news_page_keeps_company_details_and_stops_yahoo_pages() -> None:
+    """A 429 on the news page must not throw away the quote page's industry, and must end Yahoo page requests."""
+    now = datetime(2026, 12, 29, 16, 0, 0, tzinfo=timezone.utc)
+    fresh_ts = int((now - timedelta(minutes=5)).timestamp())
+    stock_pages: list[str] = []
+
+    class RefusedNewsPageSession:
+        def get(self, url: str, params=None, headers=None, timeout=12, allow_redirects=True) -> _DummyResponse:
+            if "/quote/QQQ/" in url:
+                return _DummyResponse(200, text=_quote_time_html("QQQ", fresh_ts), url=url)
+            if "finance.yahoo.com/quote/" in url:
+                stock_pages.append(url.split("/quote/")[1])
+                if url.endswith("/news/"):
+                    return _DummyResponse(429, text="Too Many Requests")
+                return _DummyResponse(200, text=_metadata_only_html("HLIT", "Harmonic Inc.", "Technology", "Communication Equipment"), url=url)
+            return _DummyResponse(404)
+
+        post = staticmethod(_us_mover_rows(fresh_ts, [
+            ["HLIT", "Harmonic Inc.", "NASDAQ", "stock", 11.0, 9.3, 9e6, 3.5, 3.0, 3.2, 1.5, 1.2e9, "Electronic Technology", "Telecommunications Equipment", "delayed", "USD", fresh_ts, 1.2e6, 3.6],
+            ["NLST", "Netlist, Inc.", "NASDAQ", "stock", 6.0, 6.3, 9e6, 2.5, 3.0, 3.2, 1.5, 2.4e9, "Electronic Technology", "Semiconductors", "delayed", "USD", fresh_ts, 1.2e6, 2.6],
+        ]))
+
+    assert _enrich_ticker_via_yahoo_html(RefusedNewsPageSession(), "HLIT", now) == (  # type: ignore[arg-type]
+        {"company_name": "Harmonic Inc.", "sector": "Technology", "industry": "Communication Equipment", "quote_type": "EQUITY"}, [], True,
+    )
+    stock_pages.clear()
+    _sigs, cats, _st = collect_market_ticker_anomalies(
+        RefusedNewsPageSession(),  # type: ignore[arg-type]
+        tradingview_regions=["america"],
+        finnhub_api_key="",
+        now_utc=now,
+    )
+    assert stock_pages == ["HLIT/", "HLIT/news/"]
+    assert {c.ticker for c in cats} == {"HLIT", "NLST"}
+    assert "Communication Equipment" in next(c.summary for c in cats if c.ticker == "HLIT")
+
+
+@pytest.mark.parametrize(
+    ("sym", "tradingview_name", "right", "wrong"),
+    [
+        ("POWL", "Powell Industries, Inc.", "Powell Industries posts record $934 million in new orders for Q3FY26 - scanx.trade",
+         "Powell River Chamber of Commerce president reflects on 2026 - Powell River Peak"),
+        ("VERX", "Vertex, Inc. Class A", "Vertex (NASDAQ:VERX) Shares Gap Up - Should You Buy? - MarketBeat",
+         "Vertex Pharmaceuticals: Alyftrek Growth Strengthens The Bull Case (NASDAQ:VRTX) - Seeking Alpha"),
+        ("SNAP", "Snap, Inc. Class A", "Snap (SNAP) Bought Back 99M Shares and Gave Staff 104M - FourWeekMBA",
+         "More Minnesotans lost food aid (SNAP) benefits in 2026, straining food shelves - MPR News"),
+        ("BOX", "Box, Inc. Class A", "Form 4 Box Inc: Olivia Nottebohm (COO) For: 24 December - Investing.com",
+         "Disney Stock Slips 0.71% as Doomsday Lifts Studio Box Office Past $6B - EBC Financial Group"),
+        ("DOW", "Dow, Inc.", "Dow Inc. stock outperforms competitors on strong trading day - MarketWatch",
+         "US Stock Market Today: Dow Jones, S&amp;P 500, Nasdaq trade flat - CNBC TV18"),
+        ("RACE", "Ferrari N.V.", "Ferrari NV Sets Out Buyback Programme for 2027 - GlobeNewswire",
+         "Ferrari driver shares podium with team mate in Abu Dhabi - BBC Sport"),
+        ("XPEV", "XPeng, Inc. ADR Sponsored Class A", "XPENG (NYSE:XPEV) Shares Gap Up - Time to Buy? - MarketBeat",
+         "Tesla and BYD shares slide as EV demand cools - Reuters"),
+        ("7735.T", "SCREEN HOLDINGS CO LTD", "SCREEN Holdings lifts outlook on chip tool demand - Nikkei Asia",
+         "iPhone Home Screen Editing Revamp Reported in iOS 27 - remio"),
+        ("6146.T", "DISCO CORP", "Disco Corp. shares climb on HBM grinder orders - Reuters",
+         "Vinyl stock sells out as disco makes a comeback - The Guardian"),
+        ("6857.T", "ADVANTEST CORP", "Advantest raises outlook as AI chip testing booms - Nikkei Asia",
+         "Tokyo stocks close lower as chip shares fall - Kyodo News"),
+    ],
+)
+def test_google_headline_must_name_the_company_or_its_ticker(sym: str, tradingview_name: str, right: str, wrong: str) -> None:
+    """Wrong headlines here are ones Google really returned on 2026-12-29 for the shortened name, or of that kind."""
+    now = datetime(2026, 12, 29, 16, 0, 0, tzinfo=timezone.utc)
+
+    class GoogleStub:
+        def get(self, url, params=None, headers=None, timeout=10) -> _DummyResponse:
+            return _DummyResponse(200, text=_rss_xml([(wrong, now - timedelta(hours=1)), (right, now - timedelta(hours=2))]))
+
+    assert _enrich_ticker_via_google_news_rss(GoogleStub(), sym, tradingview_name, now) == ([right], False)  # type: ignore[arg-type]
+    query, _terms = _build_google_news_query_and_terms(sym, tradingview_name)
+    assert not {"sponsored", "adr", "class"} & set(query.lower().replace('"', " ").split())
 
 
 def test_global_tradingview_scans_asia_and_europe_when_us_is_closed_and_normalizes_fx() -> None:
