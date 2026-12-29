@@ -95,6 +95,7 @@ _OPERATIONS: dict[str, Callable[[Any, Any], bool]] = {
     "greater": lambda value, right: value is not None and value > right,
     "less": lambda value, right: value is not None and value < right,
     "in_range": lambda value, right: value in right,
+    "not_in_range": lambda value, right: value not in right,
 }
 
 
@@ -226,6 +227,138 @@ def test_foreign_cross_listings_do_not_crowd_out_native_stocks() -> None:
     noise += [_stock(f"U{i}", "XETR", 9.0 + i, currency="EUR", is_primary=False) for i in range(45)]
     rows = {"germany": [*noise, _stock("IFX", "XETR", 8.0, currency="EUR"), _etf("EXS1", "XETR", 0.1)]}
     assert _tickers(_scan(_FakeMarkets(TUESDAY_EVENING, rows), "germany")[0]) == {"IFX.DE"}
+
+
+def test_non_tech_sectors_and_volatile_movers_do_not_truncate_mega_cap_tech_shocks() -> None:
+    """Banks/oil/miners are filtered server-side, widened range prevents noisy movers from truncating
+    mega-cap tech shocks (`NVDA`, `2330.TW`), and Retail Trade hyperscalers (`AMZN`, `9988.HK`) survive."""
+    excluded = ("Finance", "Energy Minerals", "Non-Energy Minerals", "Consumer Non-Durables")
+    us_non_tech = [
+        _stock(f"NT{i:03d}", "NASDAQ", 25.0 + 0.1 * i, sector=excluded[i % len(excluded)], industry="Regional Banks")
+        for i in range(120)
+    ]
+    us_noisy_high_vol = [
+        _stock(
+            f"VOL{i:02d}",
+            "NYSE",
+            10.0 + 0.1 * i,
+            description=f"Volatile Auto {i}",
+            sector="Consumer Durables",
+            industry="Motor Vehicles",
+            relative_volume_10d_calc=1.0,
+            **{"Volatility.M": 15.0},
+        )
+        for i in range(70)
+    ]
+    tw_non_tech = [
+        _stock(
+            f"{3000 + i}",
+            "TWSE",
+            20.0 + 0.1 * i,
+            currency="TWD",
+            market_cap_basic=60e9 * 32.5,
+            sector=excluded[i % len(excluded)],
+            industry="Major Banks",
+        )
+        for i in range(60)
+    ]
+    tw_noisy_high_vol = [
+        _stock(
+            f"{4000 + i}",
+            "TWSE",
+            9.5 + 0.05 * i,
+            currency="TWD",
+            market_cap_basic=60e9 * 32.5,
+            description=f"Taipei Auto {i}",
+            sector="Consumer Durables",
+            industry="Motor Vehicles",
+            relative_volume_10d_calc=1.0,
+            **{"Volatility.M": 15.0},
+        )
+        for i in range(45)
+    ]
+    hk_non_tech = [
+        _stock(
+            f"{5000 + i}",
+            "HKEX",
+            20.0 + 0.1 * i,
+            currency="HKD",
+            market_cap_basic=900e9,
+            is_primary=False,
+            sector=excluded[i % len(excluded)],
+            industry="Major Banks",
+        )
+        for i in range(60)
+    ]
+    hk_noisy_high_vol = [
+        _stock(
+            f"{6000 + i}",
+            "HKEX",
+            9.5 + 0.05 * i,
+            currency="HKD",
+            market_cap_basic=900e9,
+            is_primary=False,
+            description=f"HK Auto {i}",
+            sector="Consumer Durables",
+            industry="Motor Vehicles",
+            relative_volume_10d_calc=1.0,
+            **{"Volatility.M": 15.0},
+        )
+        for i in range(45)
+    ]
+
+    rows = {
+        "america": [
+            *us_non_tech,
+            *us_noisy_high_vol,
+            _stock("NVDA", "NASDAQ", 5.2, description="NVIDIA Corporation", market_cap_basic=3400e9),
+            _stock(
+                "AMZN",
+                "NASDAQ",
+                6.0,
+                description="Amazon.com, Inc.",
+                sector="Retail Trade",
+                industry="Internet Retail",
+                market_cap_basic=2200e9,
+            ),
+            *_us_benchmarks(0.1),
+        ],
+        "taiwan": [
+            *tw_non_tech,
+            *tw_noisy_high_vol,
+            _stock("2330", "TWSE", 5.5, description="Taiwan Semiconductor Manufacturing", currency="TWD", market_cap_basic=27e12),
+            _etf("0050", "TWSE", 0.1, currency="TWD"),
+        ],
+        "hongkong": [
+            *hk_non_tech,
+            *hk_noisy_high_vol,
+            _stock(
+                "9988",
+                "HKEX",
+                6.0,
+                description="Alibaba Group Holding Ltd.",
+                currency="HKD",
+                is_primary=False,
+                sector="Retail Trade",
+                industry="Internet Retail",
+                market_cap_basic=1.8e12,
+            ),
+            _etf("3033", "HKEX", 0.1, currency="HKD"),
+        ],
+    }
+
+    markets = _FakeMarkets(TUESDAY_EVENING, rows)
+    catalysts, status = _scan(markets, "america", "taiwan", "hongkong")
+    assert status.status == "ok"
+    assert _tickers(catalysts) == {"NVDA", "AMZN", "2330.TW", "9988.HK"}
+
+    discovery_posts = [body for _reg, body in markets.posts if "filter" in body]
+    assert discovery_posts
+    for body in discovery_posts:
+        sector_rules = [r for r in body["filter"] if r.get("left") == "sector" and r.get("operation") == "not_in_range"]
+        assert len(sector_rules) == 1
+        assert "Finance" in sector_rules[0]["right"]
+        assert "Retail Trade" not in sector_rules[0]["right"]
 
 
 def test_hong_kong_keeps_dual_listed_companies_and_drops_yuan_counters() -> None:
@@ -421,14 +554,14 @@ def test_candidates_rejected_during_enrichment_are_replaced_by_the_next_best() -
 
 @pytest.mark.parametrize("market, rejected", [("america", "US0X"), ("japan", "6800.T")])
 def test_rejected_candidate_is_replaced_from_its_own_side(market: str, rejected: str) -> None:
-    """A property trust with "data center" in its name ranks as tech until the check after its headlines."""
+    """A retail chain with "data center" in its name passes TradingView's scan until rejected post-headlines."""
     yen = {"currency": "JPY", "close": 5000.0, "market_cap_basic": 9e12}
     rows = {
         "america": [_stock(f"US{i}X", "NASDAQ", 5.0) for i in range(8)] + _us_benchmarks(),
         "japan": [_stock(str(6800 + i), "TSE", 6.0, **yen) for i in range(8)] + [_etf("1321", "TSE", 0.1)],
     }
-    trust = {"description": "Data Center Realty", "sector": "Finance", "industry": "Real Estate Investment Trusts"}
-    rows[market][0].update(trust, change=9.0)
+    retail_decoy = {"description": "Data Center Retail", "sector": "Retail Trade", "industry": "Specialty Stores"}
+    rows[market][0].update(retail_decoy, change=9.0)
     markets = _FakeMarkets(TUESDAY_EVENING, rows)
     catalysts, _status = _scan(markets, "america", "japan", max_items=6)
     assert rejected in markets.quote_pages and rejected not in _tickers(catalysts)

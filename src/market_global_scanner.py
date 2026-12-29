@@ -63,6 +63,24 @@ log = logging.getLogger(__name__)
 _TRADINGVIEW_AMERICA_SCAN_URL = "https://scanner.tradingview.com/america/scan"
 _TRADINGVIEW_US_EXCHANGES = frozenset({"NASDAQ", "NYSE", "AMEX"})
 
+# FactSet/TradingView sectors with zero AI, semi, biotech, quantum, space, or hyperscaler coverage.
+# Deliberately keeps "Retail Trade" (AMZN, BABA/9988.HK, JD/9618.HK), "Consumer Durables"
+# (TSLA, SONY, 1810.HK, 1211.HK), "Utilities" (CEG, OKLO), "Producer Manufacturing"
+# (GEV, VRT, BE, ENR.DE), "Process Industries" (semi chemicals), "Health Technology",
+# "Communications", and "Industrial Services".
+_TRADINGVIEW_EXCLUDED_SECTORS: tuple[str, ...] = (
+    "Commercial Services",
+    "Consumer Non-Durables",
+    "Consumer Services",
+    "Distribution Services",
+    "Energy Minerals",
+    "Finance",
+    "Health Services",
+    "Miscellaneous",
+    "Non-Energy Minerals",
+    "Transportation",
+)
+
 # Core 15 columns (backwards-compatible with 15-item fixtures); the ones added below are optional
 _TRADINGVIEW_BASE_COLUMNS: list[str] = [
     "name",
@@ -971,10 +989,11 @@ def _collect_market_anomalies_via_tradingview(
         scan_columns = _TRADINGVIEW_SCAN_COLUMNS + list(reg.extra_columns)
         if reg.slug in discovery_slugs:
             local_mcap_floor = float(eff_min_mcap) * _market_cap_fx_per_usd(reg.currency, reg.fx_per_usd) * 0.85
-            per_region_range = [0, 60] if reg.is_us else [0, 40]
+            per_region_range = [0, 200] if reg.is_us else [0, 120]
             listing_filter = [
                 {"left": "type", "operation": "in_range", "right": list(reg.security_types)},
                 {"left": "exchange", "operation": "in_range", "right": sorted(reg.exchanges)},
+                {"left": "sector", "operation": "not_in_range", "right": list(_TRADINGVIEW_EXCLUDED_SECTORS)},
                 {"left": "market_cap_basic", "operation": "greater", "right": local_mcap_floor},
                 {"left": "close", "operation": "greater", "right": float(reg.min_local_close)},
             ]
