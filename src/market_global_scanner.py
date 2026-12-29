@@ -1217,7 +1217,7 @@ def _collect_market_anomalies_via_tradingview(
 
     deduped_candidates = _deduplicate_dual_listed_candidates(scored_candidates)
     # Balance exactly the `max_items` slots that will be shown, and keep separate US/intl spares
-    # so any rejected conditional candidate is replaced by the same side first before cross-filling.
+    # so a rejected candidate can be replaced from its own side.
     primary_list = _select_balanced_global_candidates(deduped_candidates, max_items=max_items)
     picked_syms = {c["sym"] for c in primary_list}
     us_spares = deque(
@@ -1307,10 +1307,11 @@ def _collect_market_anomalies_via_tradingview(
 
         if not cand["is_pinned"]:
             if not _is_tech_or_deeptech_equity(sym, company_name, sector, industry, news_titles):
-                # Prefer a spare from the same side to keep the US/international balance intact
+                # Prefer a spare from the same side to keep the US/international balance intact, unless
+                # only the other side still has a clear tech stock: retrying unclear ones uses up the attempts
                 same_q = us_spares if cand["is_us"] else intl_spares
                 other_q = intl_spares if cand["is_us"] else us_spares
-                if same_q:
+                if same_q and (not other_q or same_q[0]["tier"] >= other_q[0]["tier"]):
                     queue.append((same_q.popleft(), False))
                 elif other_q:
                     queue.append((other_q.popleft(), False))

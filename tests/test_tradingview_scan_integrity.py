@@ -436,6 +436,21 @@ def test_rejected_candidate_is_replaced_from_its_own_side(market: str, rejected:
     assert (len(catalysts) - japanese, japanese) == (4, 2)
 
 
+def test_no_slot_stays_empty_while_the_other_side_has_clear_tech_stocks() -> None:
+    """Trying every unclear US stock first would use up the attempts before reaching Japan's chip makers."""
+    car = {"description": "Plain Motors", "sector": "Consumer Durables", "industry": "Motor Vehicles"}
+    yen = {"currency": "JPY", "close": 5000.0, "market_cap_basic": 9e12}
+    rows = {
+        "america": [_stock(f"US{i}X", "NASDAQ", 5.0) for i in range(3)]
+        + [_stock(f"CAR{i:02d}", "NYSE", 9.0, **car) for i in range(20)]
+        + _us_benchmarks(),
+        "japan": [_stock(str(6800 + i), "TSE", 6.0, **yen) for i in range(9)] + [_etf("1321", "TSE", 0.1)],
+    }
+    catalysts, _status = _scan(_FakeMarkets(TUESDAY_EVENING, rows), "america", "japan", max_items=12)
+    japanese = sum(c.ticker.endswith(".T") for c in catalysts)
+    assert (len(catalysts) - japanese, japanese) == (3, 9)
+
+
 def test_market_cap_bonus_is_added_to_the_base_strength() -> None:
     sizes = {"SMALLX": 1.0e9, "MIDX": 100e9, "MEGAX": 2e12}
     rows = {"america": [_stock(s, "NASDAQ", 5.0, market_cap_basic=cap) for s, cap in sizes.items()] + _us_benchmarks(0.0)}
