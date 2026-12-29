@@ -18,6 +18,7 @@ _SENSITIVE_ENV_VARS: tuple[str, ...] = (
     "BLUESKY_APP_PASSWORD",
     "REDDIT_CLIENT_SECRET",
     "X_BEARER_TOKEN",
+    "FINNHUB_API_KEY",
 )
 
 _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (

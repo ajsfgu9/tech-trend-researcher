@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -366,7 +367,8 @@ def test_dashboard_markdown_escapes_table_injection_and_blocks_javascript_urls()
         },
     }
     md = _render_dashboard_markdown(payload)
-    assert "(javascript:alert(1))" not in md
+    # No active link may target it; the escaped label below keeps the same text as plain characters
+    assert re.search(r"(?<!\\)\]\(\s*javascript:", md) is None
     assert "Evil \\| \\[Click\\]" in md
     assert "Title \\| injected \\[link\\](javascript:alert(1)) Newline" in md
 

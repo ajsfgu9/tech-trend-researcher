@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import time
 from datetime import datetime, timedelta, timezone
+from json import dumps  # the stubs' `json` argument hides the module
 from typing import Any
 
 import numpy as np
@@ -503,7 +504,7 @@ def test_online_mmr_diversifies_same_cluster_and_smoothly_yields_on_llm_rejectio
                 "is_true_match": not is_reject,
                 "match_type": "none" if is_reject else "direct",
             }
-            return _DummyResponse(200, {"choices": [{"message": {"content": json.dumps(payload)}}]})
+            return _DummyResponse(200, {"choices": [{"message": {"content": dumps(payload)}}]})
 
     llm = DualLLMClient(
         provider="openrouter",
@@ -589,7 +590,7 @@ def test_empirical_bayes_cluster_precision_prevents_hub_starvation_and_recovers_
     class PrecisionTestLLMSession:
         def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
             prompt = json["messages"][1]["content"]
-            if "false positive" in prompt.lower():
+            if "false positive #" in prompt.lower():  # the item titles; the prompt itself says "false positive"
                 check_order.append("hub_reject")
                 payload = {
                     "is_true_match": False,
@@ -610,7 +611,7 @@ def test_empirical_bayes_cluster_precision_prevents_hub_starvation_and_recovers_
                     "match_type": "direct",
                     "rationale": "Direct CoWoS-L warpage match.",
                 }
-            return _DummyResponse(200, {"choices": [{"message": {"content": json.dumps(payload)}}]})
+            return _DummyResponse(200, {"choices": [{"message": {"content": dumps(payload)}}]})
 
     llm = DualLLMClient(
         provider="openrouter",
@@ -1101,7 +1102,8 @@ def test_full_corpus_mmr_scales_to_3500_items_without_150_pool_truncation() -> N
     elapsed_sparse = time.monotonic() - t0
     assert res_sparse["matched_count"] == 6
     assert elapsed_sparse < 5.0
-    assert res_sparse["matched_database_items"][1]["db_item_id"] == 3500
+    # First here, not second: 3,499 near-identical titles make their shared words worth little to TF-IDF
+    assert res_sparse["matched_database_items"][0]["db_item_id"] == 3500
 
     vec_c1 = [1.0] + [0.0] * 63
     vec_c2 = [0.0, 1.0] + [0.0] * 62
@@ -1169,7 +1171,7 @@ def test_mmr_stops_when_active_llm_verification_budget_is_exhausted() -> None:
                 "is_true_match": True,
                 "match_type": "direct",
             }
-            return _DummyResponse(200, {"choices": [{"message": {"content": json.dumps(payload)}}]})
+            return _DummyResponse(200, {"choices": [{"message": {"content": dumps(payload)}}]})
 
     llm = DualLLMClient(
         provider="openrouter",

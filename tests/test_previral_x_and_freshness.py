@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from json import dumps  # the stubs' `json` argument hides the module
 from typing import Any
 
 import numpy as np
@@ -992,7 +993,7 @@ def test_evaluated_rejected_items_not_resubmitted_until_convergence_increases(tm
                     }
                 ]
             }
-            return _DummyResponse(200, {"choices": [{"message": {"content": json.dumps(payload)}}]})
+            return _DummyResponse(200, {"choices": [{"message": {"content": dumps(payload)}}]})
 
     llm = DualLLMClient(
         provider="openrouter",
@@ -1188,7 +1189,7 @@ def test_no_daily_pacing_inflation_merit_only_qualification(tmp_path) -> None:
                     },
                 ]
             }
-            return _DummyResponse(200, {"choices": [{"message": {"content": json.dumps(payload)}}]})
+            return _DummyResponse(200, {"choices": [{"message": {"content": dumps(payload)}}]})
 
     llm = DualLLMClient(
         provider="openrouter",
