@@ -3,31 +3,29 @@
 Zero extra pip dependencies (pure `requests` + stdlib — safe for 1 vCPU / 1 GB VPS):
 1. Multi-Region TradingView Public Scanner (`america`, `taiwan`, `japan`, `korea`,
    `netherlands`, `germany`, `hongkong`, plus optional `uk`, `france`, `switzerland`):
+   - Scans each region strictly during its own local Mon-Fri open market hours (plus a
+     configurable post-close grace window so closing-bell shocks are never missed on
+     30-minute daemon intervals), eliminating unnecessary calls to closed exchanges.
    - Converts local-currency `market_cap_basic` and daily dollar volume (`close * volume`)
      to USD so institutional floors (`>= $1B` market cap, `>= $5M` daily volume) are exact
      apples-to-apples across exchanges without dropping low-nominal Asian bellwethers
      (e.g., UMC, SMIC, Lenovo, SoftBank Corp).
-   - Evaluates freshness independently per region (Yahoo `/quote/{probe}/` with immediate
-     403/429 short-circuiting, optional Finnhub `/api/v1/quote` fallback for US, and
-     local-timezone weekend guards) so Asian and European trading sessions fire normally
-     even when US markets are closed. Each row's own TradingView session time then rules
-     out holidays and halted stocks.
+   - Verifies live session freshness (Yahoo `/quote/{probe}/` with immediate 403/429
+     short-circuiting, optional Finnhub `/api/v1/quote` fallback for US, and TradingView
+     benchmark/row `time` local-date holiday checks) so weekday holidays and halted stocks
+     never re-alert on stale sessions.
    - Benchmarks US stocks against `SMH`/`QQQ` and non-US stocks against same-day regional
      ETFs (`TWSE:0050`, `TSE:1321`, `KRX:069500`, `EURONEXT:TDT`, `XETR:EXS1`, `HKEX:3033`).
      Mega-weight index constituents (`2330.TW`, `ASML.AS`, `000660.KS`, `005930.KS`, `0700.HK`,
-     `9988.HK`) use the US session that opened in the 24 hours before theirs, or else the
-     regional ETF with self-concentration damping. A region without a benchmark is skipped and
-     reported, because a market-wide rally would otherwise look like a shock in every stock.
-   - Deduplicates dual-listed ADRs / home shares (`TSM`/`2330.TW`, `ASML`/`ASML.AS`,
-     `BABA`/`9988.HK`) and dual-class US shares (`GOOG`/`GOOGL`), both within a scan and
-     across cycles through a shared alert ID, and applies balanced US + International slot
-     selection and Step 6 news budget reservation with a log-scaled institutional market-cap
-     conviction lift so US stocks stay well-valued while major international shocks are never
-     crowded out or starved of headlines.
+     `9988.HK`) use the US session that opened in the 24 hours before theirs when available,
+     or else the regional ETF with self-concentration damping. A region without a benchmark
+     is skipped and reported.
+   - Dynamically deduplicates overlapping multi-market or dual-class listings by normalized
+     company name (zero hardcoded ticker-pair deduplication tables), keeping the listing with
+     higher USD trading volume and dropping the lower-volume duplicate.
 2. Finnhub Official REST Fallback (`FINNHUB_API_KEY`, sent via `X-Finnhub-Token` header):
    - Step 6 News Fallback (`GET /api/v1/company-news`): triggers automatically whenever
-     Yahoo `/quote/{sym}/` returns 0 fresh headlines or hits HTTP `403`/`429`, mapping
-     dual-listed non-US symbols to their US ADR ticker when available and strictly
+     Yahoo `/quote/{sym}/` returns 0 fresh headlines or hits HTTP `403`/`429`, strictly
      enforcing the 72h freshness window.
    - Step 3 US Freshness Fallback (`GET /api/v1/quote?symbol=QQQ`): supplies exact US
      last-trade timestamp if Yahoo `/quote/QQQ/` is unavailable.
@@ -38,14 +36,22 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
+
 import requests
 
 from src.market_taxonomy import (
+    _AMBIGUOUS_SINGLE_WORD_ALIASES,
+    _CORP_SUFFIX_RE,
     _SEMI_BENCHMARK_KNOWN_TICKERS,
     _SEMI_HARDWARE_INDUSTRIES,
     _derive_dynamic_company_aliases,
@@ -107,6 +113,9 @@ _BENCHMARK_COLUMNS: list[str] = _TRADINGVIEW_SCAN_COLUMNS + ["time[1]", "change[
 _FINNHUB_COMPANY_NEWS_URL = "https://finnhub.io/api/v1/company-news"
 _FINNHUB_QUOTE_URL = "https://finnhub.io/api/v1/quote"
 
+# Default post-close grace window (minutes) so 30-min daemon runs never miss closing-bell shocks
+_DEFAULT_POST_CLOSE_GRACE_MINUTES = 45
+
 # Approximate units of local currency per 1 USD for apples-to-apples institutional filtering
 _FX_PER_USD: dict[str, float] = {
     "USD": 1.0,
@@ -122,67 +131,19 @@ _FX_PER_USD: dict[str, float] = {
     "CAD": 1.40,
 }
 
-# Companies listed both at home and in the US: home symbol -> US ticker. De-duplication, alert IDs
-# and Finnhub lookups all read this table, so a new pair only has to be added here. Matched by name
-# against live TradingView listings in December 2026 (tech names above ~$1B).
-_HOME_TO_US_LISTING: dict[str, str] = {
-    # Taiwan
+# Finnhub free-tier company-news API only indexes US ticker symbols (used strictly for Step 6
+# news fallback — never for deduplication or alert IDs).
+_NON_US_TO_FINNHUB_US_ADR: dict[str, str] = {
     "2330.TW": "TSM",
     "2303.TW": "UMC",
     "3711.TW": "ASX",
-    "8150.TW": "IMOS",
-    # Japan
-    "6758.T": "SONY",
-    "7203.T": "TM",
-    "7267.T": "HMC",
-    # Korea
-    "000660.KS": "SKHY",
-    "015760.KS": "KEP",
-    "034220.KS": "LPL",
-    # Hong Kong
-    "0700.HK": "TCEHY",
-    "0800.HK": "WRD",
-    "1698.HK": "TME",
-    "2015.HK": "LI",
-    "2026.HK": "PONY",
-    "2391.HK": "TUYA",
-    "2518.HK": "ATHM",
-    "3896.HK": "KC",
-    "9618.HK": "JD",
-    "9626.HK": "BILI",
-    "9688.HK": "ZLAB",
-    "9698.HK": "GDS",
-    "9866.HK": "NIO",
-    "9868.HK": "XPEV",
-    "9888.HK": "BIDU",
-    "9898.HK": "WB",
-    "9988.HK": "BABA",
-    "9999.HK": "NTES",
-    # Europe
-    "ALC.SW": "ALC",
     "ASML.AS": "ASML",
-    "AZN.L": "AZN",
-    "LKFT.AS": "LKFT",
-    "LOGN.SW": "LOGI",
-    "NG.L": "NGG",
-    "SAP.DE": "SAP",
-    "SN.L": "SNN",
-    "STLAP.PA": "STLA",
+    "9988.HK": "BABA",
+    "9888.HK": "BIDU",
+    "9618.HK": "JD",
+    "6758.T": "SONY",
     "STMPA.PA": "STM",
-}
-
-# Dual-class US share pairs collapsed to one canonical company key (preventing 2 slots & 2 alerts)
-_DUAL_CLASS_US_CANONICAL: dict[str, str] = {
-    "GOOGL": "GOOG",
-    "FOXA": "FOX",
-    "NWSA": "NWS",
-    "ZG": "Z",
-}
-
-# Tencent's US line trades over the counter, so it is not used for Finnhub lookups
-_OTC_US_TICKERS = frozenset({"TCEHY"})
-_NON_US_TO_FINNHUB_US_ADR: dict[str, str] = {
-    home: us for home, us in _HOME_TO_US_LISTING.items() if us not in _OTC_US_TICKERS
+    "AZN.L": "AZN",
 }
 
 # Mega-weight home-index constituents (15%-55% of their local ETF) whose own shock moves
@@ -196,6 +157,56 @@ _MEGA_LOCAL_INDEX_CONSTITUENTS = frozenset(
         "0700.HK",
         "9988.HK",
     }
+)
+
+# Corporate legal / share-class / ADR / industry / geographic words ignored as standalone
+# company-name brand words during dynamic volume-based deduplication so unrelated companies
+# (e.g. Applied Materials vs Applied Optoelectronics, Amazon.com vs JD.com, Taiwan Semiconductor
+# vs BE Semiconductor) never falsely collide.
+_DEDUP_LEGAL_TAIL_RE = re.compile(
+    r"(?:\s*[-–—]\s*(?:new\s+york\s+registry\s+shares?|ny\s+registry\s+shares?|"
+    r"american\s+depositary\s+shares?|sponsored\s+adr|adr|ads|class\s+[a-z0-9]+|series\s+[a-z0-9]+)"
+    r"|\s*\((?:class\s+[a-z0-9]+|series\s+[a-z0-9]+|adr|ads|sponsored|ordinary|common|pref(?:erred)?)\))+$",
+    re.IGNORECASE,
+)
+_DEDUP_GENERIC_COMPANY_WORDS: frozenset[str] = (
+    (_AMBIGUOUS_SINGLE_WORD_ALIASES - {"arm", "meta"})
+    | frozenset(
+        {
+            # Corporate / legal / listing / domain noise
+            "inc", "incorporated", "corp", "corporation", "ltd", "limited", "plc",
+            "company", "holding", "holdings", "group", "international", "enterprise",
+            "enterprises", "industry", "industries", "class", "series", "common",
+            "ordinary", "share", "shares", "stock", "depositary", "registry",
+            "sponsored", "adr", "ads", "new", "york", "pref", "preferred", "trust",
+            "fund", "reit", "realty", "partners", "capital", "ventures", "management",
+            "financial", "bank", "banking", "insurance", "com", "net", "org",
+            # Industry / sector words shared by unrelated companies
+            "manufacturing", "industrial", "software", "hardware", "computer",
+            "computers", "solutions", "services", "products", "components",
+            "equipment", "machinery", "motors", "motor", "auto", "automotive",
+            "vehicles", "aerospace", "defense", "aviation", "medical", "health",
+            "healthcare", "pharma", "pharmaceutical", "pharmaceuticals", "biotech",
+            "biotechnology", "diagnostics", "surgical", "chemical", "chemicals",
+            "telecom", "telecommunications", "wireless", "mobile", "internet",
+            "media", "entertainment", "retail", "store", "stores", "semi", "chip",
+            "chips", "wafer", "foundry", "works", "lab", "microelectronics",
+            "optoelectronics", "precision", "automation", "robotics", "robot",
+            "solar", "wind", "nuclear", "electrical", "utilities", "utility",
+            "gas", "oil", "mining", "metals", "steel", "shipping", "logistics",
+            "airlines", "design", "center", "platforms",
+            # Common English / geographic qualifiers
+            "the", "and", "for", "from", "with", "taiwan", "china", "chinese",
+            "japan", "japanese", "tokyo", "korea", "korean", "hong", "kong",
+            "asia", "asian", "europe", "european", "german", "germany", "dutch",
+            "netherlands", "swiss", "switzerland", "british", "london", "french",
+            "france", "taipei", "seoul", "shanghai", "shenzhen", "beijing",
+            "singapore", "india", "indian", "canada", "canadian", "australia",
+            "australian", "nordic", "central", "continental", "world", "worldwide",
+            "inter", "multi", "poly", "hyper", "ultra", "mega", "macro", "mini",
+            "pro", "plus", "max",
+        }
+    )
 )
 
 
@@ -213,6 +224,9 @@ class _TradingViewRegion:
     exchange_to_yahoo_suffix: tuple[tuple[str, str], ...]
     utc_offset_hours: int
     session_hours: float  # open to close; TradingView only says when a session opened
+    timezone_name: str = ""
+    open_hour: int = 9
+    open_minute: int = 0
     is_us: bool = False
     hk_pad_digits: int = 0
     security_types: tuple[str, ...] = ("stock",)
@@ -235,6 +249,9 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         exchange_to_yahoo_suffix=(("NASDAQ", ""), ("NYSE", ""), ("AMEX", "")),
         utc_offset_hours=-5,
         session_hours=6.5,
+        timezone_name="America/New_York",
+        open_hour=9,
+        open_minute=30,
         is_us=True,
         # ADRs such as TSM, ASML and ARM are typed `dr`, and often flagged as non-primary
         security_types=("stock", "dr"),
@@ -253,6 +270,9 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         exchange_to_yahoo_suffix=(("TWSE", ".TW"), ("TPEX", ".TWO")),
         utc_offset_hours=8,
         session_hours=4.5,
+        timezone_name="Asia/Taipei",
+        open_hour=9,
+        open_minute=0,
     ),
     "japan": _TradingViewRegion(
         slug="japan",
@@ -267,6 +287,9 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         exchange_to_yahoo_suffix=(("TSE", ".T"),),
         utc_offset_hours=9,
         session_hours=6.5,
+        timezone_name="Asia/Tokyo",
+        open_hour=9,
+        open_minute=0,
     ),
     "korea": _TradingViewRegion(
         slug="korea",
@@ -281,6 +304,9 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         exchange_to_yahoo_suffix=(("KRX", ".KS"), ("KOSDAQ", ".KQ")),
         utc_offset_hours=9,
         session_hours=6.5,
+        timezone_name="Asia/Seoul",
+        open_hour=9,
+        open_minute=0,
         extra_columns=("indexes",),  # see `_is_kosdaq_listing`
     ),
     "netherlands": _TradingViewRegion(
@@ -296,6 +322,9 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         exchange_to_yahoo_suffix=(("EURONEXT", ".AS"),),
         utc_offset_hours=1,
         session_hours=8.5,
+        timezone_name="Europe/Amsterdam",
+        open_hour=9,
+        open_minute=0,
     ),
     "germany": _TradingViewRegion(
         slug="germany",
@@ -310,6 +339,9 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         exchange_to_yahoo_suffix=(("XETR", ".DE"),),
         utc_offset_hours=1,
         session_hours=8.5,
+        timezone_name="Europe/Berlin",
+        open_hour=9,
+        open_minute=0,
     ),
     "hongkong": _TradingViewRegion(
         slug="hongkong",
@@ -324,6 +356,9 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         exchange_to_yahoo_suffix=(("HKEX", ".HK"),),
         utc_offset_hours=8,
         session_hours=6.5,
+        timezone_name="Asia/Hong_Kong",
+        open_hour=9,
+        open_minute=30,
         hk_pad_digits=4,
         # Alibaba, BYD, Baidu and JD are not `is_primary` here; HKD drops only the yuan counters
         home_listing_filter=("currency", "HKD"),
@@ -341,6 +376,9 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         exchange_to_yahoo_suffix=(("LSE", ".L"),),
         utc_offset_hours=0,
         session_hours=8.5,
+        timezone_name="Europe/London",
+        open_hour=8,
+        open_minute=0,
     ),
     "france": _TradingViewRegion(
         slug="france",
@@ -355,6 +393,9 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         exchange_to_yahoo_suffix=(("EURONEXT", ".PA"),),
         utc_offset_hours=1,
         session_hours=8.5,
+        timezone_name="Europe/Paris",
+        open_hour=9,
+        open_minute=0,
     ),
     "switzerland": _TradingViewRegion(
         slug="switzerland",
@@ -369,6 +410,9 @@ _TRADINGVIEW_REGION_REGISTRY: dict[str, _TradingViewRegion] = {
         exchange_to_yahoo_suffix=(("SIX", ".SW"),),
         utc_offset_hours=1,
         session_hours=8.5,
+        timezone_name="Europe/Zurich",
+        open_hour=9,
+        open_minute=0,
     ),
 }
 
@@ -420,6 +464,46 @@ def resolve_tradingview_regions(
     if not resolved:
         resolved.append(_TRADINGVIEW_REGION_REGISTRY["america"])
     return resolved
+
+
+def _region_local_now(region: _TradingViewRegion, now_utc: datetime) -> datetime:
+    """Convert `now_utc` to the exchange's local wall-clock time (DST-aware with offset fallback)."""
+    if ZoneInfo is not None and region.timezone_name:
+        try:
+            return now_utc.astimezone(ZoneInfo(region.timezone_name))
+        except Exception:
+            pass
+    return now_utc + timedelta(hours=int(region.utc_offset_hours))
+
+
+def _resolve_post_close_grace_minutes() -> int:
+    raw = os.getenv("MARKET_POST_CLOSE_GRACE_MINUTES")
+    if raw is None or not raw.strip():
+        return _DEFAULT_POST_CLOSE_GRACE_MINUTES
+    try:
+        return max(0, min(180, int(raw.strip())))
+    except ValueError:
+        return _DEFAULT_POST_CLOSE_GRACE_MINUTES
+
+
+def _is_region_market_open(
+    region: _TradingViewRegion,
+    now_utc: datetime,
+    post_close_grace_minutes: int | None = None,
+) -> bool:
+    """Return True when `now_utc` falls inside the region's Mon-Fri trading hours (+ post-close grace)."""
+    local_dt = _region_local_now(region, now_utc)
+    if local_dt.weekday() >= 5:
+        return False
+    grace = (
+        _resolve_post_close_grace_minutes()
+        if post_close_grace_minutes is None
+        else max(0, int(post_close_grace_minutes))
+    )
+    now_minutes = local_dt.hour * 60 + local_dt.minute
+    open_minutes = region.open_hour * 60 + region.open_minute
+    close_minutes = open_minutes + int(round(region.session_hours * 60)) + grace
+    return open_minutes <= now_minutes <= close_minutes
 
 
 def _resolve_finnhub_api_key(explicit_key: str | None = None) -> str:
@@ -572,7 +656,7 @@ def _fetch_finnhub_last_trade_utc(
 
 def _is_obvious_region_weekend_stale(region: _TradingViewRegion, now_utc: datetime) -> bool:
     """Local-timezone weekend guard when quote freshness HTML is unavailable."""
-    local_dt = now_utc + timedelta(hours=int(region.utc_offset_hours))
+    local_dt = _region_local_now(region, now_utc)
     wd = local_dt.weekday()
     if wd == 6 and local_dt.hour >= 4:
         return True
@@ -716,42 +800,74 @@ def _summarize_errors(errors: list[str]) -> str:
     return "; ".join(unique[:2]) + more
 
 
-def _company_key(sym: str) -> str:
-    """One key per company: dual-listed home symbols share their US ticker; dual-class US shares collapse."""
-    mapped = _HOME_TO_US_LISTING.get(sym, sym)
-    return _DUAL_CLASS_US_CANONICAL.get(mapped, mapped)
-
-
-def _deduplicate_dual_listed_candidates(
-    scored_candidates: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Collapse dual-listed ADR / home-exchange and dual-class US duplicates (`TSM`/`2330.TW`, `GOOG`/`GOOGL`)."""
-    best_by_entity: dict[str, dict[str, Any]] = {}
-
-    for cand in scored_candidates:
-        canon = _company_key(cand["sym"])
-        prev = best_by_entity.get(canon)
-        if prev is None:
-            best_by_entity[canon] = cand
-            continue
-        cand_is_us = bool(cand.get("is_us"))
-        prev_is_us = bool(prev.get("is_us"))
-        strength_diff = float(cand["strength"]) - float(prev["strength"])
-        if abs(strength_diff) <= 3.0 and cand_is_us != prev_is_us:
-            if cand_is_us:
-                best_by_entity[canon] = cand
-        elif (cand["tier"], cand["strength"], cand["driver_move"]) > (
-            prev["tier"],
-            prev["strength"],
-            prev["driver_move"],
-        ):
-            best_by_entity[canon] = cand
-
-    return list(best_by_entity.values())
-
-
 def _merit_key(cand: dict[str, Any]) -> tuple[Any, ...]:
     return cand["tier"], cand["strength"], cand["driver_move"]
+
+
+def _extract_company_name_signature(company_name: str, fallback_sym: str = "") -> tuple[str, set[str]]:
+    """Extract `(normalized_core_name, distinctive_brand_words)` from a company's display name.
+
+    Strips legal/share-class/ADR suffixes and excludes generic industry/geographic stopwords from
+    single-word brand matching so overlapping listings of the same company (e.g. `ASML Holding N.V.`
+    vs `ASML Holding N.V. - NY Registry Shares`, `Alphabet Inc.` vs `Alphabet Inc. Class A`,
+    `Taiwan Semiconductor Manufacturing Co., Ltd.` vs `Taiwan Semiconductor Manufacturing Company`)
+    collapse cleanly without falsely colliding unrelated firms (`Applied Materials` vs
+    `Applied Optoelectronics`, `Amazon.com` vs `JD.com`, `Taiwan Semiconductor` vs `BE Semiconductor`).
+    """
+    raw = " ".join(str(company_name or "").split()).strip()
+    if not raw:
+        clean_sym = str(fallback_sym or "").strip().lower()
+        return clean_sym, set()
+
+    cleaned = raw
+    for _ in range(4):
+        updated = _DEDUP_LEGAL_TAIL_RE.sub("", cleaned).strip(" ,.-/")
+        updated = _CORP_SUFFIX_RE.sub("", updated).strip(" ,.-/")
+        if not updated or updated == cleaned:
+            break
+        cleaned = updated
+
+    tokens = re.findall(r"[a-z0-9]+", cleaned.lower())
+    core_name = " ".join(tokens)
+    brand_words = {
+        tok
+        for tok in tokens
+        if len(tok) >= 3 and tok[0].isalpha() and tok not in _DEDUP_GENERIC_COMPANY_WORDS
+    }
+    return core_name, brand_words
+
+
+def _deduplicate_by_company_name(
+    scored_candidates: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Dynamically collapse overlapping multi-market or dual-class listings by company name.
+
+    Evaluates candidates in descending order of USD trading volume (`dollar_vol_usd`, tie-breaking
+    by merit). Whenever a candidate shares a distinctive company-name word (or exact stripped core
+    company name) with a higher-volume listing, the lower-volume listing is dropped.
+    """
+    ordered = sorted(
+        scored_candidates,
+        key=lambda c: (float(c.get("dollar_vol_usd") or 0.0), _merit_key(c)),
+        reverse=True,
+    )
+    kept: list[dict[str, Any]] = []
+    seen_brand_words: set[str] = set()
+    seen_core_names: set[str] = set()
+
+    for cand in ordered:
+        core_name, brand_words = _extract_company_name_signature(
+            str(cand.get("company_name") or ""),
+            fallback_sym=str(cand.get("sym") or ""),
+        )
+        if (brand_words and (brand_words & seen_brand_words)) or (core_name and core_name in seen_core_names):
+            continue
+        kept.append(cand)
+        seen_brand_words.update(brand_words)
+        if core_name:
+            seen_core_names.add(core_name)
+
+    return kept
 
 
 def _select_balanced_global_candidates(
@@ -846,6 +962,7 @@ def _collect_market_anomalies_via_tradingview(
     broad_sym = eff_broad_bench or "QQQ"
     semi_sym = eff_semi_bench or "SMH"
     fh_key = _resolve_finnhub_api_key(finnhub_api_key)
+    grace_minutes = _resolve_post_close_grace_minutes()
 
     active_region_configs = resolve_tradingview_regions(regions=regions)
 
@@ -869,20 +986,33 @@ def _collect_market_anomalies_via_tradingview(
             active_region_configs.append(_TRADINGVIEW_REGION_REGISTRY[extra_slug])
             configured_slugs.add(extra_slug)
 
-    # Prune regions we do not need to probe (avoids wasted Yahoo probes in watchlist mode)
-    probe_regions = [
+    # Gate strictly by each region's own open market hours (+ post-close grace window) so closed
+    # markets consume 0 Yahoo probes and 0 TradingView scans.
+    needed_regions = [
         r for r in active_region_configs
-        if r.is_us or r.slug in discovery_slugs or r.slug in pinned_by_region
+        if r.slug in discovery_slugs or r.slug in pinned_by_region
     ]
+    open_regions = [
+        r for r in needed_regions
+        if _is_region_market_open(r, now_utc, post_close_grace_minutes=grace_minutes)
+    ]
+    if not open_regions:
+        return [], [], CollectorStatus(
+            "market_anomaly",
+            True,
+            "ok",
+            0,
+            "discovered=0, market_closed_stale_benchmark, mode=tradingview",
+        )
 
-    # 1. Per-region freshness & holiday/weekend check with immediate Yahoo 403/429 short-circuit
+    # 1. Per-region live-session & holiday verification (only for currently open regions)
     fresh_regions: list[tuple[_TradingViewRegion, datetime | None, float]] = []
     oldest_fresh_trade = now_utc - timedelta(hours=float(max_bar_age_hours))
     any_stale_confirmed = False
     us_is_fresh = False
     html_rate_limited = False
 
-    for reg in probe_regions:
+    for reg in open_regions:
         probe_sym = broad_sym if reg.is_us else reg.freshness_probe_sym
         last_trade_dt: datetime | None = None
         probe_status: int | None = None
@@ -898,23 +1028,21 @@ def _collect_market_anomalies_via_tradingview(
 
         if last_trade_dt is not None:
             age_h = max(0.0, (now_utc - last_trade_dt).total_seconds() / 3600.0)
-            if age_h > float(max_bar_age_hours):
+            # Inside open market hours, a last-trade timestamp from a prior local date means today is a holiday.
+            if age_h > float(max_bar_age_hours) or (
+                _region_local_now(reg, last_trade_dt).date() != _region_local_now(reg, now_utc).date()
+            ):
                 any_stale_confirmed = True
                 continue
             fresh_regions.append((reg, last_trade_dt, age_h))
             if reg.is_us:
                 us_is_fresh = True
         else:
-            if not reg.is_us and probe_status == 404:
-                continue
-            if _is_obvious_region_weekend_stale(reg, now_utc):
-                any_stale_confirmed = True
-                continue
             fresh_regions.append((reg, None, 1.0))
             if reg.is_us:
                 us_is_fresh = True
 
-    # 2. Fetch US QQQ & SMH benchmarks when US is fresh
+    # 2. Fetch US QQQ & SMH benchmarks when US is open & fresh
     us_bench: dict[str, list[tuple[datetime | None, float]]] = {}
     regional_bench_map: dict[str, tuple[str, list[tuple[datetime | None, float]]]] = {}
     errors: list[str] = []
@@ -954,8 +1082,7 @@ def _collect_market_anomalies_via_tradingview(
         if not us_bench:
             errors.append(f"america: {b_err or f'no data for {broad_sym}/{semi_sym}'}")
 
-    # 3. Scan each fresh region for gainers, losers, regional benchmark, and pinned symbols
-    fresh_regions = [f for f in fresh_regions if f[0].slug in discovery_slugs or f[0].slug in pinned_by_region]
+    # 3. Scan each open, fresh region for gainers, losers, regional benchmark, and pinned symbols
     rows_by_sym: dict[str, tuple[dict[str, Any], bool, _TradingViewRegion, datetime | None, float]] = {}
     scanned_region_slugs: list[str] = []
 
@@ -982,7 +1109,10 @@ def _collect_market_anomalies_via_tradingview(
         if not home_bench:
             continue  # without a benchmark, a market-wide rally looks like a shock in every stock
         bench_open = home_bench[0][0]
-        if bench_open is not None and _session_last_trade(bench_open, reg, now_utc) < oldest_fresh_trade:
+        if bench_open is not None and (
+            _session_last_trade(bench_open, reg, now_utc) < oldest_fresh_trade
+            or _region_local_now(reg, bench_open).date() != _region_local_now(reg, now_utc).date()
+        ):
             any_stale_confirmed = True
             continue
 
@@ -1222,6 +1352,7 @@ def _collect_market_anomalies_via_tradingview(
                 "sector": sector,
                 "industry": industry,
                 "mcap": mcap_usd,
+                "dollar_vol_usd": dollar_vol_usd,
                 "pct_change": pct_change,
                 "bench_sym": bench_sym,
                 "excess_pct": excess_pct,
@@ -1234,7 +1365,7 @@ def _collect_market_anomalies_via_tradingview(
             }
         )
 
-    deduped_candidates = _deduplicate_dual_listed_candidates(scored_candidates)
+    deduped_candidates = _deduplicate_by_company_name(scored_candidates)
     # Balance exactly the `max_items` slots that will be shown, and keep separate US/intl spares
     # so a rejected candidate can be replaced from its own side.
     primary_list = _select_balanced_global_candidates(deduped_candidates, max_items=max_items)
@@ -1379,7 +1510,7 @@ def _collect_market_anomalies_via_tradingview(
 
         eng_score = round(20.0 + cand["driver_move"] * 8.0 + abs(return_z) * 12.0, 2)
         eng_shares = round(max(0.0, rel_vol - 1.0) * 20.0, 2)
-        cat_id = _make_catalyst_id("market_anomaly", f"{_company_key(sym)}:{day_tag}")
+        cat_id = _make_catalyst_id("market_anomaly", f"{sym}:{day_tag}")
 
         extra_tags = [cand["region"]] if not cand["is_us"] else []
         catalysts.append(

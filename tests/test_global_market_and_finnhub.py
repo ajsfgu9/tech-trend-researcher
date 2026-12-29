@@ -7,13 +7,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from src.market_catalysts import (
-    _company_key,
-    _deduplicate_dual_listed_candidates,
+    _TRADINGVIEW_REGION_REGISTRY,
+    _deduplicate_by_company_name,
     _derive_dynamic_company_aliases,
     _enrich_ticker_via_finnhub_news,
+    _is_region_market_open,
     _normalize_tv_symbol_to_yahoo,
     _select_balanced_global_candidates,
-    _TRADINGVIEW_REGION_REGISTRY,
     collect_market_ticker_anomalies,
 )
 from src.security_utils import redact_secrets
@@ -117,14 +117,17 @@ def test_always_starts_from_tradingview_with_zero_yahoo_market_data_calls(monkey
 
 
 def test_global_tradingview_scans_asia_and_europe_when_us_is_closed_and_normalizes_fx() -> None:
-    """When US markets are closed (QQQ stale >36h) while Taiwan & Japan are actively trading:
-    1) US TradingView scan is skipped cleanly (no stale US alerts).
+    """During Asia open hours (Mon 05:00 UTC) when US markets are closed by market-hour schedule:
+    1) US receives ZERO Yahoo probes and ZERO TradingView scans.
     2) Taiwan (`2330.TW` TSMC) & Japan (`6857.T` Advantest) fire with exact USD market-cap
        conversion (`$850B`, `$58B`), local penny-stock floors, and microcap rejection (`<$1B USD`).
     3) HKEX numeric tickers zero-pad cleanly (`981` -> `0981.HK`)."""
-    now = datetime(2026, 12, 28, 6, 0, 0, tzinfo=timezone.utc)
-    stale_us_close = int((now - timedelta(hours=60)).timestamp())
+    now = datetime(2026, 12, 28, 5, 0, 0, tzinfo=timezone.utc)
     fresh_asia_trade = int((now - timedelta(minutes=15)).timestamp())
+
+    assert _is_region_market_open(_TRADINGVIEW_REGION_REGISTRY["taiwan"], now) is True
+    assert _is_region_market_open(_TRADINGVIEW_REGION_REGISTRY["japan"], now) is True
+    assert _is_region_market_open(_TRADINGVIEW_REGION_REGISTRY["america"], now) is False
 
     assert _normalize_tv_symbol_to_yahoo("981", "HKEX", _TRADINGVIEW_REGION_REGISTRY["hongkong"]) == "0981.HK"
     assert _normalize_tv_symbol_to_yahoo("2330", "TWSE", _TRADINGVIEW_REGION_REGISTRY["taiwan"]) == "2330.TW"
@@ -142,7 +145,7 @@ def test_global_tradingview_scans_asia_and_europe_when_us_is_closed_and_normaliz
             allow_redirects: bool = True,
         ) -> _DummyResponse:
             if "/quote/QQQ/" in url:
-                return _DummyResponse(200, text=_quote_time_html("QQQ", stale_us_close), url=url)
+                raise AssertionError("Must NOT probe QQQ when US market is closed!")
             if "/quote/2330.TW/" in url:
                 return _DummyResponse(200, text=_quote_time_html("2330.TW", fresh_asia_trade), url=url)
             if "/quote/8035.T/" in url:
@@ -153,7 +156,7 @@ def test_global_tradingview_scans_asia_and_europe_when_us_is_closed_and_normaliz
             tv_urls_called.append(url)
             body = json or {}
             if "america/scan" in url:
-                raise AssertionError("Must NOT scan US TradingView when QQQ is >36h stale!")
+                raise AssertionError("Must NOT scan US TradingView when US market is closed!")
 
             if "taiwan/scan" in url:
                 if "symbols" in body:
@@ -217,38 +220,45 @@ def test_global_tradingview_scans_asia_and_europe_when_us_is_closed_and_normaliz
     assert "vs N225" in adv_cat.label
 
 
-def test_balanced_global_allocation_dual_class_us_dedup_and_adr_aliases() -> None:
-    """1) Dual-listed ADRs (`TSM`/`2330.TW`) and dual-class US shares (`GOOG`/`GOOGL`) collapse to 1 item.
-    2) US ADRs winning dedup (`SKHY`, `BABA`, `UMC`, `ASX`) preserve curated product codenames.
-    3) Balanced slot allocation reserves ~67% US and ~33% international."""
-    assert _company_key("GOOGL") == _company_key("GOOG") == "GOOG"
-    assert _company_key("2330.TW") == _company_key("TSM") == "TSM"
-
+def test_dynamic_company_name_volume_dedup_balanced_allocation_and_adr_aliases() -> None:
+    """1) Dynamic company-name deduplication drops the lower USD trading volume listing with ZERO
+       hardcoded ticker maps (`TSM`/`2330.TW`, `ASML`/`ASML.AS`, `GOOG`/`GOOGL`).
+    2) Unrelated companies sharing generic/industry words (`Applied Materials` vs
+       `Applied Optoelectronics`, `Amazon.com` vs `JD.com`, `Taiwan Semiconductor` vs
+       `BE Semiconductor`) are NEVER falsely collapsed.
+    3) Curated ADR aliases (`SKHY`, `BABA`) stay intact, and balanced slot allocation reserves
+       ~67% US and ~33% international."""
     _, skhy_aliases, _ = _derive_dynamic_company_aliases("SKHY", "SK Hynix Inc.", "Semiconductors")
     _, baba_aliases, _ = _derive_dynamic_company_aliases("BABA", "Alibaba Group Holding", "Internet Software/Services")
     assert "hbm4" in skhy_aliases and "sk hynix" in skhy_aliases
     assert "qwen" in baba_aliases and "alicloud" in baba_aliases
 
-    dual = [
-        {"sym": "2330.TW", "is_us": False, "region": "taiwan", "tier": 2, "strength": 85.0, "driver_move": 7.0},
-        {"sym": "TSM", "is_us": True, "region": "america", "tier": 2, "strength": 84.0, "driver_move": 6.8},
-        {"sym": "ASML.AS", "is_us": False, "region": "netherlands", "tier": 2, "strength": 91.0, "driver_move": 11.0},
-        {"sym": "ASML", "is_us": True, "region": "america", "tier": 2, "strength": 82.0, "driver_move": 6.0},
-        {"sym": "GOOG", "is_us": True, "region": "america", "tier": 2, "strength": 88.0, "driver_move": 7.5},
-        {"sym": "GOOGL", "is_us": True, "region": "america", "tier": 2, "strength": 87.0, "driver_move": 7.2},
+    pool = [
+        {"sym": "2330.TW", "company_name": "Taiwan Semiconductor Manufacturing Co., Ltd.", "dollar_vol_usd": 1.6e9, "is_us": False, "region": "taiwan", "tier": 2, "strength": 85.0, "driver_move": 7.0},
+        {"sym": "TSM", "company_name": "Taiwan Semiconductor Manufacturing Company Ltd.", "dollar_vol_usd": 2.9e9, "is_us": True, "region": "america", "tier": 2, "strength": 84.0, "driver_move": 6.8},
+        {"sym": "ASML.AS", "company_name": "ASML Holding N.V.", "dollar_vol_usd": 950e6, "is_us": False, "region": "netherlands", "tier": 2, "strength": 91.0, "driver_move": 11.0},
+        {"sym": "ASML", "company_name": "ASML Holding N.V. - NY Registry Shares", "dollar_vol_usd": 420e6, "is_us": True, "region": "america", "tier": 2, "strength": 82.0, "driver_move": 6.0},
+        {"sym": "GOOG", "company_name": "Alphabet Inc.", "dollar_vol_usd": 2.1e9, "is_us": True, "region": "america", "tier": 2, "strength": 88.0, "driver_move": 7.5},
+        {"sym": "GOOGL", "company_name": "Alphabet Inc. Class A", "dollar_vol_usd": 3.4e9, "is_us": True, "region": "america", "tier": 2, "strength": 87.0, "driver_move": 7.2},
+        # Unrelated firms sharing generic words must all survive
+        {"sym": "AMAT", "company_name": "Applied Materials, Inc.", "dollar_vol_usd": 1.2e9, "is_us": True, "region": "america", "tier": 2, "strength": 80.0, "driver_move": 6.0},
+        {"sym": "AAOI", "company_name": "Applied Optoelectronics, Inc.", "dollar_vol_usd": 80e6, "is_us": True, "region": "america", "tier": 2, "strength": 79.0, "driver_move": 5.8},
+        {"sym": "AMZN", "company_name": "Amazon.com, Inc.", "dollar_vol_usd": 4.5e9, "is_us": True, "region": "america", "tier": 2, "strength": 86.0, "driver_move": 6.5},
+        {"sym": "JD", "company_name": "JD.com, Inc.", "dollar_vol_usd": 600e6, "is_us": True, "region": "america", "tier": 2, "strength": 78.0, "driver_move": 5.5},
+        {"sym": "BESI.AS", "company_name": "BE Semiconductor Industries N.V.", "dollar_vol_usd": 120e6, "is_us": False, "region": "netherlands", "tier": 2, "strength": 81.0, "driver_move": 6.2},
     ]
-    deduped = _deduplicate_dual_listed_candidates(dual)
-    assert {c["sym"] for c in deduped} == {"TSM", "ASML.AS", "GOOG"}
+    deduped = _deduplicate_by_company_name(pool)
+    assert {c["sym"] for c in deduped} == {"TSM", "ASML.AS", "GOOGL", "AMAT", "AAOI", "AMZN", "JD", "BESI.AS"}
 
     mixed_pool = [
         {"sym": f"US{i}", "is_us": True, "region": "america", "tier": 2, "strength": 95.0 - i, "driver_move": 10.0 - 0.5 * i}
         for i in range(8)
     ] + [
-        {"sym": "2330.TW", "is_us": False, "region": "taiwan", "tier": 2, "strength": 82.0, "driver_move": 7.0},
-        {"sym": "2454.TW", "is_us": False, "region": "taiwan", "tier": 2, "strength": 81.0, "driver_move": 6.8},
-        {"sym": "3711.TW", "is_us": False, "region": "taiwan", "tier": 2, "strength": 80.5, "driver_move": 6.6},
-        {"sym": "6857.T", "is_us": False, "region": "japan", "tier": 2, "strength": 80.0, "driver_move": 6.5},
-        {"sym": "000660.KS", "is_us": False, "region": "korea", "tier": 2, "strength": 79.0, "driver_move": 6.2},
+        {"sym": "ASML.AS", "is_us": False, "region": "netherlands", "tier": 2, "strength": 82.0, "driver_move": 7.0},
+        {"sym": "ASM.AS", "is_us": False, "region": "netherlands", "tier": 2, "strength": 81.0, "driver_move": 6.8},
+        {"sym": "BESI.AS", "is_us": False, "region": "netherlands", "tier": 2, "strength": 80.5, "driver_move": 6.6},
+        {"sym": "IFX.DE", "is_us": False, "region": "germany", "tier": 2, "strength": 80.0, "driver_move": 6.5},
+        {"sym": "ENR.DE", "is_us": False, "region": "germany", "tier": 2, "strength": 79.0, "driver_move": 6.2},
     ]
     chosen = _select_balanced_global_candidates(mixed_pool, max_items=6)
     assert len(chosen) == 6
@@ -259,12 +269,12 @@ def test_balanced_global_allocation_dual_class_us_dedup_and_adr_aliases() -> Non
 
 
 def test_step6_html_budget_reserves_international_headlines_and_step1_429_stops_amplification() -> None:
-    """1) At max_items=12 (8 US + 4 Japan) with 8-call Yahoo HTML cap, US shocks cannot starve
-       Japanese non-ADR shocks of Yahoo headlines: at least 3 Japanese shocks get Yahoo headlines
-       while remaining US shocks fall back cleanly to Finnhub.
-    2) When Yahoo Step 1 returns 429 on QQQ, remaining regions are NOT probed on Yahoo and Step 5
+    """1) During EU+US overlap (15:30 UTC), at max_items=12 (8 US + 4 Germany) with 8-call Yahoo HTML
+       cap, US shocks cannot starve non-ADR German shocks of Yahoo headlines: 3 German shocks get
+       Yahoo headlines while remaining US shocks fall back cleanly to Finnhub.
+    2) When Yahoo Step 1 returns 429 on QQQ, remaining open regions are NOT probed on Yahoo and Step 5
        routes directly to Finnhub with zero redundant Yahoo calls."""
-    now = datetime(2026, 12, 22, 17, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 22, 15, 30, 0, tzinfo=timezone.utc)  # NY 10:30 AM + Berlin/Amsterdam 16:30 CET
     fresh_ts = int((now - timedelta(minutes=10)).timestamp())
     pub_iso = (now - timedelta(hours=2)).isoformat()
     yahoo_news_calls: list[str] = []
@@ -276,7 +286,7 @@ def test_step6_html_budget_reserves_international_headlines_and_step1_429_stops_
                 sym = str((params or {}).get("symbol") or "")
                 finnhub_news_calls.append(sym)
                 return _DummyResponse(200, [{"headline": f"{sym} Finnhub breaking semiconductor earnings surge", "datetime": fresh_ts}])
-            if "/quote/QQQ/" in url or "/quote/8035.T/" in url:
+            if "/quote/QQQ/" in url or "/quote/IFX.DE/" in url or "/quote/ASML.AS/" in url:
                 return _DummyResponse(200, text=_quote_time_html("PROBE", fresh_ts), url=url)
             if "/quote/" in url:
                 sym = url.rstrip("/").rsplit("/", 1)[-1]
@@ -298,14 +308,14 @@ def test_step6_html_budget_reserves_international_headlines_and_step1_429_stops_
                         for i in range(10)
                     ]})
                 return _DummyResponse(200, {"data": []})
-            if "japan/scan" in url:
+            if "germany/scan" in url:
                 if "symbols" in body:
                     return _DummyResponse(200, {"data": [
-                        {"s": "TSE:1321", "d": ["1321", "Nikkei ETF", "TSE", "fund", 40000.0, 0.1, 5e5, 1.0, 1.0, 1.8, 1.0, None, "Misc", "ETF", "delayed", "JPY", fresh_ts]},
+                        {"s": "XETR:EXS1", "d": ["EXS1", "DAX ETF", "XETR", "fund", 180.0, 0.1, 5e5, 1.0, 1.0, 1.8, 1.0, None, "Misc", "ETF", "delayed", "EUR", fresh_ts]},
                     ]})
                 if any(f.get("operation") == "greater" and f.get("left") == "change" for f in body.get("filter") or []):
                     return _DummyResponse(200, {"data": [
-                        {"s": f"TSE:680{i}", "d": [f"680{i}", f"Tokyo Wafer {i} Corp", "TSE", "stock", 5000.0, 7.5 - 0.1 * i, 10e6, 2.2, 5.0, 2.8, 1.0, 9e12, "Electronic Technology", "Semiconductors", "delayed", "JPY", fresh_ts]}
+                        {"s": f"XETR:DE{i:02d}X", "d": [f"DE{i:02d}X", f"Munich Wafer {i} AG", "XETR", "stock", 85.0, 7.5 - 0.1 * i, 4e6, 2.2, 5.0, 2.8, 1.0, 40e9, "Electronic Technology", "Semiconductors", "delayed", "EUR", fresh_ts]}
                         for i in range(4)
                     ]})
                 return _DummyResponse(200, {"data": []})
@@ -314,17 +324,17 @@ def test_step6_html_budget_reserves_international_headlines_and_step1_429_stops_
     sigs, cats, st = collect_market_ticker_anomalies(
         SharedBudgetSession(),  # type: ignore[arg-type]
         max_items=12,
-        tradingview_regions=["america", "japan"],
+        tradingview_regions=["america", "germany"],
         finnhub_api_key="fh_budget_key_123456",
         now_utc=now,
     )
     assert st.status == "ok" and len(cats) == 12
     assert len(yahoo_news_calls) == 8
-    jp_yahoo = [s for s in yahoo_news_calls if s.endswith(".T")]
-    assert len(jp_yahoo) == 3
+    de_yahoo = [s for s in yahoo_news_calls if s.endswith(".DE")]
+    assert len(de_yahoo) == 3
     assert len(finnhub_news_calls) == 3
-    jp_cats_with_news = [c for c in cats if c.ticker.endswith(".T") and "Yahoo live chip breakthrough" in c.summary]
-    assert len(jp_cats_with_news) == 3
+    de_cats_with_news = [c for c in cats if c.ticker.endswith(".DE") and "Yahoo live chip breakthrough" in c.summary]
+    assert len(de_cats_with_news) == 3
 
     yahoo_429_gets: list[str] = []
     fh_quote_calls = 0
@@ -349,7 +359,7 @@ def test_step6_html_budget_reserves_international_headlines_and_step1_429_stops_
     sigs2, cats2, st2 = collect_market_ticker_anomalies(
         Step1RateLimitedSession(),  # type: ignore[arg-type]
         max_items=6,
-        tradingview_regions=["america", "taiwan", "japan"],
+        tradingview_regions=["america", "netherlands", "germany"],
         finnhub_api_key="fh_key_999999",
         now_utc=now,
     )
@@ -439,10 +449,9 @@ def test_finnhub_step6_news_fallback_adr_mapping_and_429_circuit_breaker() -> No
 
 
 def test_pr22_us_only_stub_compatibility_and_holiday_short_circuit_preserved() -> None:
-    """Guarantees existing PR #22 US-only TradingView mock sessions (returning 404 for unknown
-    non-US probes and 15-column rows without `currency`) still execute exact holiday short-circuit
-    and exact 3-POST active US scan."""
-    dec26_now = datetime(2026, 12, 26, 12, 3, 11, tzinfo=timezone.utc)
+    """Guarantees existing PR #22 US-only TradingView mock sessions still execute exact weekend/holiday
+    short-circuit and exact 3-POST active US scan during US market hours."""
+    dec26_now = datetime(2026, 12, 26, 12, 3, 11, tzinfo=timezone.utc)  # Saturday
     dec24_close = int(datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc).timestamp())
 
     class HolidayUSStub:
@@ -452,13 +461,13 @@ def test_pr22_us_only_stub_compatibility_and_holiday_short_circuit_preserved() -
             return _DummyResponse(404)
 
         def post(self, url: str, json=None, timeout=12) -> _DummyResponse:
-            raise AssertionError("Should not POST to TradingView on stale holiday!")
+            raise AssertionError("Should not POST to TradingView on weekend/holiday!")
 
     sigs_h, cats_h, st_h = collect_market_ticker_anomalies(HolidayUSStub(), now_utc=dec26_now)  # type: ignore[arg-type]
     assert st_h.status == "ok" and sigs_h == [] and cats_h == []
     assert "market_closed_stale_benchmark" in st_h.detail and "mode=tradingview" in st_h.detail
 
-    active_now = datetime(2026, 12, 24, 17, 30, 0, tzinfo=timezone.utc)
+    active_now = datetime(2026, 12, 24, 17, 30, 0, tzinfo=timezone.utc)  # Thu 12:30 ET (US open, EU/Asia closed)
     fresh_trade = int((active_now - timedelta(minutes=5)).timestamp())
     tv_posts = 0
 

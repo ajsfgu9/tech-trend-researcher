@@ -6,12 +6,13 @@ and strictly external (zero circular leakage from upstream bot SQLite databases)
 1. Global Market-Wide Equity Valuation-Shock Detector (`collect_market_ticker_anomalies`):
    - Queries **TradingView's Public Multi-Region Equity Scanner** (`src/market_global_scanner.py`)
      directly with zero Yahoo Finance market-data/chart/screener dependency.
-   - Scans US (`america`) plus major international AI/semiconductor hubs (`taiwan`, `japan`,
-     `korea`, `netherlands`, `germany`, `hongkong` via `MARKET_TRADINGVIEW_REGIONS`; `uk`,
-     `france`, and `switzerland` also available) with exact USD FX normalization, independent
-     per-region freshness & holiday guards, session-aligned regional ETF / `SMH` / `QQQ`
-     beta-adjusted excess returns, dual-listing ADR & dual-class US shared alert IDs, and
-     balanced US + International slot & headline-budget allocation.
+   - Scans US (`america`) and international AI/semiconductor hubs (`taiwan`, `japan`, `korea`,
+     `netherlands`, `germany`, `hongkong` via `MARKET_TRADINGVIEW_REGIONS`; `uk`, `france`,
+     and `switzerland` also available) strictly during each region's own open market hours
+     (+ post-close grace window), with exact USD FX normalization, live-session/holiday checks,
+     session-aligned regional ETF / `SMH` / `QQQ` beta-adjusted excess returns, dynamic
+     company-name deduplication keeping the higher USD trading volume listing, and balanced
+     US + International slot & headline-budget allocation.
    - Step 6 News Enrichment: lightweight `finance.yahoo.com/quote/{sym}/` headline scraping
      with automatic **Finnhub REST API fallback** (`/api/v1/company-news`, `FINNHUB_API_KEY`
      via `X-Finnhub-Token` header) whenever Yahoo returns 0 fresh headlines or rate-limits
@@ -36,22 +37,23 @@ import requests
 
 from src.market_global_scanner import (
     DEFAULT_TRADINGVIEW_REGIONS,
-    _DUAL_CLASS_US_CANONICAL,
     _FX_PER_USD,
     _MEGA_LOCAL_INDEX_CONSTITUENTS,
     _NON_US_TO_FINNHUB_US_ADR,
     _TRADINGVIEW_AMERICA_SCAN_URL,
     _TRADINGVIEW_BASE_COLUMNS,
+    _TRADINGVIEW_EXCLUDED_SECTORS,
     _TRADINGVIEW_REGION_REGISTRY,
     _TRADINGVIEW_SCAN_COLUMNS,
     _TRADINGVIEW_US_EXCHANGES,
     _collect_market_anomalies_via_tradingview as _collect_global_tv_anomalies,
-    _company_key,
-    _deduplicate_dual_listed_candidates,
+    _deduplicate_by_company_name,
     _enrich_ticker_via_finnhub_news,
+    _extract_company_name_signature,
     _fetch_finnhub_last_trade_utc,
     _fx_rate_for_row,
     _is_obvious_region_weekend_stale,
+    _is_region_market_open,
     _normalize_tv_symbol_to_yahoo,
     _resolve_finnhub_api_key,
     _resolve_finnhub_news_symbol,
@@ -120,7 +122,8 @@ YAHOO_BROWSER_USER_AGENT = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 YAHOO_BROWSER_HEADERS: dict[str, str] = {
-    "Accept": "application/json, text/plain, */*",
+    "User-Agent": YAHOO_BROWSER_USER_AGENT,
+    "Accept": "application/json,text/plain,*/*",
     "Accept-Language": "en-US,en;q=0.9",
     "Referer": "https://finance.yahoo.com/",
 }
@@ -506,14 +509,16 @@ def collect_market_ticker_anomalies(
         semi_benchmark if semi_benchmark is not None else os.getenv("MARKET_BENCHMARK_SEMI", "SMH")
     )
 
+    if tickers is None:
+        raw_tickers = list(DEFAULT_MARKET_TICKERS)
+    else:
+        raw_tickers = list(tickers)
+
     pinned_tickers: list[str] = []
     seen_pinned: set[str] = set()
-    for raw_t in (tickers or []):
+    for raw_t in raw_tickers:
         sym = validate_ticker_symbol(raw_t)
-        if not sym:
-            log.warning("Skipping invalid market ticker symbol: %r", str(raw_t)[:32])
-            continue
-        if sym not in seen_pinned:
+        if sym and sym not in seen_pinned:
             seen_pinned.add(sym)
             pinned_tickers.append(sym)
 

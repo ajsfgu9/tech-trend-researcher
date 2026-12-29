@@ -19,7 +19,10 @@ import pytest
 from src.market_catalysts import collect_market_ticker_anomalies
 
 UTC = timezone.utc
-TUESDAY_EVENING = datetime(2026, 12, 22, 17, 0, tzinfo=UTC)  # New York open; Asia and Europe traded today
+ASIA_OPEN = datetime(2026, 12, 22, 4, 0, tzinfo=UTC)  # Tue: Tokyo/Seoul 13:00, Taipei/HK 12:00
+EUROPE_OPEN = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)  # Tue: Amsterdam/Berlin 11:00, London 10:00
+EU_US_OVERLAP = datetime(2026, 12, 22, 15, 30, tzinfo=UTC)  # Tue: NY 10:30, Amsterdam/Berlin 16:30, London 15:30
+US_ONLY_OPEN = datetime(2026, 12, 22, 18, 30, tzinfo=UTC)  # Tue: NY 13:30 (EU & Asia closed)
 
 _OPEN_UTC = {
     "america": (14, 30),
@@ -149,7 +152,12 @@ class _FakeMarkets:
 
 @pytest.fixture(autouse=True)
 def _default_market_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in ("MARKET_TRADINGVIEW_REGIONS", "MARKET_DISCOVERY_MODE", "FINNHUB_API_KEY"):
+    for name in (
+        "MARKET_TRADINGVIEW_REGIONS",
+        "MARKET_DISCOVERY_MODE",
+        "FINNHUB_API_KEY",
+        "MARKET_POST_CLOSE_GRACE_MINUTES",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -167,6 +175,59 @@ def _tickers(catalysts) -> set[str]:
     return {c.ticker for c in catalysts}
 
 
+# --- Open Market Hours & Holidays ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "now, expected_regions",
+    [
+        (ASIA_OPEN, {"taiwan", "japan", "korea", "hongkong"}),
+        (EUROPE_OPEN, {"netherlands", "germany", "uk"}),
+        (EU_US_OVERLAP, {"america", "netherlands", "germany", "uk"}),
+        (US_ONLY_OPEN, {"america"}),
+        (datetime(2026, 12, 22, 21, 30, tzinfo=UTC), {"america"}),  # 16:30 ET: inside 45m post-close grace
+        (datetime(2026, 12, 22, 22, 30, tzinfo=UTC), set()),  # 17:30 ET: overnight gap, all closed
+        (datetime(2026, 12, 26, 15, 0, tzinfo=UTC), set()),  # Saturday: all closed
+    ],
+)
+def test_only_currently_open_markets_are_scanned(now: datetime, expected_regions: set[str]) -> None:
+    """Regions outside their open hours (+ post-close grace) receive zero Yahoo probes and zero TV POSTs."""
+    rows = {
+        "america": _us_benchmarks(),
+        "taiwan": [_etf("0050", "TWSE", 0.1, currency="TWD")],
+        "japan": [_etf("1321", "TSE", 0.1, currency="JPY")],
+        "korea": [_etf("069500", "KRX", 0.1, currency="KRW")],
+        "hongkong": [_etf("3033", "HKEX", 0.1, currency="HKD")],
+        "netherlands": [_etf("TDT", "EURONEXT", 0.1, currency="EUR")],
+        "germany": [_etf("EXS1", "XETR", 0.1, currency="EUR")],
+        "uk": [_etf("ISF", "LSE", 0.1, currency="GBX")],
+    }
+    markets = _FakeMarkets(now, rows)
+    _catalysts, status = _scan(markets, *rows)
+    assert status.status == "ok"
+    assert {region for region, _body in markets.posts} == expected_regions
+    if not expected_regions:
+        assert markets.quote_pages == []
+        assert "market_closed_stale_benchmark" in status.detail
+
+
+def test_weekday_holiday_is_skipped_immediately_using_benchmark_local_date() -> None:
+    """On Christmas Friday (Dec 25 15:00 UTC) with Yahoo blocked, TradingView's benchmark `time` is still
+    Dec 24 (<24h old), so the local-date check catches the holiday immediately instead of re-alerting."""
+    christmas_open = datetime(2026, 12, 25, 15, 0, tzinfo=UTC)
+    dec24_open = int(datetime(2026, 12, 24, 14, 30, tzinfo=UTC).timestamp())
+    rows = {
+        "america": [
+            _stock("NVDA", "NASDAQ", 8.0, time=dec24_open),
+            *_us_benchmarks(0.1),
+        ]
+    }
+    markets = _FakeMarkets(christmas_open, rows, yahoo_blocked=True)
+    catalysts, status = _scan(markets, "america")
+    assert catalysts == []
+    assert status.status == "ok" and "market_closed_stale_benchmark" in status.detail
+
+
 # --- Outages ---------------------------------------------------------------------------------------
 
 
@@ -175,26 +236,26 @@ def test_us_stocks_are_skipped_when_their_benchmark_fails() -> None:
     rally = [_stock(f"US{i}X", "NASDAQ", 4.0 + 0.1 * i) for i in range(10)]
     rows = {
         "america": rally + _us_benchmarks(4.5),
-        "taiwan": [_stock("2454", "TWSE", 8.0, currency="TWD", market_cap_basic=60e9 * 32.5), _etf("0050", "TWSE", 0.1)],
+        "germany": [_stock("IFX", "XETR", 8.0, currency="EUR"), _etf("EXS1", "XETR", 0.1, currency="EUR")],
     }
-    assert _scan(_FakeMarkets(TUESDAY_EVENING, rows), "america")[0] == []
+    assert _scan(_FakeMarkets(EU_US_OVERLAP, rows), "america")[0] == []
 
     def benchmark_down(region: str, body: dict[str, Any]) -> int | None:
         return 500 if region == "america" and "symbols" in body else None
 
-    catalysts, status = _scan(_FakeMarkets(TUESDAY_EVENING, rows, benchmark_down), "america")
+    catalysts, status = _scan(_FakeMarkets(EU_US_OVERLAP, rows, benchmark_down), "america")
     assert catalysts == [] and status.status == "error"
 
-    catalysts, status = _scan(_FakeMarkets(TUESDAY_EVENING, rows, benchmark_down), "america", "taiwan")
-    assert _tickers(catalysts) == {"2454.TW"}
+    catalysts, status = _scan(_FakeMarkets(EU_US_OVERLAP, rows, benchmark_down), "america", "germany")
+    assert _tickers(catalysts) == {"IFX.DE"}
     assert status.status == "ok" and "america: tradingview HTTP 500" in status.detail
 
 
 def test_foreign_stocks_are_skipped_when_their_regional_benchmark_is_missing() -> None:
     rally = [_stock(f"68{i:02d}", "TSE", 4.0 + 0.1 * i, currency="JPY", close=5000.0, market_cap_basic=9e12) for i in range(10)]
-    markets = _FakeMarkets(TUESDAY_EVENING, {"america": _us_benchmarks(), "japan": rally})
-    catalysts, status = _scan(markets, "america", "japan")
-    assert catalysts == []
+    markets = _FakeMarkets(ASIA_OPEN, {"japan": rally})
+    catalysts, status = _scan(markets, "japan")
+    assert catalysts == [] and status.status == "error"
     assert "japan: no benchmark data" in status.detail
 
 
@@ -209,11 +270,15 @@ def test_refused_scans_are_an_error_and_stop_further_requests(failure: int | Non
             raise TimeoutError("simulated timeout")
         return failure
 
-    rows = {"america": _us_benchmarks(), "taiwan": [_etf("0050", "TWSE", 0.1)], "japan": [_etf("1321", "TSE", 0.1)]}
-    markets = _FakeMarkets(TUESDAY_EVENING, rows, discovery_down)
-    catalysts, status = _scan(markets, "america", "taiwan", "japan")
+    rows = {
+        "america": _us_benchmarks(),
+        "netherlands": [_etf("TDT", "EURONEXT", 0.1, currency="EUR")],
+        "germany": [_etf("EXS1", "XETR", 0.1, currency="EUR")],
+    }
+    markets = _FakeMarkets(EU_US_OVERLAP, rows, discovery_down)
+    catalysts, status = _scan(markets, "america", "netherlands", "germany")
     assert catalysts == [] and status.status == "error"
-    assert "not scanned: taiwan,japan" in status.detail
+    assert "not scanned: netherlands,germany" in status.detail
     assert len([body for _region, body in markets.posts if "filter" in body]) <= max_posts
     assert not any(region != "america" for region, _body in markets.posts)
 
@@ -222,11 +287,11 @@ def test_refused_scans_are_an_error_and_stop_further_requests(failure: int | Non
 
 
 def test_foreign_cross_listings_do_not_crowd_out_native_stocks() -> None:
-    """Regional floors and US names quoted in Germany outrank Infineon and would fill all 40 rows."""
+    """Regional floors and US names quoted in Germany outrank Infineon and would fill the row slice."""
     noise = [_stock(f"F{i}", "LS", 9.0 + i, currency="EUR", is_primary=False) for i in range(45)]
     noise += [_stock(f"U{i}", "XETR", 9.0 + i, currency="EUR", is_primary=False) for i in range(45)]
     rows = {"germany": [*noise, _stock("IFX", "XETR", 8.0, currency="EUR"), _etf("EXS1", "XETR", 0.1)]}
-    assert _tickers(_scan(_FakeMarkets(TUESDAY_EVENING, rows), "germany")[0]) == {"IFX.DE"}
+    assert _tickers(_scan(_FakeMarkets(EUROPE_OPEN, rows), "germany")[0]) == {"IFX.DE"}
 
 
 def test_non_tech_sectors_and_volatile_movers_do_not_truncate_mega_cap_tech_shocks() -> None:
@@ -242,7 +307,7 @@ def test_non_tech_sectors_and_volatile_movers_do_not_truncate_mega_cap_tech_shoc
             f"VOL{i:02d}",
             "NYSE",
             10.0 + 0.1 * i,
-            description=f"Volatile Auto {i}",
+            description=f"AutoNoise{i:02d} Motors",
             sector="Consumer Durables",
             industry="Motor Vehicles",
             relative_volume_10d_calc=1.0,
@@ -250,6 +315,29 @@ def test_non_tech_sectors_and_volatile_movers_do_not_truncate_mega_cap_tech_shoc
         )
         for i in range(70)
     ]
+    us_markets = _FakeMarkets(
+        US_ONLY_OPEN,
+        {
+            "america": [
+                *us_non_tech,
+                *us_noisy_high_vol,
+                _stock("NVDA", "NASDAQ", 5.2, description="NVIDIA Corporation", market_cap_basic=3400e9),
+                _stock(
+                    "AMZN",
+                    "NASDAQ",
+                    6.0,
+                    description="Amazon.com, Inc.",
+                    sector="Retail Trade",
+                    industry="Internet Retail",
+                    market_cap_basic=2200e9,
+                ),
+                *_us_benchmarks(0.1),
+            ]
+        },
+    )
+    us_cats, us_st = _scan(us_markets, "america")
+    assert us_st.status == "ok" and _tickers(us_cats) == {"NVDA", "AMZN"}
+
     tw_non_tech = [
         _stock(
             f"{3000 + i}",
@@ -269,7 +357,7 @@ def test_non_tech_sectors_and_volatile_movers_do_not_truncate_mega_cap_tech_shoc
             9.5 + 0.05 * i,
             currency="TWD",
             market_cap_basic=60e9 * 32.5,
-            description=f"Taipei Auto {i}",
+            description=f"TwNoise{i:02d} Motors",
             sector="Consumer Durables",
             industry="Motor Vehicles",
             relative_volume_10d_calc=1.0,
@@ -298,7 +386,7 @@ def test_non_tech_sectors_and_volatile_movers_do_not_truncate_mega_cap_tech_shoc
             currency="HKD",
             market_cap_basic=900e9,
             is_primary=False,
-            description=f"HK Auto {i}",
+            description=f"HkNoise{i:02d} Motors",
             sector="Consumer Durables",
             industry="Motor Vehicles",
             relative_volume_10d_calc=1.0,
@@ -306,53 +394,37 @@ def test_non_tech_sectors_and_volatile_movers_do_not_truncate_mega_cap_tech_shoc
         )
         for i in range(45)
     ]
+    asia_markets = _FakeMarkets(
+        ASIA_OPEN,
+        {
+            "taiwan": [
+                *tw_non_tech,
+                *tw_noisy_high_vol,
+                _stock("2330", "TWSE", 5.5, description="Taiwan Semiconductor Manufacturing", currency="TWD", market_cap_basic=27e12),
+                _etf("0050", "TWSE", 0.1, currency="TWD"),
+            ],
+            "hongkong": [
+                *hk_non_tech,
+                *hk_noisy_high_vol,
+                _stock(
+                    "9988",
+                    "HKEX",
+                    6.0,
+                    description="Alibaba Group Holding Ltd.",
+                    currency="HKD",
+                    is_primary=False,
+                    sector="Retail Trade",
+                    industry="Internet Retail",
+                    market_cap_basic=1.8e12,
+                ),
+                _etf("3033", "HKEX", 0.1, currency="HKD"),
+            ],
+        },
+    )
+    asia_cats, asia_st = _scan(asia_markets, "taiwan", "hongkong")
+    assert asia_st.status == "ok" and _tickers(asia_cats) == {"2330.TW", "9988.HK"}
 
-    rows = {
-        "america": [
-            *us_non_tech,
-            *us_noisy_high_vol,
-            _stock("NVDA", "NASDAQ", 5.2, description="NVIDIA Corporation", market_cap_basic=3400e9),
-            _stock(
-                "AMZN",
-                "NASDAQ",
-                6.0,
-                description="Amazon.com, Inc.",
-                sector="Retail Trade",
-                industry="Internet Retail",
-                market_cap_basic=2200e9,
-            ),
-            *_us_benchmarks(0.1),
-        ],
-        "taiwan": [
-            *tw_non_tech,
-            *tw_noisy_high_vol,
-            _stock("2330", "TWSE", 5.5, description="Taiwan Semiconductor Manufacturing", currency="TWD", market_cap_basic=27e12),
-            _etf("0050", "TWSE", 0.1, currency="TWD"),
-        ],
-        "hongkong": [
-            *hk_non_tech,
-            *hk_noisy_high_vol,
-            _stock(
-                "9988",
-                "HKEX",
-                6.0,
-                description="Alibaba Group Holding Ltd.",
-                currency="HKD",
-                is_primary=False,
-                sector="Retail Trade",
-                industry="Internet Retail",
-                market_cap_basic=1.8e12,
-            ),
-            _etf("3033", "HKEX", 0.1, currency="HKD"),
-        ],
-    }
-
-    markets = _FakeMarkets(TUESDAY_EVENING, rows)
-    catalysts, status = _scan(markets, "america", "taiwan", "hongkong")
-    assert status.status == "ok"
-    assert _tickers(catalysts) == {"NVDA", "AMZN", "2330.TW", "9988.HK"}
-
-    discovery_posts = [body for _reg, body in markets.posts if "filter" in body]
+    discovery_posts = [body for _reg, body in us_markets.posts + asia_markets.posts if "filter" in body]
     assert discovery_posts
     for body in discovery_posts:
         sector_rules = [r for r in body["filter"] if r.get("left") == "sector" and r.get("operation") == "not_in_range"]
@@ -370,14 +442,14 @@ def test_hong_kong_keeps_dual_listed_companies_and_drops_yuan_counters() -> None
             _etf("3033", "HKEX", 0.1, currency="HKD"),
         ]
     }
-    assert _tickers(_scan(_FakeMarkets(TUESDAY_EVENING, rows), "hongkong")[0]) == {"1211.HK"}
+    assert _tickers(_scan(_FakeMarkets(ASIA_OPEN, rows), "hongkong")[0]) == {"1211.HK"}
 
 
 def test_us_scan_finds_depositary_receipts_behind_a_wall_of_otc_stocks() -> None:
     """Live, 108 of the 120 rows requested for the US were OTC lines that were then thrown away."""
     otc = [_stock(f"OTC{i}F", "OTC", 30.0 + i) for i in range(65)]
     rows = {"america": [*otc, _stock("ARM", "NASDAQ", 8.0, type="dr", is_primary=False), *_us_benchmarks()]}
-    assert _tickers(_scan(_FakeMarkets(TUESDAY_EVENING, rows), "america")[0]) == {"ARM"}
+    assert _tickers(_scan(_FakeMarkets(US_ONLY_OPEN, rows), "america")[0]) == {"ARM"}
 
 
 def test_uk_floor_is_in_pounds_and_dotted_tickers_resolve() -> None:
@@ -390,10 +462,10 @@ def test_uk_floor_is_in_pounds_and_dotted_tickers_resolve() -> None:
             _etf("ISF", "LSE", 0.1, currency="GBX"),
         ]
     }
-    catalysts, _status = _scan(_FakeMarkets(TUESDAY_EVENING, rows), "uk")
+    catalysts, _status = _scan(_FakeMarkets(EUROPE_OPEN, rows), "uk")
     assert _tickers(catalysts) == {"HLMA.L", "RR.L"}
     assert "$15.8B" in next(c.summary for c in catalysts if c.ticker == "HLMA.L")
-    pinned, _status = _scan(_FakeMarkets(TUESDAY_EVENING, rows), "uk", tickers=["RR.L"], discover_market_wide=False)
+    pinned, _status = _scan(_FakeMarkets(EUROPE_OPEN, rows), "uk", tickers=["RR.L"], discover_market_wide=False)
     assert _tickers(pinned) == {"RR.L"}
 
 
@@ -407,74 +479,60 @@ def test_kosdaq_stocks_get_their_yahoo_suffix() -> None:
             _etf("069500", "KRX", 0.1, currency="KRW"),
         ]
     }
-    assert _tickers(_scan(_FakeMarkets(TUESDAY_EVENING, rows), "korea")[0]) == {"247540.KQ", "042700.KS"}
+    assert _tickers(_scan(_FakeMarkets(ASIA_OPEN, rows), "korea")[0]) == {"247540.KQ", "042700.KS"}
     pins = ["247540.KQ", "999990.KQ"]  # the second is too small for any index, so nothing marks it as KOSDAQ
-    pinned, _status = _scan(_FakeMarkets(TUESDAY_EVENING, rows), "korea", tickers=pins, discover_market_wide=False)
+    pinned, _status = _scan(_FakeMarkets(ASIA_OPEN, rows), "korea", tickers=pins, discover_market_wide=False)
     assert _tickers(pinned) == set(pins)
 
 
 def test_pinned_foreign_ticker_does_not_scan_its_whole_market() -> None:
-    twd = {"currency": "TWD", "market_cap_basic": 60e9 * 32.5}
+    eur = {"currency": "EUR", "market_cap_basic": 60e9 * 0.92}
     rows = {
         "america": _us_benchmarks(),
-        "taiwan": [_stock("2454", "TWSE", 6.0, **twd), _stock("9998", "TWSE", 9.5, **twd), _etf("0050", "TWSE", 0.1)],
+        "germany": [_stock("IFX", "XETR", 6.0, **eur), _stock("OTHER", "XETR", 9.5, **eur), _etf("EXS1", "XETR", 0.1, currency="EUR")],
     }
-    markets = _FakeMarkets(TUESDAY_EVENING, rows)
-    assert _tickers(_scan(markets, "america", tickers=["2454.TW"])[0]) == {"2454.TW"}
-    assert not any(region == "taiwan" and "filter" in body for region, body in markets.posts)
+    markets = _FakeMarkets(EU_US_OVERLAP, rows)
+    assert _tickers(_scan(markets, "america", tickers=["IFX.DE"])[0]) == {"IFX.DE"}
+    assert not any(region == "germany" and "filter" in body for region, body in markets.posts)
 
     # With discovery off, a configured market without pins is not contacted at all
-    markets = _FakeMarkets(TUESDAY_EVENING, rows)
+    markets = _FakeMarkets(EU_US_OVERLAP, rows)
     _catalysts, status = _scan(
-        markets, "america", "taiwan", "japan", tickers=["2454.TW"], discover_market_wide=False
+        markets, "america", "germany", "netherlands", tickers=["IFX.DE"], discover_market_wide=False
     )
-    assert {region for region, _body in markets.posts} == {"america", "taiwan"}
-    assert "japan" not in status.detail
+    assert {region for region, _body in markets.posts} == {"germany"}
+    assert "netherlands" not in status.detail
 
 
-# --- Which session a move belongs to -------------------------------------------------------------------
+# --- Which session a move belongs to & Overlap Deduplication -----------------------------------------
 
 
-def test_finished_asian_session_keeps_its_benchmark_after_new_york_opens() -> None:
-    """TSMC's Tuesday follows Monday's SMH. Tuesday's SMH only opens nine hours after Taipei closes."""
-    tsmc = _stock("2330", "TWSE", 9.0, currency="TWD", market_cap_basic=27e12)
-
-    def label(now: datetime, *smh: float) -> list[str]:
-        rows = {"america": _us_benchmarks(*smh), "taiwan": [tsmc, _etf("0050", "TWSE", 3.6)]}
-        return [c.label for c in _scan(_FakeMarkets(now, rows), "america", "taiwan")[0]]
-
-    monday, tuesday = 3.9, -2.5
-    before = label(datetime(2026, 12, 22, 14, 0, tzinfo=UTC), monday)
-    after = label(datetime(2026, 12, 22, 15, 0, tzinfo=UTC), tuesday, monday)
-    assert len(before) == 1 and "+5.1% vs SMH" in before[0]
-    assert after == before
-
-
-def test_monday_in_asia_uses_the_regional_benchmark_before_and_after_new_york_opens() -> None:
-    """Friday's US session is more than a day old, so it must not take over when New York reopens."""
-    tsmc = _stock("2330", "TWSE", 9.0, currency="TWD", market_cap_basic=27e12)
-    rows = {"america": _us_benchmarks(-2.5, 3.9), "taiwan": [tsmc, _etf("0050", "TWSE", 3.0)]}
-    for hour in (6, 15):
-        markets = _FakeMarkets(datetime(2026, 12, 21, hour, 0, tzinfo=UTC), rows)
-        catalysts, _status = _scan(markets, "america", "taiwan")
-        assert [c.ticker for c in catalysts] == ["2330.TW"]
-        assert "+7.2% vs TW50" in catalysts[0].label  # 9.0 - 0.6 x 3.0
-
-
-def test_holiday_does_not_give_an_old_move_a_new_alert_id() -> None:
-    """With Yahoo blocked, only TradingView's session time shows that 23 December is the last session."""
-    besi = _stock("BESI", "EURONEXT", 7.2, currency="EUR", time=int(datetime(2026, 12, 23, 8, 0, tzinfo=UTC).timestamp()))
-    etf = _etf("TDT", "EURONEXT", 0.2, currency="EUR", time=besi["time"])
-
-    def scan(day: int, hour: int):
-        now = datetime(2026, 12, day, hour, 0, tzinfo=UTC)
-        return _scan(_FakeMarkets(now, {"netherlands": [besi, etf]}, yahoo_blocked=True), "netherlands")
-
-    first, second = scan(23, 17)[0], scan(24, 2)[0]
-    assert _tickers(first) == {"BESI.AS"} and first[0].observed_at_utc.startswith("2026-12-23T16:30")
-    assert [c.catalyst_id for c in second] == [c.catalyst_id for c in first]
-    catalysts, status = scan(25, 10)
-    assert catalysts == [] and "market_closed_stale_benchmark" in status.detail
+def test_overlapping_europe_and_us_deduplicate_by_company_name_keeping_higher_volume() -> None:
+    """During EU+US overlap (15:30 UTC), duplicate company listings collapse by company name and
+    keep whichever listing has higher USD trading volume — with zero hardcoded ticker tables."""
+    rows = {
+        "america": [
+            # ASML US ADR has higher USD dollar volume ($1.5B vs $400M) -> keep ASML, drop ASML.AS
+            _stock("ASML", "NASDAQ", 7.0, type="dr", description="ASML Holding N.V. - NY Registry Shares", close=750.0, volume=2_000_000),
+            # SAP US ADR has lower USD dollar volume ($150M vs $800M) -> drop SAP, keep SAP.DE
+            _stock("SAP", "NYSE", 7.5, type="dr", description="SAP SE", close=250.0, volume=600_000),
+            # Dual-class Alphabet: GOOGL ($3.0B) beats GOOG ($1.5B)
+            _stock("GOOG", "NASDAQ", 6.5, description="Alphabet Inc.", close=200.0, volume=7_500_000),
+            _stock("GOOGL", "NASDAQ", 6.4, description="Alphabet Inc. Class A", close=200.0, volume=15_000_000),
+            *_us_benchmarks(0.1),
+        ],
+        "netherlands": [
+            _stock("ASML", "EURONEXT", 7.2, description="ASML Holding N.V.", currency="EUR", close=700.0, volume=525_000),
+            _etf("TDT", "EURONEXT", 0.1, currency="EUR"),
+        ],
+        "germany": [
+            _stock("SAP", "XETR", 7.2, description="SAP SE", currency="EUR", close=230.0, volume=3_200_000),
+            _etf("EXS1", "XETR", 0.1, currency="EUR"),
+        ],
+    }
+    catalysts, status = _scan(_FakeMarkets(EU_US_OVERLAP, rows), "america", "netherlands", "germany")
+    assert status.status == "ok"
+    assert _tickers(catalysts) == {"ASML", "SAP.DE", "GOOGL"}
 
 
 def test_halted_stock_is_not_reported_with_its_last_move() -> None:
@@ -487,7 +545,7 @@ def test_halted_stock_is_not_reported_with_its_last_move() -> None:
             _etf("3033", "HKEX", 0.1, currency="HKD"),
         ]
     }
-    catalysts, status = _scan(_FakeMarkets(TUESDAY_EVENING, rows), "hongkong")
+    catalysts, status = _scan(_FakeMarkets(ASIA_OPEN, rows), "hongkong")
     assert _tickers(catalysts) == {"0981.HK"}
     assert "no benchmark" not in status.detail  # dropped for its age, not for lack of a comparison
 
@@ -495,25 +553,19 @@ def test_halted_stock_is_not_reported_with_its_last_move() -> None:
 def test_stock_that_last_traded_yesterday_is_measured_against_yesterdays_benchmark() -> None:
     monday_open = int(datetime(2026, 12, 21, 14, 30, tzinfo=UTC).timestamp())
     rows = {"america": [_stock("PAUSEX", "NASDAQ", 9.0, time=monday_open), *_us_benchmarks(-2.5, 3.9)]}
-    catalysts, _status = _scan(_FakeMarkets(TUESDAY_EVENING, rows), "america")
+    catalysts, _status = _scan(_FakeMarkets(US_ONLY_OPEN, rows), "america")
     assert len(catalysts) == 1 and "+5.1% vs SMH" in catalysts[0].label  # 9.0 - 3.9, not 9.0 + 2.5
 
 
-@pytest.mark.parametrize(
-    "home, home_exchange, region, etf, us, suffix",
-    [("ASML", "EURONEXT", "netherlands", "TDT", "ASML", ".AS"), ("SAP", "XETR", "germany", "EXS1", "SAP", ".DE")],
-)
-def test_both_listings_of_a_company_share_one_alert_id(
-    home: str, home_exchange: str, region: str, etf: str, us: str, suffix: str
-) -> None:
-    """Europe reports the move in the morning, New York the same move in the afternoon."""
-    benchmark = _etf(etf, home_exchange, 0.1, currency="EUR")
-    home_row = _stock(home, home_exchange, 7.0, currency="EUR")
-    morning = _FakeMarkets(datetime(2026, 12, 22, 10, 0, tzinfo=UTC), {region: [home_row, benchmark]})
-    evening = _FakeMarkets(TUESDAY_EVENING, {"america": [_stock(us, "NASDAQ", 7.0, type="dr"), *_us_benchmarks()]})
-    first, second = _scan(morning, region)[0], _scan(evening, "america")[0]
-    assert (first[0].ticker, second[0].ticker) == (home + suffix, us)
-    assert first[0].catalyst_id == second[0].catalyst_id
+def test_monday_in_asia_uses_the_damped_regional_benchmark() -> None:
+    """During Asia open hours when US is closed, TSMC uses the damped Taiwan ETF (`0.60 * TW50`)."""
+    tsmc = _stock("2330", "TWSE", 9.0, description="Taiwan Semiconductor Manufacturing", currency="TWD", market_cap_basic=27e12)
+    rows = {"taiwan": [tsmc, _etf("0050", "TWSE", 3.0, currency="TWD")]}
+    markets = _FakeMarkets(datetime(2026, 12, 21, 4, 0, tzinfo=UTC), rows)
+    catalysts, _status = _scan(markets, "america", "taiwan")
+    assert [c.ticker for c in catalysts] == ["2330.TW"]
+    assert "+7.2% vs TW50" in catalysts[0].label  # 9.0 - 0.6 x 3.0
+    assert not any(region == "america" for region, _body in markets.posts)
 
 
 # --- Selection and strength ------------------------------------------------------------------------------
@@ -522,72 +574,102 @@ def test_both_listings_of_a_company_share_one_alert_id(
 @pytest.mark.parametrize("max_items", [4, 6, 8, 10, 12, 15, 18])
 @pytest.mark.parametrize("us_move, foreign_move", [(9.0, 6.0), (6.0, 9.0)])
 def test_us_and_international_slots_are_honoured(max_items: int, us_move: float, foreign_move: float) -> None:
-    def foreign(exchange: str, first: int, fx: float) -> list[dict[str, Any]]:
-        fields = {"currency": {"TWSE": "TWD", "TSE": "JPY", "KRX": "KRW"}[exchange], "close": 5000.0}
-        return [_stock(str(first + i), exchange, foreign_move - 0.05 * i, market_cap_basic=60e9 * fx, **fields) for i in range(4)]
+    def foreign(exchange: str, prefix: str, cur: str, fx: float) -> list[dict[str, Any]]:
+        fields = {"currency": cur, "close": 120.0}
+        return [
+            _stock(f"{prefix}{i}", exchange, foreign_move - 0.05 * i, market_cap_basic=60e9 * fx, **fields)
+            for i in range(4)
+        ]
 
     rows = {
         "america": [_stock(f"US{i:02d}X", "NASDAQ", us_move - 0.05 * i) for i in range(20)] + _us_benchmarks(),
-        "taiwan": [*foreign("TWSE", 2400, 32.5), _etf("0050", "TWSE", 0.1)],
-        "japan": [*foreign("TSE", 6800, 155.0), _etf("1321", "TSE", 0.1)],
-        "korea": [*foreign("KRX", 100100, 1400.0), _etf("069500", "KRX", 0.1)],
+        "netherlands": [*foreign("EURONEXT", "NL", "EUR", 0.92), _etf("TDT", "EURONEXT", 0.1, currency="EUR")],
+        "germany": [*foreign("XETR", "DE", "EUR", 0.92), _etf("EXS1", "XETR", 0.1, currency="EUR")],
+        "uk": [*foreign("LSE", "UK", "GBX", 0.79), _etf("ISF", "LSE", 0.1, currency="GBX")],
     }
-    catalysts, _status = _scan(_FakeMarkets(TUESDAY_EVENING, rows), *rows, max_items=max_items)
+    catalysts, _status = _scan(_FakeMarkets(EU_US_OVERLAP, rows), *rows, max_items=max_items)
     international = sum("." in c.ticker for c in catalysts)
     assert (len(catalysts) - international, international) == (max_items - max_items // 3, max_items // 3)
 
 
 def test_candidates_rejected_during_enrichment_are_replaced_by_the_next_best() -> None:
     """Car makers only count as tech when their headlines say so, which is not known when slots are given out."""
-    car = {"description": "Plain Motors", "sector": "Consumer Durables", "industry": "Motor Vehicles"}
-    yen = {"currency": "JPY", "close": 5000.0, "market_cap_basic": 9e12}
     rows = {
         "america": [_stock(f"US{i}X", "NASDAQ", 5.0) for i in range(2)]
-        + [_stock(f"CAR{i}", "NYSE", 9.0, **car) for i in range(4)]
+        + [
+            _stock(
+                f"CAR{i}",
+                "NYSE",
+                9.0,
+                description=f"Carmaker{i} Motors",
+                sector="Consumer Durables",
+                industry="Motor Vehicles",
+            )
+            for i in range(4)
+        ]
         + _us_benchmarks(),
-        "japan": [_stock(str(6800 + i), "TSE", 6.0, **yen) for i in range(5)] + [_etf("1321", "TSE", 0.1)],
+        "germany": [
+            _stock(f"DE{i:02d}X", "XETR", 6.0, currency="EUR", market_cap_basic=60e9 * 0.92)
+            for i in range(5)
+        ]
+        + [_etf("EXS1", "XETR", 0.1, currency="EUR")],
     }
-    catalysts, _status = _scan(_FakeMarkets(TUESDAY_EVENING, rows), "america", "japan", max_items=6)
+    catalysts, _status = _scan(_FakeMarkets(EU_US_OVERLAP, rows), "america", "germany", max_items=6)
     assert len(catalysts) == 6 and not any(c.ticker.startswith("CAR") for c in catalysts)
     assert [c.catalyst_strength for c in catalysts] == sorted((c.catalyst_strength for c in catalysts), reverse=True)
 
 
-@pytest.mark.parametrize("market, rejected", [("america", "US0X"), ("japan", "6800.T")])
+@pytest.mark.parametrize("market, rejected", [("america", "US0X"), ("germany", "DE0X.DE")])
 def test_rejected_candidate_is_replaced_from_its_own_side(market: str, rejected: str) -> None:
     """A retail chain with "data center" in its name passes TradingView's scan until rejected post-headlines."""
-    yen = {"currency": "JPY", "close": 5000.0, "market_cap_basic": 9e12}
     rows = {
         "america": [_stock(f"US{i}X", "NASDAQ", 5.0) for i in range(8)] + _us_benchmarks(),
-        "japan": [_stock(str(6800 + i), "TSE", 6.0, **yen) for i in range(8)] + [_etf("1321", "TSE", 0.1)],
+        "germany": [
+            _stock(f"DE{i}X", "XETR", 6.0, currency="EUR", market_cap_basic=60e9 * 0.92)
+            for i in range(8)
+        ]
+        + [_etf("EXS1", "XETR", 0.1, currency="EUR")],
     }
     retail_decoy = {"description": "Data Center Retail", "sector": "Retail Trade", "industry": "Specialty Stores"}
     rows[market][0].update(retail_decoy, change=9.0)
-    markets = _FakeMarkets(TUESDAY_EVENING, rows)
-    catalysts, _status = _scan(markets, "america", "japan", max_items=6)
+    markets = _FakeMarkets(EU_US_OVERLAP, rows)
+    catalysts, _status = _scan(markets, "america", "germany", max_items=6)
     assert rejected in markets.quote_pages and rejected not in _tickers(catalysts)
-    japanese = sum(c.ticker.endswith(".T") for c in catalysts)
-    assert (len(catalysts) - japanese, japanese) == (4, 2)
+    german = sum(c.ticker.endswith(".DE") for c in catalysts)
+    assert (len(catalysts) - german, german) == (4, 2)
 
 
 def test_no_slot_stays_empty_while_the_other_side_has_clear_tech_stocks() -> None:
-    """Trying every unclear US stock first would use up the attempts before reaching Japan's chip makers."""
-    car = {"description": "Plain Motors", "sector": "Consumer Durables", "industry": "Motor Vehicles"}
-    yen = {"currency": "JPY", "close": 5000.0, "market_cap_basic": 9e12}
+    """Trying every unclear US stock first would use up the attempts before reaching Germany's chip makers."""
     rows = {
         "america": [_stock(f"US{i}X", "NASDAQ", 5.0) for i in range(3)]
-        + [_stock(f"CAR{i:02d}", "NYSE", 9.0, **car) for i in range(20)]
+        + [
+            _stock(
+                f"CAR{i:02d}",
+                "NYSE",
+                9.0,
+                description=f"AutoBrand{i:02d} Motors",
+                sector="Consumer Durables",
+                industry="Motor Vehicles",
+            )
+            for i in range(20)
+        ]
         + _us_benchmarks(),
-        "japan": [_stock(str(6800 + i), "TSE", 6.0, **yen) for i in range(9)] + [_etf("1321", "TSE", 0.1)],
+        "germany": [
+            _stock(f"DE{i:02d}X", "XETR", 6.0, currency="EUR", market_cap_basic=60e9 * 0.92)
+            for i in range(9)
+        ]
+        + [_etf("EXS1", "XETR", 0.1, currency="EUR")],
     }
-    catalysts, _status = _scan(_FakeMarkets(TUESDAY_EVENING, rows), "america", "japan", max_items=12)
-    japanese = sum(c.ticker.endswith(".T") for c in catalysts)
-    assert (len(catalysts) - japanese, japanese) == (3, 9)
+    catalysts, _status = _scan(_FakeMarkets(EU_US_OVERLAP, rows), "america", "germany", max_items=12)
+    german = sum(c.ticker.endswith(".DE") for c in catalysts)
+    assert (len(catalysts) - german, german) == (3, 9)
 
 
 def test_market_cap_bonus_is_added_to_the_base_strength() -> None:
     sizes = {"SMALLX": 1.0e9, "MIDX": 100e9, "MEGAX": 2e12}
     rows = {"america": [_stock(s, "NASDAQ", 5.0, market_cap_basic=cap) for s, cap in sizes.items()] + _us_benchmarks(0.0)}
-    catalysts, _status = _scan(_FakeMarkets(TUESDAY_EVENING, rows), "america")
+    catalysts, _status = _scan(_FakeMarkets(US_ONLY_OPEN, rows), "america")
     strength = {c.ticker: c.catalyst_strength for c in catalysts}
     base = 22.0 + 5.0 * 4.2 + (5.0 / (2.8 / 1.4)) * 8.0 + 0.8 * 10.0
     assert strength == {"SMALLX": base, "MIDX": base + 6.0, "MEGAX": base + 8.0}
