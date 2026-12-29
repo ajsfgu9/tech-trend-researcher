@@ -6,8 +6,8 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
 
 1. Strict Fail-Closed 72h Freshness Gate & Noise-URL Hygiene (`src/time_utils.py`):
    - Parses RFC 2822 RSS dates, ISO-8601, scraped web strings, and Unix epochs.
-   - Rejects stale published_at even when created_at is today, fails closed on
-     unparseable timestamps, and catches stale URL dates (Nature DOIs, DIGITIMES IDs,
+   - Rejects stale published_at even when created_at is today, rejects future-dated timestamps,
+     fails closed on unparseable timestamps, and catches stale URL dates (Nature DOIs, DIGITIMES IDs,
      Techmeme dates, arXiv IDs, `/YYYY/MM/DD/` paths).
    - Filters automated GitHub CI/nightly/commit-counter tags (`ciflow/*`, `viable/strict/*`,
      `trunk/*`, `b130xx`, `-rc2`) and already-live `x.com`/`twitter.com` status links.
@@ -27,12 +27,14 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      suppressing PR/survey anisotropy leakage smoothly without downgrading verified lexical rigor.
    - Convex Upstream Domain-Bot Conviction (0-14): smooth convex curve `14 * ((rel - 6.5) / 3.5)^1.35`
      giving `7.0+` items a fair entry path while decisively separating `9.0+` breakthroughs.
-   - Dense Multi-Source / Cross-Bot Convergence (0-11) & Corpus Novelty vs. 14-Day Archive (0-10).
-   - Primary Research & Specialist Source Asymmetry (0-9).
+   - Dense Multi-Source / Cross-Bot Convergence (0-11) & Balanced Multi-Bot Corpus Novelty vs.
+     14-Day Archive (0-10).
+   - Host-Aware Primary Research & Specialist Source Asymmetry (0-9).
    - Substance-Gated & Context-Aware X Liquidity Bridge (0-9): unlocked smoothly via continuous
      `substance_confidence` (no binary cliff at `-0.06`), capped at `2.0` for corporate PR
      or clear routine surveys, and guarded against robotics "arm", electrical "18A",
-     "meta-learning", and satellite "constellation" false positives.
+     "meta-learning", satellite "constellation", clinical "wet AMD", and "Rubin Observatory"
+     false positives.
    - X-Aligned Freshness Decay (0-11, H = 24h) + Macro Wave Adjacency (+4 / -4) +
      External-Saturation Disqualification (drops stories already viral in Output 1) +
      Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22) + Routine Academic/Survey
@@ -58,6 +60,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -67,6 +70,7 @@ import numpy as np
 
 from src.external_collectors import canonicalize_url
 from src.llm_client import DualLLMClient
+from src.market_taxonomy import _is_amd_company_mention, _is_nvidia_rubin_mention
 from src.models import BotDBItem, ExternalTrendCluster, PreViralPick
 from src.similarity import (
     EmbeddingEngine,
@@ -80,8 +84,9 @@ from src.trend_detector import _artifact_key
 log = logging.getLogger(__name__)
 
 # High-liquidity X entities mapped to ticker labels for out-of-network X reach.
-# Ambiguous bare words (`arm`, `18a`, `a16`, `constellation`) use explicit silicon/company forms
-# or contextual regexes so robotics arms, electrical currents, and satellite constellations never false-trigger.
+# Ambiguous bare words (`arm`, `18a`, `a16`, `constellation`, `amd`, `rubin`, `meta`) use
+# explicit silicon/company forms or contextual regexes so robotics arms, electrical currents,
+# satellite constellations, macular degeneration, and Rubin Observatory never false-trigger.
 ENTITY_TO_CASHTAG: dict[str, str] = {
     "nvidia": "$NVDA",
     "blackwell": "$NVDA",
@@ -382,6 +387,20 @@ PRIMARY_HIGH_ASYMMETRY_SOURCES: tuple[str, ...] = (
     "acm",
     "openreview",
 )
+PRIMARY_HIGH_ASYMMETRY_DOMAINS: frozenset[str] = frozenset(
+    {
+        "arxiv.org",
+        "biorxiv.org",
+        "medrxiv.org",
+        "github.com",
+        "huggingface.co",
+        "nature.com",
+        "science.org",
+        "ieee.org",
+        "acm.org",
+        "openreview.net",
+    }
+)
 
 SPECIALIST_TRADE_SOURCES: tuple[str, ...] = (
     "semiconductor engineering",
@@ -403,6 +422,25 @@ SPECIALIST_TRADE_SOURCES: tuple[str, ...] = (
     "therobotreport",
     "robot report",
 )
+SPECIALIST_TRADE_DOMAINS: frozenset[str] = frozenset(
+    {
+        "semiengineering.com",
+        "semianalysis.com",
+        "servethehome.com",
+        "chipsandcheese.com",
+        "trendforce.com",
+        "digitimes.com",
+        "eetimes.com",
+        "tomshardware.com",
+        "nextplatform.com",
+        "hpcwire.com",
+        "world-nuclear-news.org",
+        "thequantuminsider.com",
+        "fiercebiotech.com",
+        "endpts.com",
+        "therobotreport.com",
+    }
+)
 
 MAINSTREAM_SATURATED_SOURCES: tuple[str, ...] = (
     "the verge",
@@ -420,6 +458,24 @@ MAINSTREAM_SATURATED_SOURCES: tuple[str, ...] = (
     "mashable",
     "gizmodo",
 )
+MAINSTREAM_SATURATED_DOMAINS: frozenset[str] = frozenset(
+    {
+        "theverge.com",
+        "techcrunch.com",
+        "cnet.com",
+        "engadget.com",
+        "zdnet.com",
+        "wired.com",
+        "reuters.com",
+        "bloomberg.com",
+        "cnbc.com",
+        "forbes.com",
+        "businessinsider.com",
+        "yahoo.com",
+        "mashable.com",
+        "gizmodo.com",
+    }
+)
 
 # Already-public social/aggregator feeds (lower pre-viral edge, softly calibrated rather than banned)
 AGGREGATOR_PUBLIC_SOURCES: tuple[str, ...] = (
@@ -429,6 +485,13 @@ AGGREGATOR_PUBLIC_SOURCES: tuple[str, ...] = (
     "show hn",
     "ask hn",
     "techmeme",
+)
+AGGREGATOR_PUBLIC_DOMAINS: frozenset[str] = frozenset(
+    {
+        "news.ycombinator.com",
+        "ycombinator.com",
+        "techmeme.com",
+    }
 )
 
 _HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\b", re.IGNORECASE)
@@ -440,6 +503,7 @@ REEVAL_QUANT_JUMP_DELTA = 8.0
 DEFAULT_SEMANTIC_MARGIN_SCALE = 0.15
 MIN_SEMANTIC_MARGIN_SCALE = 0.10
 MAX_SEMANTIC_MARGIN_SCALE = 0.22
+MAX_ARCHIVE_NOVELTY_ITEMS = 3000
 
 
 @dataclass
@@ -526,6 +590,10 @@ def _extract_entities_and_cashtags(low_text: str) -> tuple[list[str], list[str]]
     for ent, tag in ENTITY_TO_CASHTAG.items():
         if ent == "meta":
             matched = bool(_META_COMPANY_RE.search(low_text))
+        elif ent == "amd":
+            matched = _is_amd_company_mention(low_text)
+        elif ent == "rubin":
+            matched = _is_nvidia_rubin_mention(low_text)
         else:
             matched = bool(re.search(rf"(?<![a-z0-9-]){re.escape(ent)}(?![a-z0-9-])", low_text))
         if matched:
@@ -553,27 +621,91 @@ def _extract_entities_and_cashtags(low_text: str) -> tuple[list[str], list[str]]
     return entities, cashtags
 
 
+def _host_matches_domains(host: str, domains: frozenset[str]) -> bool:
+    if not host:
+        return False
+    return host in domains or any(host.endswith(f".{d}") for d in domains)
+
+
+def _text_matches_source_names(src_meta: str, names: tuple[str, ...]) -> bool:
+    if not src_meta:
+        return False
+    for name in names:
+        if re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", src_meta):
+            return True
+    return False
+
+
 def _score_source_asymmetry(item: BotDBItem) -> tuple[float, str]:
-    src = f"{item.source} {item.source_type} {item.url}".lower()
+    """Score source information asymmetry strictly on URL host + source metadata (never URL path substrings)."""
+    host = urlsplit((item.url or "").strip()).netloc.lower().removeprefix("www.")
     src_only = (item.source or "").strip().lower()
+    src_type = (item.source_type or "").strip().lower()
+    src_meta = f"{src_only} {src_type}".strip()
+
     # Softly calibrate HN/Techmeme-sourced DB items (already visible on aggregators, still allowed on merit)
     if (
-        any(k in src for k in AGGREGATOR_PUBLIC_SOURCES)
+        _host_matches_domains(host, AGGREGATOR_PUBLIC_DOMAINS)
+        or _text_matches_source_names(src_meta, AGGREGATOR_PUBLIC_SOURCES)
         or src_only in {"hn", "hn_algolia"}
         or bool(_HN_PREFIX_RE.match((item.title or "").strip()))
     ):
         return 2.5, ""
-    if any(k in src for k in PRIMARY_HIGH_ASYMMETRY_SOURCES) or item.source_type.lower() in {
-        "research",
-        "preprint",
-        "github_release",
-    }:
+    if (
+        _host_matches_domains(host, PRIMARY_HIGH_ASYMMETRY_DOMAINS)
+        or _text_matches_source_names(src_meta, PRIMARY_HIGH_ASYMMETRY_SOURCES)
+        or src_type in {"research", "preprint", "github_release"}
+    ):
         return 9.0, "Primary engineering/research source"
-    if any(k in src for k in SPECIALIST_TRADE_SOURCES) or "specialist" in item.source_type.lower():
+    if (
+        _host_matches_domains(host, SPECIALIST_TRADE_DOMAINS)
+        or _text_matches_source_names(src_meta, SPECIALIST_TRADE_SOURCES)
+        or "specialist" in src_type
+    ):
         return 7.5, "Specialist trade intelligence"
-    if any(k in src for k in MAINSTREAM_SATURATED_SOURCES):
+    if (
+        _host_matches_domains(host, MAINSTREAM_SATURATED_DOMAINS)
+        or _text_matches_source_names(src_meta, MAINSTREAM_SATURATED_SOURCES)
+    ):
         return 1.5, ""
     return 5.0, ""
+
+
+def _select_balanced_archive_items(
+    raw_archive: list[tuple[datetime, BotDBItem]],
+    max_items: int = MAX_ARCHIVE_NOVELTY_ITEMS,
+) -> list[BotDBItem]:
+    """Select historical archive items evenly across all bots (newest-first round-robin)
+    so high-volume bots can never crowd out other bots from novelty comparison."""
+    if not raw_archive or max_items <= 0:
+        return []
+
+    by_bot: dict[str, list[tuple[datetime, BotDBItem]]] = defaultdict(list)
+    seen_keys: set[str] = set()
+    for eff_dt, item in sorted(raw_archive, key=lambda pair: pair[0], reverse=True):
+        dk = _url_dedup_key(item.url)
+        if dk and dk in seen_keys:
+            continue
+        if dk:
+            seen_keys.add(dk)
+        by_bot[item.bot_name or "default"].append((eff_dt, item))
+
+    bot_names = sorted(by_bot.keys())
+    selected: list[BotDBItem] = []
+    idx = 0
+    while len(selected) < max_items:
+        added_any = False
+        for bname in bot_names:
+            bucket = by_bot[bname]
+            if idx < len(bucket):
+                selected.append(bucket[idx][1])
+                added_any = True
+                if len(selected) >= max_items:
+                    break
+        if not added_any:
+            break
+        idx += 1
+    return selected
 
 
 def _build_semantic_eval_text(item: BotDBItem) -> str:
@@ -821,10 +953,6 @@ def _score_candidate(
         sem_neg_conf = max(pr_neg_conf, survey_neg_conf)
 
     # --- 1. Semantic Breakthrough & X Debate Depth (0-20 pts) ---
-    # Pure semantic bonus requires positive contrastive margin (`margin > 0`), while verified
-    # lexical/bottleneck depth tapers smoothly across the uncertainty band `[-0.10, +0.04]`
-    # instead of dropping off a cliff at `0.0` (dry breakthroughs survive to LLM review, while
-    # clear PR/surveys at `margin <= -0.10` or `sem_neg_conf == 1.0` still score 0.0).
     mech_hits = list(dict.fromkeys(m.lower() for m in TECH_MECHANISM_RE.findall(text)))
     bottleneck_depth = 3.0 if len((item.bottleneck_addressed or "").strip()) >= 24 else 0.0
     tech_depth = 1.5 if len((item.specific_tech or "").strip()) >= 12 else 0.0
@@ -850,10 +978,6 @@ def _score_candidate(
             drivers.append(f"Mechanism/debate: {', '.join(mech_hits[:2])}")
 
     # --- 2. Empirical Proof & Copy-Link / DM-Share Density (0-16 pts) ---
-    # Hard numeric/unit extraction remains structural (regex excels at `46%` vs `2%`),
-    # while dense semantic proof uses contrastive margin (`proof_sim - neg_sim`) and smooth
-    # negative dampening so PR/surveys never harvest anisotropy points and verified lexical
-    # rigor is never downgraded on non-PR/non-survey items.
     metrics = list(dict.fromkeys(m.strip() for m in QUANT_BENCHMARK_RE.findall(text)))
     rigor_hits = list(dict.fromkeys(m.lower() for m in EMPIRICAL_RIGOR_RE.findall(text)))
     metric_pts = min(9.0, 5.5 + 2.0 * (len(metrics) - 1)) if metrics else 0.0
@@ -887,7 +1011,6 @@ def _score_candidate(
         drivers.append(f"Copy-link metric: {', '.join(metrics[:2])}")
 
     # --- 3. Convex Upstream Domain-Bot Technical Conviction (0-14 pts) ---
-    # Anchored at 6.5 so `rel=7.0-7.9` items get a smooth entry while `9.0+` breakthroughs separate cleanly.
     rel_norm = max(0.0, min(1.0, (float(item.relevance_score) - 6.5) / 3.5))
     db_conv_pts = round(14.0 * (rel_norm ** 1.35), 2)
 
@@ -921,8 +1044,6 @@ def _score_candidate(
         drivers.append(asym_label)
 
     # --- 7. Substance-Gated & Context-Aware X Liquidity / Ecosystem Bridge (0-9 pts) ---
-    # Continuous `substance_confidence` eliminates the abrupt -13pt cliff at `-0.06` while
-    # keeping hard caps on explicit PR fluff, zero-evidence items, and clear PR/surveys.
     fluff_hits = PR_FLUFF_RE.findall(text)
     entities, cashtags = _extract_entities_and_cashtags(low)
     has_engineering_metric = any(not m.lstrip().startswith("$") for m in metrics)
@@ -1201,9 +1322,10 @@ def select_previral_standalone_picks(
     )
 
     fresh_by_key: dict[str, _FreshCandidate] = {}
-    archive_items: list[BotDBItem] = []
+    raw_archive_items: list[tuple[datetime, BotDBItem]] = []
     rejected_stale = 0
     rejected_unparseable = 0
+    rejected_future = 0
     rejected_automated_tag = 0
     rejected_already_on_x = 0
 
@@ -1230,11 +1352,13 @@ def select_previral_standalone_picks(
         if not is_fresh or eff_dt is None or age_h is None:
             if reason in {"unparseable_published_at", "missing_timestamp"}:
                 rejected_unparseable += 1
+            elif reason in {"future_published_at", "future_created_at"}:
+                rejected_future += 1
             else:
                 rejected_stale += 1
-                # Valid older DB items serve as the historical baseline for corpus novelty scoring
-                if eff_dt is not None and len(archive_items) < 600:
-                    archive_items.append(item)
+                # Valid older DB items serve as the balanced multi-bot archive baseline for novelty
+                if eff_dt is not None:
+                    raw_archive_items.append((eff_dt, item))
             continue
 
         dedup_key = _url_dedup_key(item.url)
@@ -1265,17 +1389,27 @@ def select_previral_standalone_picks(
             fresh_by_key[dedup_key] = cand
 
     fresh_candidates = list(fresh_by_key.values())
+    archive_items = _select_balanced_archive_items(raw_archive_items, max_items=MAX_ARCHIVE_NOVELTY_ITEMS)
 
-    if rejected_unparseable or rejected_stale or rejected_automated_tag or rejected_already_on_x:
+    if (
+        rejected_unparseable
+        or rejected_stale
+        or rejected_future
+        or rejected_automated_tag
+        or rejected_already_on_x
+    ):
         log.info(
             "Track 2B strict %dh gate: %d fresh candidate(s), %d rejected stale, "
-            "%d rejected unparseable/missing date, %d automated CI/build tags, %d already-on-X URLs.",
+            "%d rejected future-dated, %d rejected unparseable/missing date, "
+            "%d automated CI/build tags, %d already-on-X URLs (archive=%d).",
             lookback_hours,
             len(fresh_candidates),
             rejected_stale,
+            rejected_future,
             rejected_unparseable,
             rejected_automated_tag,
             rejected_already_on_x,
+            len(archive_items),
         )
 
     if not fresh_candidates:

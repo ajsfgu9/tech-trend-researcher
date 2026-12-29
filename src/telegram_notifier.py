@@ -154,7 +154,7 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
     catalyst_matches = out2.get("catalyst_context_matches") or []
     if catalyst_matches:
         lines.append("📈 <b>MARKET / POLYMARKET CATALYST CONTEXT</b>")
-        for cm in catalyst_matches[:4]:
+        for cm in catalyst_matches[:5]:
             url = str(cm.get("url") or "")
             title = _esc(_truncate(str(cm.get("title") or ""), 95))
             title_link = _safe_html_link(url, title)
@@ -169,6 +169,37 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
             overview = _brief_overview(cm.get("why_it_matters"), cm.get("bottleneck_addressed"), max_len=120)
             if overview:
                 lines.append(f"• {_esc(overview)}")
+            lines.append("")
+
+    llm_failures = out2.get("llm_verification_failures") or []
+    if llm_failures:
+        lines.extend(
+            [
+                "━━━━━━━━━━━━━━━━━━━━",
+                "⚠️ <b>LLM VERIFICATION FAILURES (HELD — NOT AUTO-PUBLISHED)</b>",
+                "━━━━━━━━━━━━━━━━━━━━",
+                f"• <b>Held Count:</b> <code>{len(llm_failures)}</code> candidate(s) failed LLM verification after retries and were neither auto-published nor silently dropped:",
+                "",
+            ]
+        )
+        for fail in llm_failures[:8]:
+            url = str(fail.get("url") or "")
+            title = _esc(_truncate(str(fail.get("title") or ""), 90))
+            title_link = _safe_html_link(url, title)
+            track = _esc(str(fail.get("track") or "LLM Verify"))
+            bot = _esc(str(fail.get("bot_name") or "db"))
+            item_id = _esc(str(fail.get("db_item_id") or "?"))
+            target = _esc(_truncate(str(fail.get("target_label") or ""), 75))
+            attempts = int(fail.get("attempts") or 0)
+            err = _esc(_truncate(redact_secrets(str(fail.get("error") or "LLM unavailable")), 110))
+            lines.append(
+                f"🛑 <b>[{track} | {bot} #{item_id}] {title_link}</b>\n"
+                f"• Target: <code>{target}</code> | Retries: <code>{attempts}</code>\n"
+                f"• Reason: <code>{err}</code>"
+            )
+            lines.append("")
+        if len(llm_failures) > 8:
+            lines.append(f"<i>…and {len(llm_failures) - 8} more held verification failure(s) in JSON/Markdown report.</i>")
             lines.append("")
 
     previral_picks = out2.get("previral_standalone_picks") or []
@@ -220,7 +251,7 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
                 "━━━━━━━━━━━━━━━━━━━━",
             ]
         )
-        for cc in conv_clusters[:4]:
+        for cc in conv_clusters[:5]:
             lead_url = str(cc.get("lead_url") or "")
             label = _esc(_truncate(str(cc.get("label") or ""), 95))
             title_link = _safe_html_link(lead_url, label)

@@ -23,6 +23,7 @@ from src.security_utils import (
     check_dotenv_permissions,
     escape_markdown_cell,
     install_log_redaction,
+    redact_secrets,
     sanitize_url_for_markdown,
 )
 from src.similarity import EmbeddingEngine
@@ -158,6 +159,27 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
                 f"**{cm.get('context_score', 0):.1f}** | {title_md} | `{ents}` |"
             )
 
+    llm_failures = out2.get("llm_verification_failures") or []
+    if llm_failures:
+        lines.extend(
+            [
+                "",
+                "## LLM Verification Failures (Held — Not Auto-Published)",
+                "",
+                "| Track | Bot DB | ID | Title | Target | Retries | Error |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for fail in llm_failures:
+            title_md = _md_link(fail.get("title", ""), fail.get("url", ""), max_len=48)
+            err_md = escape_markdown_cell(redact_secrets(str(fail.get("error") or "-")), max_len=80)
+            lines.append(
+                f"| `{escape_markdown_cell(fail.get('track') or '-')}` | "
+                f"`{escape_markdown_cell(fail.get('bot_name') or '-')}` | `{escape_markdown_cell(fail.get('db_item_id') or '-')}` | "
+                f"{title_md} | {escape_markdown_cell(fail.get('target_label') or '-', max_len=44)} | "
+                f"`{int(fail.get('attempts') or 0)}` | `{err_md}` |"
+            )
+
     previral = out2.get("previral_standalone_picks") or []
     lines.extend(
         [
@@ -229,6 +251,8 @@ def run_pipeline(
     min_match_utility: float = 32.0,
     match_mmr_lambda: float = 0.72,
     max_track2a_matches: int = 15,
+    track2a_verdict_cache_hours: float | None = None,
+    llm_verify_max_retries: int | None = None,
     catalyst_lookback_hours: int = 168,
     catalyst_min_relevance: float = 7.5,
     max_catalyst_context_matches: int = 5,
@@ -308,7 +332,7 @@ def run_pipeline(
     for cluster in display_trends[:max_llm_trend_analyses]:
         cluster.llm_analysis = llm.analyze_external_trend(cluster)
 
-    # Step 4A: Track 2A — Discovery-first Utility & full-corpus topic/cluster MMR cross-matching
+    # Step 4A: Track 2A — Discovery-first Utility, TTL verdict cache & fail-closed MMR cross-matching
     db_matches = match_db_items_to_external_trends(
         external_trends=all_external_trends,
         db_items=db_items,
@@ -321,10 +345,13 @@ def run_pipeline(
         max_matches=max_track2a_matches,
         min_match_utility=min_match_utility,
         mmr_lambda=match_mmr_lambda,
+        verdict_cache_ttl_hours=track2a_verdict_cache_hours,
+        verify_max_retries=llm_verify_max_retries,
     )
 
     # Step 4A-Catalyst: Entity-Catalyst Reverse Retrieval for active L3 market/Polymarket shocks
     matched_urls = {str(m.get("url") or "") for m in db_matches.get("matched_database_items", [])}
+    catalyst_verification_failures: list[dict[str, Any]] = []
     catalyst_matches = retrieve_catalyst_db_context(
         catalysts=live_catalysts,
         db_items=db_items,
@@ -336,9 +363,18 @@ def run_pipeline(
         min_relevance=catalyst_min_relevance,
         max_total_matches=max_catalyst_context_matches,
         cooldown_hours=catalyst_cooldown_hours,
+        verify_max_retries=llm_verify_max_retries,
+        verification_failures_out=catalyst_verification_failures,
     )
     db_matches["catalyst_context_matches"] = catalyst_matches
     db_matches["catalyst_context_count"] = len(catalyst_matches)
+
+    all_llm_verification_failures = (
+        list(db_matches.get("llm_verification_failures") or [])
+        + catalyst_verification_failures
+    )
+    db_matches["llm_verification_failures"] = all_llm_verification_failures
+    db_matches["llm_verification_failure_count"] = len(all_llm_verification_failures)
 
     # Step 4B: Track 2B — Silence-by-default Dense-Semantic Tech Breakthrough × X Phoenix engine (<=72h)
     previral_exclude_urls = matched_urls | {
@@ -415,14 +451,15 @@ def run_pipeline(
 
     log.info(
         "Run complete (%s): Output 1 = %d external trend(s) (matched against %d); "
-        "Output 2A = %s (%d match(es), %d catalyst context); Output 2B = %d pre-viral X pick(s); "
-        "Output 2C = %d specialist convergence cluster(s).",
+        "Output 2A = %s (%d match(es), %d catalyst context, %d held LLM verification failure(s)); "
+        "Output 2B = %d pre-viral X pick(s); Output 2C = %d specialist convergence cluster(s).",
         trigger_reason,
         len(display_trends),
         len(all_external_trends),
         db_matches["has_viral_db_matches"],
         db_matches["matched_count"],
         len(catalyst_matches),
+        len(all_llm_verification_failures),
         len(previral_picks),
         len(specialist_conv),
     )
@@ -482,6 +519,8 @@ def main() -> None:
     )
 
     def _execute(reason: str) -> None:
+        raw_vr = os.getenv("LLM_VERIFY_MAX_RETRIES", "").strip()
+        verify_retries = int(raw_vr) if raw_vr else None
         run_pipeline(
             db_configs=db_configs,
             state_db_path=state_db,
@@ -498,6 +537,8 @@ def main() -> None:
             min_match_utility=float(os.getenv("MIN_MATCH_UTILITY", "32.0")),
             match_mmr_lambda=float(os.getenv("MATCH_MMR_LAMBDA", "0.72")),
             max_track2a_matches=int(os.getenv("MAX_TRACK2A_MATCHES", "15")),
+            track2a_verdict_cache_hours=float(os.getenv("TRACK2A_VERDICT_CACHE_HOURS", "6")),
+            llm_verify_max_retries=verify_retries,
             catalyst_lookback_hours=int(os.getenv("CATALYST_LOOKBACK_HOURS", "168")),
             catalyst_min_relevance=float(os.getenv("CATALYST_MIN_RELEVANCE", "7.5")),
             max_catalyst_context_matches=int(os.getenv("MAX_CATALYST_CONTEXT_MATCHES", "5")),
