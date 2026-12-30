@@ -43,7 +43,7 @@ from src.similarity import EmbeddingEngine, compute_tfidf_sparse, weighted_lexic
 from src.specialist_convergence import detect_specialist_convergence
 from src.state_store import StateStore
 from src.telegram_notifier import format_telegram_report_html
-from src.trend_detector import detect_external_trends
+from src.trend_detector import _causal_layer_order_factor, detect_external_trends
 
 NOW = datetime.now(timezone.utc)
 
@@ -316,6 +316,36 @@ def test_output1_acceleration_is_signed_and_immune_to_4_minute_jitter(tmp_path) 
         > by_label["Alpha steady optics"].trend_score
         > by_label["Gamma stall ceramics"].trend_score
     )
+
+
+@pytest.mark.parametrize("platform", ["hf_trending_models", "hf_trending_spaces", "techmeme", "market_anomaly", "polymarket"])
+def test_a_score_that_states_a_level_fades_only_when_it_drops(tmp_path, platform: str) -> None:
+    store = StateStore(str(tmp_path / "s.db"))
+    later = (NOW + timedelta(hours=1)).isoformat()
+    levels = {"holds": 100.0, "doubles": 200.0, "drops": 40.0}
+    for name in levels:
+        store.record_snapshot(f"{platform}_{name}", platform, NOW.isoformat(), 100.0, 0.0, 0.0, 100.0, 20.0)
+    signals = [
+        _signal(name, platform, name, f"https://x.example/{name}", score=level, comments=0.0, age_hours=5.0, fetched_at_utc=later)
+        for name, level in levels.items()
+    ]
+    change = {c.label: c.max_delta_rate_per_hour for c in detect_external_trends(signals, store, top_n=None)}
+    assert change == {"holds": 0.0, "doubles": 20.0, "drops": -12.0}
+
+
+def test_a_date_without_a_time_does_not_prove_reverse_order() -> None:
+    """Mastodon cards without a time are dated midnight, hours before the paper they are about."""
+    midnight = datetime(2026, 12, 30, tzinfo=timezone.utc)
+
+    def credit(card_hour: float) -> float:
+        paper, card = (
+            _signal(1, platform, "t", "https://p.example/1", published_at_utc=(midnight + timedelta(hours=hour)).isoformat())
+            for platform, hour in (("hf_daily_papers", 9), ("mastodon", card_hour))
+        )
+        return _causal_layer_order_factor([paper, card])
+
+    assert credit(0) == credit(11) == 1.0
+    assert credit(5) == credit(-24) == 0.4
 
 
 def test_output1_causal_layer_bonus_rewards_forward_l1_l2_l3_over_reverse_order(tmp_path) -> None:

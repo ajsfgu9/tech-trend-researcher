@@ -39,7 +39,7 @@ import os
 import re
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -99,6 +99,9 @@ _MULTI_TENANT_HOSTS = frozenset(
 )
 
 _EVENT_SHOCK_PLATFORMS = frozenset({"market_anomaly", "polymarket"})
+# Their score says how strong something is right now (trending score, 24h move, links in a cluster). It does not
+# count votes since publication, so an unchanged score means steady, not fading.
+_LEVEL_SCORE_PLATFORMS = _EVENT_SHOCK_PLATFORMS | {"hf_trending_models", "hf_trending_spaces", "techmeme"}
 _CASE_INSENSITIVE_PATH_HOSTS = frozenset({"github.com", "huggingface.co"})
 
 
@@ -278,16 +281,20 @@ def _causal_layer_order_factor(member_sigs: list[ExternalSignal]) -> float:
     - Clearly reverse-order transitions (downstream media/social broke >2h *before* an upstream
       artifact/builder reaction) are discounted to `0.4` so forward causal waves strictly outrank
       reverse reactions without zeroing genuine multi-layer stories.
+    - A stamp of exactly midnight only names the day (Mastodon cards without a time), so it is no proof
+      that the higher layer came first on that day.
     """
     layer_earliest: dict[str, datetime] = {}
+    layer_latest_start: dict[str, datetime] = {}
     for sig in member_sigs:
         layer = get_platform_causal_layer(sig.platform)
         dt = _try_parse_iso(sig.published_at_utc)
         if dt is None:
             continue
-        prev_dt = layer_earliest.get(layer)
-        if prev_dt is None or dt < prev_dt:
-            layer_earliest[layer] = dt
+        day_only = dt.astimezone(timezone.utc).time() == time.min
+        latest = dt + timedelta(days=1) if day_only else dt
+        layer_earliest[layer] = min(dt, layer_earliest.get(layer, dt))
+        layer_latest_start[layer] = min(latest, layer_latest_start.get(layer, latest))
 
     ordered_layers = sorted(layer_earliest.keys(), key=lambda lyr: _LAYER_RANK.get(lyr, 99))
     if len(ordered_layers) < 2:
@@ -296,7 +303,7 @@ def _causal_layer_order_factor(member_sigs: list[ExternalSignal]) -> float:
     grace = timedelta(hours=CAUSAL_ORDER_GRACE_HOURS)
     weights: list[float] = []
     for lyr_a, lyr_b in zip(ordered_layers, ordered_layers[1:]):
-        if layer_earliest[lyr_a] <= layer_earliest[lyr_b] + grace:
+        if layer_earliest[lyr_a] <= layer_latest_start[lyr_b] + grace:
             weights.append(1.0)
         else:
             weights.append(0.4)
@@ -603,18 +610,22 @@ def enrich_signal_velocities(
         dt_now = _parse_iso(sig.fetched_at_utc)
         # Require >=30 minutes between baseline and current observation so fast 4-10 minute scans
         # never amplify discrete Poisson upvote/comment jitter, and compute signed acceleration
-        # (`recent_rate - prev_rate`) instead of mistaking steady speed for acceleration.
+        # (`recent_rate - prev_rate`) instead of mistaking steady speed for acceleration. A level score has no
+        # running count to take a recent rate from: its change counts at the same age as the score itself.
         cutoff_iso = (dt_now - timedelta(hours=MIN_ACCEL_WINDOW_HOURS) + timedelta(seconds=1)).isoformat()
         prev = state_store.get_previous_snapshot(sig.signal_id, before_utc=cutoff_iso)
         if prev is not None:
             dt_prev = _parse_iso(str(prev["observed_at_utc"]))
             elapsed_h = (dt_now - dt_prev).total_seconds() / 3600.0
             if (MIN_ACCEL_WINDOW_HOURS - 1e-6) <= elapsed_h <= MAX_ACCEL_WINDOW_HOURS:
-                delta_eng = max(0.0, eng_total - float(prev["engagement_total"]))
-                recent_rate = delta_eng / elapsed_h
-                prev_rate = float(prev["engagement_rate_per_hour"])
-                sig.delta_engagement = round(delta_eng, 2)
-                sig.delta_rate_per_hour = round(recent_rate - prev_rate, 3)
+                delta_eng = eng_total - float(prev["engagement_total"])
+                if sig.platform in _LEVEL_SCORE_PLATFORMS:
+                    acceleration = delta_eng / max(1.0, sig.age_hours)
+                else:
+                    recent_rate = max(0.0, delta_eng) / elapsed_h
+                    acceleration = recent_rate - float(prev["engagement_rate_per_hour"])
+                sig.delta_engagement = round(max(0.0, delta_eng), 2)
+                sig.delta_rate_per_hour = round(acceleration, 3)
 
         baseline = baselines.get(sig.platform)
         if baseline is not None:
