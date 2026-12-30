@@ -1,4 +1,4 @@
-"""Main Tech Trend Researcher orchestrator (multi-DB + 3-layer trend discovery + catalyst & convergence + Telegram)."""
+"""Main Tech Trend Researcher orchestrator (multi-DB + 3-layer trend discovery + catalyst & convergence + dual-cadence Telegram)."""
 
 from __future__ import annotations
 
@@ -36,13 +36,21 @@ from src.security_utils import (
 from src.similarity import EmbeddingEngine
 from src.specialist_convergence import detect_specialist_convergence
 from src.state_store import StateStore
-from src.telegram_notifier import TELEGRAM_MAX_MATCHES, duplicate_output_to_telegram, telegram_target
+from src.telegram_notifier import (
+    TELEGRAM_MAX_TRENDS,
+    duplicate_output_to_telegram,
+    format_telegram_delta_html,
+    send_delta_update_to_telegram,
+    telegram_target,
+)
+from src.time_utils import parse_timestamp_utc
 from src.trend_detector import detect_external_trends
 
 log = logging.getLogger("tech-trend-researcher")
 
 DEFAULT_MAX_DISPLAY_HF_MODELS = 2
 DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT = 0.85
+DEFAULT_FULL_DIGEST_INTERVAL_HOURS = 3.0
 
 
 def _configure_logging() -> None:
@@ -86,6 +94,25 @@ def _select_diverse_display_trends(
         if len(selected) >= top_n:
             break
     return selected
+
+
+def _output1_trend_key(trend_dict: dict[str, Any]) -> str:
+    """Stable identity key for an Output 1 trend cluster across 10-minute scans."""
+    sources = trend_dict.get("sources") or []
+    for src in sources:
+        url = str(src.get("url") or "").strip() if isinstance(src, dict) else ""
+        if url:
+            key = _url_dedup_key(url)
+            if key:
+                return key
+    label = " ".join(str(trend_dict.get("label") or "").lower().split())
+    return f"label:{label}" if label else ""
+
+
+def _llm_failure_key(fail: dict[str, Any]) -> str:
+    track = str(fail.get("track") or "").strip().lower()
+    url_k = _url_dedup_key(str(fail.get("url") or ""))
+    return f"{track}||{url_k}" if url_k else ""
 
 
 def _md_link(title: Any, url: Any, max_len: int) -> str:
@@ -173,7 +200,7 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
             mtype = escape_markdown_cell(str(m.get("match_type") or "direct").upper())
             corr = escape_markdown_cell(str(m.get("corroboration_type") or "cross_source"))
             util = float(m.get("match_utility_score") or 0.0)
-            title_md = ("🆕 " if m.get("is_new") else "") + _md_link(m.get("title", ""), m.get("url", ""), max_len=48)
+            title_md = _md_link(m.get("title", ""), m.get("url", ""), max_len=48)
             trend_md = escape_markdown_cell(m.get("matched_trend_label", ""), max_len=44)
             lines.append(
                 f"| `{escape_markdown_cell(m['bot_name'])}` | `{m['db_item_id']}` | `{mtype}` | `{corr}` | {title_md} | "
@@ -309,7 +336,7 @@ def run_pipeline(
     previral_min_quant_score: float = 48.0,
     previral_min_llm_score: float = 72.0,
     previral_llm_blend_weight: float = DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT,
-    previral_min_blended_score: float = 72.0,
+    previral_min_blended_score: float = 65.0,
     previral_cohort_z_min: float = 1.0,
     previral_dense_convergence_threshold: float | None = None,
     convergence_lookback_hours: int = 48,
@@ -319,6 +346,8 @@ def run_pipeline(
     convergence_cooldown_hours: int = 48,
     max_llm_trend_analyses: int = 8,
     max_llm_match_verifications: int = 15,
+    full_digest_interval_hours: float = DEFAULT_FULL_DIGEST_INTERVAL_HOURS,
+    telegram_delta_updates: bool = True,
     llm_client: DualLLMClient | None = None,
     embedding_engine: EmbeddingEngine | None = None,
     external_signals_override: list[ExternalSignal] | None = None,
@@ -326,8 +355,10 @@ def run_pipeline(
     auto_detect_single_db: bool = True,
     trigger_reason: str = "manual",
     telegram_session: Any | None = None,
+    now_utc: datetime | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Execute one full, strictly separated trend discovery and multi-DB matching cycle."""
+    run_now = now_utc or datetime.now(timezone.utc)
     state_store = StateStore(state_db_path)
     llm = llm_client or DualLLMClient()
     embedder = embedding_engine or EmbeddingEngine(state_store=state_store)
@@ -393,7 +424,7 @@ def run_pipeline(
     for cluster in display_trends[:max_llm_trend_analyses]:
         cluster.llm_analysis = llm.analyze_external_trend(cluster)
 
-    alerts_started_utc = datetime.now(timezone.utc).isoformat()
+    alerts_started_utc = run_now.isoformat()
 
     # Step 4A: Track 2A — Discovery-first Utility, hard dense fit gate, TTL verdict cache & fail-closed MMR
     db_matches = match_db_items_to_external_trends(
@@ -411,15 +442,11 @@ def run_pipeline(
         mmr_lambda=match_mmr_lambda,
         verdict_cache_ttl_hours=track2a_verdict_cache_hours,
         verify_max_retries=llm_verify_max_retries,
+        now_utc=run_now,
     )
 
-    # Every cycle sends a digest, and Telegram shows only its first few matches. List those the reader has not
-    # been shown yet first, so they cannot stay hidden behind the same leaders. The sort keeps the utility order.
+    # Preserve pure Track 2A MMR utility rank order (no unseen-first re-shuffling)
     matches = db_matches["matched_database_items"]
-    shown_articles = state_store.get_shown_articles()
-    for match in matches:
-        match["is_new"] = _url_dedup_key(match["url"]) not in shown_articles
-    matches.sort(key=lambda m: not m["is_new"])
 
     # Step 4A-Catalyst: Entity-Catalyst Reverse Retrieval for active L3 market/Polymarket shocks
     matched_urls = {str(m.get("url") or "") for m in matches}
@@ -437,6 +464,7 @@ def run_pipeline(
         cooldown_hours=catalyst_cooldown_hours,
         verify_max_retries=llm_verify_max_retries,
         verification_failures_out=catalyst_verification_failures,
+        now_utc=run_now,
     )
     db_matches["catalyst_context_matches"] = catalyst_matches
     db_matches["catalyst_context_count"] = len(catalyst_matches)
@@ -471,6 +499,7 @@ def run_pipeline(
         cohort_z_min=previral_cohort_z_min,
         dense_convergence_threshold=previral_dense_convergence_threshold,
         llm_blend_weight=previral_llm_blend_weight,
+        now_utc=run_now,
     )
     db_matches["previral_standalone_picks"] = previral_picks
     db_matches["previral_count"] = len(previral_picks)
@@ -486,12 +515,14 @@ def run_pipeline(
         min_independent_publishers=convergence_min_publishers,
         max_clusters=max_specialist_convergence,
         cooldown_hours=convergence_cooldown_hours,
+        now_utc=run_now,
     )
     db_matches["specialist_convergence"] = specialist_conv
     db_matches["specialist_convergence_count"] = len(specialist_conv)
 
+    display_trend_dicts = [t.to_dict() for t in display_trends]
     payload: dict[str, Any] = {
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "generated_at_utc": run_now.isoformat(),
         "trigger_reason": trigger_reason,
         "llm_chain": llm.active_label(),
         "embedding_chain": embedder.active_label(),
@@ -500,10 +531,105 @@ def run_pipeline(
             "bot_databases": db_health,
         },
         "active_market_catalysts": [c.to_dict() for c in live_catalysts],
-        "output_1_external_trends": [t.to_dict() for t in display_trends],
+        "output_1_external_trends": display_trend_dicts,
         "output_2_database_viral_matches": db_matches,
     }
     dashboard_md = _render_dashboard_markdown(payload)
+
+    # Step 5: Dual-Cadence Telegram Notification
+    # - Every FULL_DIGEST_INTERVAL_HOURS (default 3h): send the full ranked Output 1 + Track 2A leaderboard digest.
+    # - On fast 10-minute scans in between: send a clean Delta update ONLY when something new was added (silent otherwise).
+    uses_telegram = telegram_target() is not None
+    digest_state = state_store.get_telegram_digest_state(now_utc=run_now)
+    last_full_dt = parse_timestamp_utc(digest_state.get("last_full_digest_at_utc"))
+    full_interval_h = float(full_digest_interval_hours)
+    full_due = (
+        not telegram_delta_updates
+        or full_interval_h <= 0.0
+        or last_full_dt is None
+        or (run_now - last_full_dt).total_seconds() >= full_interval_h * 3600.0
+    )
+
+    top_out1 = display_trend_dicts[:TELEGRAM_MAX_TRENDS]
+    out1_keys = [_output1_trend_key(tr) for tr in top_out1 if _output1_trend_key(tr)]
+    t2a_keys = [_url_dedup_key(str(m.get("url") or "")) for m in matches if m.get("url")]
+    fail_keys = [_llm_failure_key(f) for f in all_llm_verification_failures if _llm_failure_key(f)]
+
+    if not uses_telegram:
+        payload["telegram_notification_mode"] = "disabled"
+    elif full_due:
+        payload["telegram_notification_mode"] = "full_digest"
+        delivered = duplicate_output_to_telegram(
+            payload=payload,
+            dashboard_md=dashboard_md,
+            trigger_reason=trigger_reason,
+            session=telegram_session,
+        )
+        if not delivered:
+            log.error("Telegram did not accept the full digest; its alerts stay eligible for the next run.")
+            state_store.forget_alerts_since(alerts_started_utc)
+        else:
+            state_store.record_telegram_digest_state(
+                output1_keys=out1_keys,
+                track2a_keys=t2a_keys,
+                failure_keys=fail_keys,
+                mark_full_digest=True,
+                now_utc=run_now,
+            )
+    else:
+        reported_o1 = digest_state["reported_output1"]
+        reported_2a = digest_state["reported_track2a"]
+        reported_fail = digest_state["reported_failures"]
+
+        new_output1 = [
+            (rank, tr)
+            for rank, tr in enumerate(top_out1, start=1)
+            if _output1_trend_key(tr) and _output1_trend_key(tr) not in reported_o1
+        ]
+        new_track2a = [
+            (rank, m)
+            for rank, m in enumerate(matches, start=1)
+            if m.get("url") and _url_dedup_key(str(m.get("url") or "")) not in reported_2a
+        ]
+        new_failures = [
+            f
+            for f in all_llm_verification_failures
+            if _llm_failure_key(f) and _llm_failure_key(f) not in reported_fail
+        ]
+        has_changes = bool(
+            new_output1 or new_track2a or catalyst_matches or previral_picks or specialist_conv or new_failures
+        )
+        if not has_changes:
+            payload["telegram_notification_mode"] = "silent_no_change"
+            log.info("Fast scan (%s): no new signals since last notification; Telegram silent.", trigger_reason)
+        else:
+            payload["telegram_notification_mode"] = "delta_update"
+            delta_html = format_telegram_delta_html(
+                generated_at_utc=payload["generated_at_utc"],
+                trigger_reason=trigger_reason,
+                llm_chain=payload["llm_chain"],
+                new_output1=new_output1,
+                new_track2a=new_track2a,
+                new_catalysts=catalyst_matches,
+                new_previral=previral_picks,
+                new_convergence=specialist_conv,
+                new_llm_failures=new_failures,
+                full_digest_interval_hours=full_interval_h,
+            )
+            delivered = send_delta_update_to_telegram(delta_html, session=telegram_session)
+            if not delivered:
+                log.error("Telegram did not accept the delta update; its alerts stay eligible for the next run.")
+                state_store.forget_alerts_since(alerts_started_utc)
+            else:
+                state_store.record_telegram_digest_state(
+                    output1_keys=[_output1_trend_key(tr) for _, tr in new_output1 if _output1_trend_key(tr)],
+                    track2a_keys=[
+                        _url_dedup_key(str(m.get("url") or "")) for _, m in new_track2a if m.get("url")
+                    ],
+                    failure_keys=[_llm_failure_key(f) for f in new_failures if _llm_failure_key(f)],
+                    mark_full_digest=False,
+                    now_utc=run_now,
+                )
 
     atomic_write_text(
         output_json_path,
@@ -516,27 +642,14 @@ def run_pipeline(
         mode=0o600,
     )
 
-    delivered = duplicate_output_to_telegram(
-        payload=payload,
-        dashboard_md=dashboard_md,
-        trigger_reason=trigger_reason,
-        session=telegram_session,
-    )
-    uses_telegram = telegram_target() is not None
-    if uses_telegram and not delivered:
-        log.error("Telegram did not accept the whole digest; its alerts stay eligible for the next run.")
-        state_store.forget_alerts_since(alerts_started_utc)
-    else:
-        listed = matches[:TELEGRAM_MAX_MATCHES] if uses_telegram else matches  # the dashboard lists them all
-        state_store.record_shown_articles([_url_dedup_key(m["url"]) for m in listed])
-
     state_store.prune_old_snapshots(retain_days=30)
 
     log.info(
-        "Run complete (%s): Output 1 = %d external trend(s) (matched against %d); "
+        "Run complete (%s | tg=%s): Output 1 = %d external trend(s) (matched against %d); "
         "Output 2A = %s (%d match(es), %d catalyst context, %d held LLM verification failure(s)); "
         "Output 2B = %d pre-viral X pick(s); Output 2C = %d specialist convergence cluster(s).",
         trigger_reason,
+        payload.get("telegram_notification_mode", "disabled"),
         len(display_trends),
         len(all_external_trends),
         db_matches["has_viral_db_matches"],
@@ -610,6 +723,7 @@ def main() -> None:
         max_hf_disp = int(raw_hf_cap) if raw_hf_cap else None
         raw_pv_conv = os.getenv("PREVIRAL_DENSE_CONVERGENCE_THRESHOLD", "").strip()
         pv_conv_thresh = float(raw_pv_conv) if raw_pv_conv else None
+        tg_delta = os.getenv("TELEGRAM_DELTA_UPDATES", "true").strip().lower() in ("1", "true", "yes", "on")
         run_pipeline(
             db_configs=db_configs,
             state_db_path=state_db,
@@ -643,7 +757,7 @@ def main() -> None:
             previral_llm_blend_weight=float(
                 os.getenv("PREVIRAL_LLM_BLEND_WEIGHT", str(DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT))
             ),
-            previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "72.0")),
+            previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "65.0")),
             previral_cohort_z_min=float(os.getenv("PREVIRAL_COHORT_Z_MIN", "1.0")),
             previral_dense_convergence_threshold=pv_conv_thresh,
             convergence_lookback_hours=int(os.getenv("CONVERGENCE_LOOKBACK_HOURS", "48")),
@@ -653,6 +767,10 @@ def main() -> None:
             convergence_cooldown_hours=int(os.getenv("CONVERGENCE_COOLDOWN_HOURS", "48")),
             max_llm_trend_analyses=int(os.getenv("MAX_LLM_TREND_ANALYSES", "8")),
             max_llm_match_verifications=int(os.getenv("MAX_LLM_MATCH_VERIFICATIONS", "15")),
+            full_digest_interval_hours=float(
+                os.getenv("FULL_DIGEST_INTERVAL_HOURS", str(DEFAULT_FULL_DIGEST_INTERVAL_HOURS))
+            ),
+            telegram_delta_updates=tg_delta,
             llm_client=llm_client,
             embedding_engine=embedder,
             auto_detect_single_db=auto_detect,
@@ -672,7 +790,7 @@ def main() -> None:
     run_autonomous_daemon(
         pipeline_callback=_execute,
         watcher=watcher,
-        schedule_interval_minutes=int(os.getenv("SCHEDULE_INTERVAL_MINUTES", "30")),
+        schedule_interval_minutes=int(os.getenv("SCHEDULE_INTERVAL_MINUTES", "10")),
         db_watch_poll_seconds=int(os.getenv("DB_WATCH_POLL_SECONDS", "15")),
         heartbeat_path=hb_file,
     )

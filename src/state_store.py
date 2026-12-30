@@ -19,7 +19,7 @@ class StateStore:
     """Persistent SQLite WAL store backing velocity deltas, real baselines, ground-truth feedback, and caches."""
 
     MIN_BASELINE_SAMPLES = 10
-    SHOWN_ARTICLES_KEY = "track2a_shown_articles"
+    TELEGRAM_DIGEST_STATE_KEY = "telegram_digest_state"
 
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
@@ -204,19 +204,66 @@ class StateStore:
                 (key, value, now_iso),
             )
 
-    def get_shown_articles(self, within_hours: int = 72) -> dict[str, str]:
-        """Track 2A articles that a delivered digest listed recently, with the time of the last one."""
-        cutoff = (datetime.now(timezone.utc) - timedelta(hours=within_hours)).isoformat()
+    def get_telegram_digest_state(
+        self,
+        *,
+        item_ttl_hours: float = 72.0,
+        failure_ttl_hours: float = 6.0,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Return dual-cadence Telegram notification state (last full ranked digest timestamp
+        plus recently reported Output 1, Track 2A, and failure keys for clean 10-minute deltas)."""
+        now = now_utc or datetime.now(timezone.utc)
+        item_cutoff = (now - timedelta(hours=max(1.0, float(item_ttl_hours)))).isoformat()
+        fail_cutoff = (now - timedelta(hours=max(0.5, float(failure_ttl_hours)))).isoformat()
         try:
-            shown = json.loads(self.get_state(self.SHOWN_ARTICLES_KEY) or "{}")
+            raw = json.loads(self.get_state(self.TELEGRAM_DIGEST_STATE_KEY) or "{}")
+            if not isinstance(raw, dict):
+                raw = {}
         except json.JSONDecodeError:
-            return {}
-        return {key: at for key, at in shown.items() if str(at) >= cutoff}
+            raw = {}
 
-    def record_shown_articles(self, article_keys: list[str]) -> None:
-        now_iso = datetime.now(timezone.utc).isoformat()
-        shown = {**self.get_shown_articles(), **dict.fromkeys(article_keys, now_iso)}
-        self.set_state(self.SHOWN_ARTICLES_KEY, json.dumps(shown))
+        def _prune_map(mapping: Any, cutoff_iso: str) -> dict[str, str]:
+            if not isinstance(mapping, dict):
+                return {}
+            return {
+                str(k): str(v)
+                for k, v in mapping.items()
+                if str(k).strip() and str(v) >= cutoff_iso
+            }
+
+        return {
+            "last_full_digest_at_utc": str(raw.get("last_full_digest_at_utc") or ""),
+            "reported_output1": _prune_map(raw.get("reported_output1"), item_cutoff),
+            "reported_track2a": _prune_map(raw.get("reported_track2a"), item_cutoff),
+            "reported_failures": _prune_map(raw.get("reported_failures"), fail_cutoff),
+        }
+
+    def record_telegram_digest_state(
+        self,
+        *,
+        output1_keys: list[str] | None = None,
+        track2a_keys: list[str] | None = None,
+        failure_keys: list[str] | None = None,
+        mark_full_digest: bool = False,
+        now_utc: datetime | None = None,
+    ) -> None:
+        """Persist delivered Telegram full-digest / delta-update state."""
+        now = now_utc or datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        state = self.get_telegram_digest_state(now_utc=now)
+        if mark_full_digest:
+            state["last_full_digest_at_utc"] = now_iso
+        for k in output1_keys or []:
+            if str(k).strip():
+                state["reported_output1"][str(k).strip()] = now_iso
+        for k in track2a_keys or []:
+            if str(k).strip():
+                state["reported_track2a"][str(k).strip()] = now_iso
+        for k in failure_keys or []:
+            if str(k).strip():
+                state["reported_failures"][str(k).strip()] = now_iso
+        self.set_state(self.TELEGRAM_DIGEST_STATE_KEY, json.dumps(state))
 
     def get_previous_snapshot(self, signal_id: str) -> dict[str, float | str] | None:
         with self._connect() as conn:

@@ -1,4 +1,5 @@
-"""Regression tests for the loopholes found while reviewing PR #27 and PR #28.
+"""Regression tests for the loopholes found while reviewing PR #27 and PR #28,
+plus dual-cadence 10-minute delta alerts and periodic 2-4 hour full ranked digests.
 
 Everything runs offline: LLM answers and embedding cosines are synthetic.
 """
@@ -7,7 +8,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -179,26 +179,39 @@ def test_rejected_or_failed_look_alike_falls_back_to_the_exact_link() -> None:
         assert out["llm_verification_failures"] == []  # accepted, so it is not listed as held as well
 
 
-def test_part_of_a_compound_matches_whole_words_only() -> None:
+def test_compound_stem_matching_blocks_generic_collisions_but_links_technical_siblings() -> None:
     _, idf, sets = compute_tfidf_sparse(
-        ["CoWoS-L reticle limit", "TSMC CoWoS capacity", "Self-driving fleet", "Self-attention layer", "GPT-2 rerun", "GPT-6 leak"]
+        [
+            "CoWoS-L reticle limit",
+            "TSMC CoWoS capacity",
+            "CoWoS-S interposer supply",
+            "Self-driving fleet",
+            "Self-attention layer",
+            "GPT-2 rerun",
+            "GPT-6 leak",
+        ]
     )
     assert weighted_lexical_overlap(sets[0], sets[1], idf)[1] == ["cowos"]
-    assert weighted_lexical_overlap(sets[2], sets[3], idf)[1] == []
-    assert weighted_lexical_overlap(sets[4], sets[5], idf)[1] == []
+    assert weighted_lexical_overlap(sets[0], sets[2], idf)[1] == ["cowos"]
+    assert weighted_lexical_overlap(sets[3], sets[4], idf)[1] == []
+    assert weighted_lexical_overlap(sets[5], sets[6], idf)[1] == []
 
 
-def test_future_dated_rows_are_not_loaded(tmp_path) -> None:
+def test_future_dated_rows_reject_conferences_but_allow_asian_timezone_offsets(tmp_path) -> None:
     conference = (NOW + timedelta(days=70)).strftime("%B %Y")
+    # Naive local UTC+8 Asian feed timestamp appears ~8h ahead of UTC; must NOT be dropped globally
+    asia_naive = (NOW + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
     cfg = _bot_db(
         tmp_path / "b.db",
         [
             {"url": "https://c.example/1", "title": "Workshop call for papers", "published_at": conference, "relevance_score": 9.0},
             {"url": "https://c.example/2", "title": "Fresh story", "published_at": _iso(2), "relevance_score": 9.0},
+            {"url": "https://c.example/3", "title": "DIGITIMES Taiwan Fab Update", "published_at": asia_naive, "relevance_score": 9.0},
         ],
     )
     items, status = load_bot_db_items(cfg)
-    assert (status, [i.title for i in items]) == ("ok", ["Fresh story"])
+    assert status == "ok"
+    assert {i.title for i in items} == {"Fresh story", "DIGITIMES Taiwan Fab Update"}
 
 
 # --- Output 1 -----------------------------------------------------------------------------------
@@ -318,6 +331,8 @@ def test_2c_stays_quiet_when_follow_ups_outlive_the_originals(tmp_path) -> None:
         ("Open model for threat intel teams", []),
         ("Intel 18A yields pass 70%", ["$INTC"]),
         ("32B model fine-tuned on a single Tesla T4", []),
+        ("NVIDIA Tesla V100 benchmark comparison", ["$NVDA"]),
+        ("Tesla V4 Supercharger cabinet reaches 500 kW", ["$TSLA"]),
         ("Tesla opens Optimus orders", ["$TSLA"]),
         ("Second-order Blackwell dominance of experiments", []),
     ],
@@ -368,10 +383,14 @@ def test_pr_filter_spares_footers_and_passing_mentions() -> None:
         assert not PARTNERSHIP_NEWS_RE.search(_story_lead(text))
 
 
-def test_pr_filter_knows_common_headline_forms() -> None:
-    for title in ("Acme and Initech partner to speed up chip design", "Acme expands collaboration with Initech", "Acme joins forces with Initech"):
+def test_pr_filter_catches_announcements_without_penalizing_technical_partner_to_headlines() -> None:
+    for title in ("Acme expands collaboration with Initech", "Acme announces strategic partnership with Initech"):
         assert PR_FLUFF_RE.search(title)
-    for title in ("Data-parallel training partitions a 3 nm accelerator", "An AI sparring partner for table tennis"):
+    for title in (
+        "TSMC and NVIDIA partner to tape out 1.6nm optical switch",
+        "Data-parallel training partitions a 3 nm accelerator",
+        "An AI sparring partner for table tennis",
+    ):
         assert not PR_FLUFF_RE.search(title)
 
 
@@ -391,10 +410,15 @@ def _convergence(picks: dict[int, dict[str, Any]]) -> dict[int, tuple[int, float
     return {i: (p["convergence_count"], p["x_signal_breakdown"]["convergence"]) for i, p in sorted(picks.items())}
 
 
-def test_category_labels_score_nothing() -> None:
+def test_category_labels_score_nothing_while_concise_real_bottlenecks_score() -> None:
     labels = ("compute", "memory bandwidth", "interconnect", "power", "thermal", "quantization")
     scores = {_quant(_item(1, "One part enters pilot use", bottleneck_addressed=lab))[1]["quant_previral_score"] for lab in labels}
     assert len(scores) == 1
+    base_score = next(iter(scores))
+    concise_real = _quant(
+        _item(1, "One part enters pilot use", bottleneck_addressed="CoWoS-L warpage")
+    )[1]["quant_previral_score"]
+    assert concise_real > base_score
 
 
 def test_a_confirmation_between_two_outlets_is_paid_once() -> None:
@@ -417,23 +441,21 @@ def test_one_publisher_is_one_source() -> None:
     assert _convergence(_quant(*feeds, cosine=0.8)) == {1: (1, 0.0), 2: (1, 0.0)}
 
 
-def test_llm_sees_which_candidates_may_repeat_a_story(tmp_path) -> None:
+def test_llm_prompt_does_not_inject_078_soft_cooldown_nudges(tmp_path) -> None:
+    """Distinct narrow-niche stories at 0.81 cosine (below 0.84 topic cooldown) must not be
+    nudged into rejection via `Similar alert already sent` prompt hints."""
     store = StateStore(str(tmp_path / "s.db"))
     prompts: list[str] = []
     llm = _llm(lambda prompt: prompts.append(prompt) or '{"picks": []}')
     sent = _item(1, "One HBM4 stack runs 41% cooler")
     assert list(_quant(sent, state_store=store)) == [1]
     follow_ups = [_item(2, "Two outlets on the HBM4 stack"), _item(3, "Three labs on the HBM4 stack")]
-    _quant(*follow_ups, cosine=0.9 * 0.9, state_store=store, llm_client=llm)
-    assert prompts[0].count("Similar alert already sent: One HBM4 stack runs 41% cooler") == 2
-
-    prompts.clear()
-    _quant(_item(4, "One new result"), _item(5, "Two reports on it"), cosine=0.81, llm_client=llm)
-    assert "Possibly the same story as: ai_hardware:5" in prompts[0]
-    assert "Possibly the same story as: ai_hardware:4" in prompts[0]
+    _quant(*follow_ups, cosine=0.81, state_store=store, llm_client=llm)
+    assert "Similar alert already sent:" not in prompts[0]
+    assert "Possibly the same story as:" not in prompts[0]
 
 
-# --- LLM outage and Telegram delivery -----------------------------------------------------------
+# --- LLM outage, Telegram dual-cadence delivery, and approval bar -------------------------------
 
 
 def _run(tmp_path: Any, rows: list[dict[str, Any]], **kw: Any) -> dict[str, Any]:
@@ -480,14 +502,15 @@ def test_digest_says_when_no_llm_checked_a_pick(tmp_path) -> None:
 
 
 class _Telegram:
-    def __init__(self, state: str) -> None:
-        self.state, self.received = state, ""
+    def __init__(self, state: str = "up") -> None:
+        self.state, self.received, self.messages = state, "", []
 
     def post(self, _url: str, json: dict[str, Any], timeout: int) -> _Response:
         if self.state == "down":
             raise requests.ConnectionError("unreachable")
         if self.state == "rejects html" and json.get("parse_mode") == "HTML":
             return _Response({"description": "can't parse entities"}, 400)
+        self.messages.append(json["text"])
         self.received += json["text"]
         return _Response({"ok": True})
 
@@ -514,31 +537,126 @@ def test_alerts_survive_a_failed_delivery(tmp_path) -> None:
 
 
 @pytest.mark.usefixtures("telegram_on")
-def test_digest_lists_track2a_matches_the_reader_has_not_seen_first(tmp_path) -> None:
-    """Telegram shows 6 matches per digest. Nine stay relevant, so the last three must not stay hidden."""
-    topics = (
-        "HBM4 hybrid bonding stack", "glass interposer warpage", "silicon photonics transceiver", "neutral atom qubit decoder",
-        "immersion cooling manifold", "speculative decoding throughput", "gallium nitride rectifier", "perovskite tandem cell",
-        "humanoid actuator torque",
-    )
-    rows = [
-        {"url": f"https://lab{i}.example/{i}", "source": "RSS / Lab", "title": f"{topic} measured", "published_at": _iso(100),
-         "created_at": _iso(100), "specific_tech": topic, "relevance_score": 9.0}
-        for i, topic in enumerate(topics)
+def test_dual_cadence_10m_delta_updates_and_periodic_full_ranked_digest(tmp_path) -> None:
+    """Fast 10-minute scans send Telegram updates ONLY when something new is added (with pure rank order
+    preserved), stay silent when nothing changes, retry on Telegram outage, and send the complete
+    ranked Output 1 + Track 2A leaderboard every `full_digest_interval_hours` (e.g. 3h)."""
+    t0 = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+    base_rows = [
+        {
+            "url": "https://lab1.example/hbm4",
+            "source": "RSS / Lab1",
+            "title": "HBM4 hybrid bonding stack measured",
+            "published_at": _iso(100),
+            "created_at": _iso(100),
+            "specific_tech": "HBM4 hybrid bonding stack",
+            "relevance_score": 9.2,
+        },
+        {
+            "url": "https://lab2.example/photonics",
+            "source": "RSS / Lab2",
+            "title": "Silicon photonics transceiver measured",
+            "published_at": _iso(100),
+            "created_at": _iso(100),
+            "specific_tech": "Silicon photonics transceiver",
+            "relevance_score": 8.6,
+        },
     ]
-    threads = [_signal(i, "hacker_news", f"{topic} explained", f"https://n.example/{i}") for i, topic in enumerate(topics)]
+    db_path = tmp_path / "hw.db"
+    _bot_db(db_path, base_rows)
+    base_threads = [
+        _signal(1, "hacker_news", "HBM4 hybrid bonding stack explained", "https://n.example/hbm4", score=400.0),
+        _signal(2, "hacker_news", "Silicon photonics transceiver explained", "https://n.example/photonics", score=150.0),
+    ]
 
-    def digest(state: str = "up") -> list[tuple[str, int]]:
-        telegram = _Telegram(state)
-        _run(tmp_path, rows, external_signals_override=threads, telegram_session=telegram)
-        return [(icon, int(idx)) for icon, idx in re.findall(r"(🆕|🎯) <b>\[ai_hardware #(\d+) ", telegram.received)]
+    def scan(at: datetime, threads: list[ExternalSignal], state: str = "up") -> tuple[dict[str, Any], _Telegram]:
+        tg = _Telegram(state)
+        payload = _run(
+            tmp_path,
+            base_rows,
+            external_signals_override=threads,
+            telegram_session=tg,
+            full_digest_interval_hours=3.0,
+            telegram_delta_updates=True,
+            now_utc=at,
+        )
+        return payload, tg
 
-    assert digest("down") == []  # never arrived, so nothing counts as seen
-    first, second, third = digest(), digest(), digest()
-    assert [icon for icon, _ in first] == ["🆕"] * 6
-    assert [icon for icon, _ in second] == ["🆕"] * 3 + ["🎯"] * 3
-    assert {idx for _, idx in first + second} == set(range(1, 10))
-    assert [icon for icon, _ in third] == ["🎯"] * 6
+    # 1. t=0: Initial run sends the FULL RANKED DIGEST in pure rank order
+    p1, tg1 = scan(t0, base_threads)
+    assert p1["telegram_notification_mode"] == "full_digest"
+    assert len(tg1.messages) == 1
+    assert "FULL RANKED DIGEST" in tg1.received
+    assert "HBM4 hybrid bonding stack" in tg1.received
+    assert "Silicon photonics transceiver" in tg1.received
+
+    # 2. t=+10m: Nothing changed -> ZERO Telegram notifications (silent)
+    p2, tg2 = scan(t0 + timedelta(minutes=10), base_threads)
+    assert p2["telegram_notification_mode"] == "silent_no_change"
+    assert tg2.messages == []
+
+    # 3. t=+20m: New DB row + new external trend arrives -> clean DELTA update with ONLY the new item!
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO items (
+                url, title, source, source_type, published_at, category, hardware_domain,
+                bottleneck_addressed, specific_tech, relevance_score, why_it_matters,
+                ai_revolution_thesis, raw_summary, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "https://lab3.example/glass-interposer",
+                "Glass interposer warpage measured",
+                "RSS / Lab3",
+                "rss",
+                _iso(100),
+                "",
+                "Packaging",
+                "",
+                "Glass interposer warpage",
+                8.4,
+                "",
+                "",
+                "Glass interposer warpage measured",
+                _iso(100),
+            ),
+        )
+    threads_with_new = base_threads + [
+        _signal(3, "hacker_news", "Glass interposer warpage explained", "https://n.example/glass", score=90.0),
+    ]
+
+    # First simulate Telegram outage on delta -> must NOT mark the new item as reported
+    p3_down, tg3_down = scan(t0 + timedelta(minutes=20), threads_with_new, state="down")
+    assert p3_down["telegram_notification_mode"] == "delta_update"
+    assert tg3_down.messages == []
+
+    # Next 10-min tick recovers -> clean DELTA update delivers ONLY the newly added trend & match,
+    # while payload["output_2_database_viral_matches"]["matched_database_items"] preserves pure utility rank order!
+    p3, tg3 = scan(t0 + timedelta(minutes=30), threads_with_new, state="up")
+    assert p3["telegram_notification_mode"] == "delta_update"
+    assert len(tg3.messages) == 1
+    assert "NEW SIGNALS UPDATE" in tg3.received
+    assert "Glass interposer warpage" in tg3.received
+    assert "HBM4 hybrid bonding stack" not in tg3.received
+    assert "Silicon photonics transceiver" not in tg3.received
+    # Pure utility ranking preserved in JSON (top utility HBM4 stays #1, NOT pushed down by unseen-first!)
+    ranked_urls = [m["url"] for m in p3["output_2_database_viral_matches"]["matched_database_items"]]
+    assert ranked_urls[0] == "https://lab1.example/hbm4"
+
+    # 4. t=+40m: No further changes -> silent again
+    p4, tg4 = scan(t0 + timedelta(minutes=40), threads_with_new)
+    assert p4["telegram_notification_mode"] == "silent_no_change"
+    assert tg4.messages == []
+
+    # 5. t=+3h10m: Full digest cadence reached -> sends complete FULL RANKED DIGEST with all 3 ranked items
+    p5, tg5 = scan(t0 + timedelta(hours=3, minutes=10), threads_with_new)
+    assert p5["telegram_notification_mode"] == "full_digest"
+    assert len(tg5.messages) == 1
+    assert "FULL RANKED DIGEST" in tg5.received
+    assert "HBM4 hybrid bonding stack" in tg5.received
+    assert "Silicon photonics transceiver" in tg5.received
+    assert "Glass interposer warpage" in tg5.received
 
 
 def test_a_hanging_llm_cannot_block_the_run_for_hours(monkeypatch) -> None:
@@ -559,8 +677,9 @@ def test_a_hanging_llm_cannot_block_the_run_for_hours(monkeypatch) -> None:
     assert llm.has_available_provider()
 
 
-def test_default_approval_bar_can_reject(tmp_path) -> None:
-    """The worst case the other gates let through (LLM 72, quant 48) blends to 68.4, so a bar of 65 rejected nothing."""
+def test_llm_led_085_blend_does_not_veto_high_conviction_llm_picks_via_quant(tmp_path) -> None:
+    """With PREVIRAL_MIN_BLENDED_SCORE=65.0 and 0.85 LLM weight, an editorial LLM=75 pick at quant ~50
+    passes cleanly (0.85*75 + 0.15*50 = 71.25 >= 65.0), while LLM=71 (< 72.0 bar) is rejected."""
     middling = {**GLASS, "title": "Glass core interposer cuts warpage", "raw_summary": "", "relevance_score": 8.0}
 
     def picks(llm_score: int, folder: str) -> list[dict[str, Any]]:
@@ -569,8 +688,10 @@ def test_default_approval_bar_can_reject(tmp_path) -> None:
         payload = _run(tmp_path / folder, [middling], llm_client=_llm(lambda _p: answer))
         return payload["output_2_database_viral_matches"]["previral_standalone_picks"]
 
-    assert picks(72, "weak") == []
-    assert 48.0 <= picks(85, "strong")[0]["quant_previral_score"] <= 70.0
+    assert picks(71, "below_llm_bar") == []
+    accepted = picks(75, "high_conviction_llm")
+    assert len(accepted) == 1
+    assert 48.0 <= accepted[0]["quant_previral_score"] <= 70.0
 
 
 # --- Backtest -----------------------------------------------------------------------------------
