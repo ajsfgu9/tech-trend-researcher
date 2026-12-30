@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -478,24 +479,31 @@ def test_digest_says_when_no_llm_checked_a_pick(tmp_path) -> None:
     assert "not checked" not in format_telegram_report_html(payload)
 
 
-def test_alerts_survive_a_failed_delivery(tmp_path, monkeypatch) -> None:
-    for key, value in {"TELEGRAM_BOT_TOKEN": "1:T", "TELEGRAM_CHAT_ID": "9", "SEND_TELEGRAM_DOCUMENTS": "false", "ENABLE_TELEGRAM_NOTIFY": "true"}.items():
+class _Telegram:
+    def __init__(self, state: str) -> None:
+        self.state, self.received = state, ""
+
+    def post(self, _url: str, json: dict[str, Any], timeout: int) -> _Response:
+        if self.state == "down":
+            raise requests.ConnectionError("unreachable")
+        if self.state == "rejects html" and json.get("parse_mode") == "HTML":
+            return _Response({"description": "can't parse entities"}, 400)
+        self.received += json["text"]
+        return _Response({"ok": True})
+
+
+@pytest.fixture
+def telegram_on(monkeypatch) -> None:
+    for key, value in {
+        "TELEGRAM_BOT_TOKEN": "1:T", "TELEGRAM_CHAT_ID": "9", "SEND_TELEGRAM_DOCUMENTS": "false", "ENABLE_TELEGRAM_NOTIFY": "true",
+    }.items():
         monkeypatch.setenv(key, value)
 
-    class Telegram:
-        def __init__(self, state: str) -> None:
-            self.state, self.received = state, ""
 
-        def post(self, _url: str, json: dict[str, Any], timeout: int) -> _Response:
-            if self.state == "down":
-                raise requests.ConnectionError("unreachable")
-            if self.state == "rejects html" and json.get("parse_mode") == "HTML":
-                return _Response({"description": "can't parse entities"}, 400)
-            self.received += json["text"]
-            return _Response({"ok": True})
-
+@pytest.mark.usefixtures("telegram_on")
+def test_alerts_survive_a_failed_delivery(tmp_path) -> None:
     def received(state: str) -> bool:
-        telegram = Telegram(state)
+        telegram = _Telegram(state)
         _run(tmp_path, [GLASS], telegram_session=telegram)
         return "Glass Core Interposer" in telegram.received
 
@@ -503,6 +511,34 @@ def test_alerts_survive_a_failed_delivery(tmp_path, monkeypatch) -> None:
     StateStore(str(tmp_path / "s.db")).forget_alerts_since("")
     # Rejected formatting is sent as plain text. Otherwise the same digest would fail in every cycle.
     assert [received("rejects html"), received("up")] == [True, False]
+
+
+@pytest.mark.usefixtures("telegram_on")
+def test_digest_lists_track2a_matches_the_reader_has_not_seen_first(tmp_path) -> None:
+    """Telegram shows 6 matches per digest. Nine stay relevant, so the last three must not stay hidden."""
+    topics = (
+        "HBM4 hybrid bonding stack", "glass interposer warpage", "silicon photonics transceiver", "neutral atom qubit decoder",
+        "immersion cooling manifold", "speculative decoding throughput", "gallium nitride rectifier", "perovskite tandem cell",
+        "humanoid actuator torque",
+    )
+    rows = [
+        {"url": f"https://lab{i}.example/{i}", "source": "RSS / Lab", "title": f"{topic} measured", "published_at": _iso(100),
+         "created_at": _iso(100), "specific_tech": topic, "relevance_score": 9.0}
+        for i, topic in enumerate(topics)
+    ]
+    threads = [_signal(i, "hacker_news", f"{topic} explained", f"https://n.example/{i}") for i, topic in enumerate(topics)]
+
+    def digest(state: str = "up") -> list[tuple[str, int]]:
+        telegram = _Telegram(state)
+        _run(tmp_path, rows, external_signals_override=threads, telegram_session=telegram)
+        return [(icon, int(idx)) for icon, idx in re.findall(r"(🆕|🎯) <b>\[ai_hardware #(\d+) ", telegram.received)]
+
+    assert digest("down") == []  # never arrived, so nothing counts as seen
+    first, second, third = digest(), digest(), digest()
+    assert [icon for icon, _ in first] == ["🆕"] * 6
+    assert [icon for icon, _ in second] == ["🆕"] * 3 + ["🎯"] * 3
+    assert {idx for _, idx in first + second} == set(range(1, 10))
+    assert [icon for icon, _ in third] == ["🎯"] * 6
 
 
 def test_a_hanging_llm_cannot_block_the_run_for_hours(monkeypatch) -> None:

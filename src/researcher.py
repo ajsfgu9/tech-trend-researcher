@@ -24,6 +24,7 @@ from src.models import (
     MarketCatalyst,
     SourceDBConfig,
 )
+from src.previral_x import _url_dedup_key
 from src.security_utils import (
     atomic_write_text,
     check_dotenv_permissions,
@@ -35,7 +36,7 @@ from src.security_utils import (
 from src.similarity import EmbeddingEngine
 from src.specialist_convergence import detect_specialist_convergence
 from src.state_store import StateStore
-from src.telegram_notifier import duplicate_output_to_telegram, telegram_target
+from src.telegram_notifier import TELEGRAM_MAX_MATCHES, duplicate_output_to_telegram, telegram_target
 from src.trend_detector import detect_external_trends
 
 log = logging.getLogger("tech-trend-researcher")
@@ -172,7 +173,7 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
             mtype = escape_markdown_cell(str(m.get("match_type") or "direct").upper())
             corr = escape_markdown_cell(str(m.get("corroboration_type") or "cross_source"))
             util = float(m.get("match_utility_score") or 0.0)
-            title_md = _md_link(m.get("title", ""), m.get("url", ""), max_len=48)
+            title_md = ("🆕 " if m.get("is_new") else "") + _md_link(m.get("title", ""), m.get("url", ""), max_len=48)
             trend_md = escape_markdown_cell(m.get("matched_trend_label", ""), max_len=44)
             lines.append(
                 f"| `{escape_markdown_cell(m['bot_name'])}` | `{m['db_item_id']}` | `{mtype}` | `{corr}` | {title_md} | "
@@ -412,8 +413,16 @@ def run_pipeline(
         verify_max_retries=llm_verify_max_retries,
     )
 
+    # Every cycle sends a digest, and Telegram shows only its first few matches. List those the reader has not
+    # been shown yet first, so they cannot stay hidden behind the same leaders. The sort keeps the utility order.
+    matches = db_matches["matched_database_items"]
+    shown_articles = state_store.get_shown_articles()
+    for match in matches:
+        match["is_new"] = _url_dedup_key(match["url"]) not in shown_articles
+    matches.sort(key=lambda m: not m["is_new"])
+
     # Step 4A-Catalyst: Entity-Catalyst Reverse Retrieval for active L3 market/Polymarket shocks
-    matched_urls = {str(m.get("url") or "") for m in db_matches.get("matched_database_items", [])}
+    matched_urls = {str(m.get("url") or "") for m in matches}
     catalyst_verification_failures: list[dict[str, Any]] = []
     catalyst_matches = retrieve_catalyst_db_context(
         catalysts=live_catalysts,
@@ -513,9 +522,13 @@ def run_pipeline(
         trigger_reason=trigger_reason,
         session=telegram_session,
     )
-    if not delivered and telegram_target() is not None:
+    uses_telegram = telegram_target() is not None
+    if uses_telegram and not delivered:
         log.error("Telegram did not accept the whole digest; its alerts stay eligible for the next run.")
         state_store.forget_alerts_since(alerts_started_utc)
+    else:
+        listed = matches[:TELEGRAM_MAX_MATCHES] if uses_telegram else matches  # the dashboard lists them all
+        state_store.record_shown_articles([_url_dedup_key(m["url"]) for m in listed])
 
     state_store.prune_old_snapshots(retain_days=30)
 

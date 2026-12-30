@@ -44,7 +44,7 @@ Multi-database technological discovery & pre-viral X qualification engine built 
    - **Track 2C (Isolated Cross-Bot Specialist Convergence Radar — `src/specialist_convergence.py`)**:
      - Strictly isolated from Output 1 (zero circular leakage). Runs UPGMA clustering over fresh (`<=48h`, `rel >= 7.5`) DB records across all 3 bots, collapsing cross-bot exact artifact/title duplicates and same-venue follow-ups, and surfaces topics where `>=2` genuinely independent specialist publishers converge — tagged `EARLY` (pre-external) or `CONFIRMED` against Output 1.
 5. **Resilient Daemon & Compact HTML-Escaped Telegram Delivery (`src/autonomous_daemon.py`, `src/telegram_notifier.py`)**:
-   - Watches all 3 bot DBs via lightweight `os.stat()` pre-checks before reading SQLite watermarks, isolates exceptions per cycle, handles `SIGTERM`/`SIGINT`, and sends compact HTML-escaped Telegram digests (Part 1 with causal layer badges + Part 2A & Catalyst Context + Part 2B + Part 2C Specialist Convergence) + JSON/Markdown attachments.
+   - Watches all 3 bot DBs via lightweight `os.stat()` pre-checks before reading SQLite watermarks, isolates exceptions per cycle, handles `SIGTERM`/`SIGINT`, and sends compact HTML-escaped Telegram digests (Part 1 with causal layer badges + Part 2A & Catalyst Context + Part 2B + Part 2C Specialist Convergence), listing Part 2A matches not shown in the last 72h first (🆕), + JSON/Markdown attachments.
 
 ## Docker Deployment (Alongside Your 3 Existing Bots)
 

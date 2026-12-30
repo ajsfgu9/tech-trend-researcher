@@ -16,6 +16,7 @@ from src.security_utils import is_safe_http_url, redact_secrets, strip_html
 log = logging.getLogger(__name__)
 
 TELEGRAM_MAX_MSG_LEN = 3900
+TELEGRAM_MAX_MATCHES = 6
 
 
 def _esc(value: Any) -> str:
@@ -110,19 +111,22 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
                 lines.append(f"• {_esc(summary)}")
             lines.append("")
 
+    matches = out2.get("matched_database_items") or []
+    new_count = sum(bool(m.get("is_new")) for m in matches)
+    new_part = f" | <b>New:</b> <code>{new_count} of {len(matches)}</code>" if new_count else ""
     lines.extend(
         [
             "━━━━━━━━━━━━━━━━━━━━",
             "🧬 <b>PART 2A: LIVE TREND × BOT DB MATCHES</b>",
             "━━━━━━━━━━━━━━━━━━━━",
-            f"• <b>Status:</b> <b>{_esc(out2.get('has_viral_db_matches', 'NO'))}</b>",
+            f"• <b>Status:</b> <b>{_esc(out2.get('has_viral_db_matches', 'NO'))}</b>{new_part}",
             f"• <b>Summary:</b> {_esc(out2.get('summary', ''))}",
             "",
         ]
     )
 
     if out2.get("has_viral_db_matches") == "YES":
-        for m in out2.get("matched_database_items", [])[:6]:
+        for m in matches[:TELEGRAM_MAX_MATCHES]:
             url = str(m.get("url") or "")
             title = _esc(_truncate(str(m.get("title") or ""), 95))
             title_link = _safe_html_link(url, title)
@@ -135,7 +139,8 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
                 else ""
             )
             lines.append(
-                f"🎯 <b>[{_esc(m.get('bot_name'))} #{m.get('db_item_id')} | {_esc(mtype)}] {title_link}</b>\n"
+                f"{'🆕' if m.get('is_new') else '🎯'} "
+                f"<b>[{_esc(m.get('bot_name'))} #{m.get('db_item_id')} | {_esc(mtype)}] {title_link}</b>\n"
                 f"• {util_part}Match: <code>{m.get('combined_match_score', 0):.1f}%</code> | "
                 f"<code>{_esc(corr)}</code> | "
                 f"Rel: <code>{m.get('db_relevance_score', 0):.1f}</code>\n"
@@ -149,6 +154,9 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
             )
             if overview:
                 lines.append(f"• {_esc(overview)}")
+            lines.append("")
+        if len(matches) > TELEGRAM_MAX_MATCHES:
+            lines.append(f"<i>…and {len(matches) - TELEGRAM_MAX_MATCHES} more match(es) in JSON/Markdown report.</i>")
             lines.append("")
 
     catalyst_matches = out2.get("catalyst_context_matches") or []

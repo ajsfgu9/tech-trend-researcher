@@ -19,6 +19,7 @@ class StateStore:
     """Persistent SQLite WAL store backing velocity deltas, real baselines, ground-truth feedback, and caches."""
 
     MIN_BASELINE_SAMPLES = 10
+    SHOWN_ARTICLES_KEY = "track2a_shown_articles"
 
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
@@ -202,6 +203,20 @@ class StateStore:
                 """,
                 (key, value, now_iso),
             )
+
+    def get_shown_articles(self, within_hours: int = 72) -> dict[str, str]:
+        """Track 2A articles that a delivered digest listed recently, with the time of the last one."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=within_hours)).isoformat()
+        try:
+            shown = json.loads(self.get_state(self.SHOWN_ARTICLES_KEY) or "{}")
+        except json.JSONDecodeError:
+            return {}
+        return {key: at for key, at in shown.items() if str(at) >= cutoff}
+
+    def record_shown_articles(self, article_keys: list[str]) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        shown = {**self.get_shown_articles(), **dict.fromkeys(article_keys, now_iso)}
+        self.set_state(self.SHOWN_ARTICLES_KEY, json.dumps(shown))
 
     def get_previous_snapshot(self, signal_id: str) -> dict[str, float | str] | None:
         with self._connect() as conn:
