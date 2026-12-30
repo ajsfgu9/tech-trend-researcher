@@ -1,6 +1,7 @@
 """Regression tests for Track 2B primary-fact grounding, symmetric bottleneck vocabulary,
-empirically calibrated upstream relevance_score conviction, LLM-led 0.85 blend, permanent
-alert_feedback storage, and offline signal_snapshots scoring backtest."""
+empirically calibrated upstream relevance_score conviction, LLM-led 0.85 blend, unified
+Track 2A-calibrated Track 2B dense similarity cut-offs, permanent alert_feedback storage,
+and offline signal_snapshots scoring backtest."""
 
 from __future__ import annotations
 
@@ -10,12 +11,14 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import numpy as np
 import pytest
 
 from src.llm_client import DualLLMClient
-from src.models import BotDBItem, SourceDBConfig
+from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, SourceDBConfig
 from src.previral_x import (
     _build_semantic_eval_text,
+    _resolve_track2b_dense_thresholds,
     _score_db_conviction,
     select_previral_standalone_picks,
 )
@@ -320,6 +323,267 @@ def test_track2b_llm_led_085_blend_via_param_env_and_run_pipeline(monkeypatch, t
     )
 
 
+def test_track2b_60_unrelated_items_at_072_077_background_do_not_converge_or_over_dedup() -> None:
+    """Reproduces the Qwen3 anisotropic background failure mode:
+    60 unrelated items sitting at 0.72-0.77 pairwise cosine must NOT score 11/11 convergence
+    and must NOT be collapsed by dedup (old 0.68 convergence / 0.78 dedup cut 60 -> ~17),
+    while a genuinely corroborating pair at 0.92 still converges and deduplicates cleanly."""
+    now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+    fresh = (now - timedelta(hours=3)).isoformat()
+    model_id = "qwen/qwen3-embedding-8b"
+
+    # Build 60 unrelated unit vectors in R^64 sharing a common anisotropy axis (c0 = sqrt(0.745))
+    # so every unrelated pair sits right at ~0.745 cosine (within 0.72-0.77), plus 1 genuine
+    # corroborating duplicate of item #100 at 0.92 cosine from a second bot/source.
+    n_unrelated = 60
+    dims = n_unrelated + 4
+    c0 = float(np.sqrt(0.745))
+    c_orth = float(np.sqrt(1.0 - c0 * c0))
+
+    vec_by_tag: dict[str, np.ndarray] = {}
+    items: list[BotDBItem] = []
+    bots = ("ai_hardware", "ai_software_stack", "frontier_deeptech")
+    for i in range(n_unrelated):
+        tag = f"unreltopic{i:02d}"
+        v = np.zeros(dims, dtype=np.float32)
+        v[0] = c0
+        v[i + 1] = c_orth
+        vec_by_tag[tag] = v
+        items.append(
+            _make_item(
+                100 + i,
+                bot_name=bots[i % 3],
+                title=f"Distinct Breakthrough Study {tag} Cuts Latency 35%",
+                source=f"Source_{i}",
+                source_type="research",
+                published_at=fresh,
+                tech=f"Architecture {tag}",
+                bottleneck=f"Independent bottleneck {tag}",
+                rel=9.0,
+                raw_summary=f"Experimental benchmark {tag} verified 35% gain in lab tests.",
+            )
+        )
+
+    # Item #200 genuinely corroborates item #100 at 0.92 cosine from a different bot & source
+    v0 = vec_by_tag["unreltopic00"]
+    v_extra = np.zeros(dims, dtype=np.float32)
+    v_extra[-2] = 1.0
+    v_dup = 0.92 * v0 + float(np.sqrt(1.0 - 0.92 * 0.92)) * v_extra
+    v_dup = (v_dup / float(np.linalg.norm(v_dup))).astype(np.float32)
+    vec_by_tag["corrobpair00"] = v_dup
+    items.append(
+        _make_item(
+            200,
+            bot_name="ai_software_stack",
+            title="Independent Teardown corrobpair00 Confirms 35% Latency Cut",
+            source="Semiconductor Engineering",
+            source_type="specialist_rss",
+            published_at=fresh,
+            tech="Architecture corrobpair00",
+            bottleneck="Independent bottleneck corrobpair00",
+            rel=8.5,
+            raw_summary="Foundry teardown corrobpair00 confirms 35% latency reduction.",
+        )
+    )
+
+    proto_axis = np.zeros(dims, dtype=np.float32)
+    proto_axis[-1] = 1.0
+
+    class Anisotropic60Embedder:
+        enabled = True
+
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            out = []
+            for t in texts:
+                low = t.lower()
+                if "instruct:" in low:
+                    out.append(proto_axis)
+                    continue
+                matched = None
+                for k, vec in vec_by_tag.items():
+                    if k in low:
+                        matched = vec
+                        break
+                out.append(matched if matched is not None else proto_axis)
+            return np.asarray(out, dtype=np.float32), model_id
+
+    picks = select_previral_standalone_picks(
+        db_items=items,
+        embedding_engine=Anisotropic60Embedder(),  # type: ignore[arg-type]
+        llm_client=None,
+        min_quant_score=0.0,
+        cohort_z_min=0.0,
+        max_picks=100,
+        now_utc=now,
+    )
+
+    # All 60 unrelated stories survive dedup (only the genuine 0.92 duplicate collapses: 61 -> 60!)
+    assert len(picks) == n_unrelated
+    by_id = {p["db_item_id"]: p for p in picks}
+    # Item #100 genuinely converged with #200 (0.92 >= calibrated convergence) -> 2 sources, 11.0 pts
+    assert by_id[100]["convergence_count"] == 2
+    assert by_id[100]["x_signal_breakdown"]["convergence"] == 11.0
+    # Every other unrelated item (59/59) has 0 false convergence (NOT 11/11!)
+    for i in range(1, n_unrelated):
+        assert by_id[100 + i]["convergence_count"] == 1
+        assert by_id[100 + i]["x_signal_breakdown"]["convergence"] == 0.0
+
+
+def test_track2b_reuses_track2a_persisted_calibration_across_all_dense_cutoffs(tmp_path) -> None:
+    """Persisting Track 2A's high-anisotropy calibration (mu=0.74, sigma=0.04 -> drift=0.86)
+    must adapt ALL Track 2B dense cut-offs: convergence, dedup, topic cooldown, archive novelty,
+    and external saturation."""
+    now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+    fresh = (now - timedelta(hours=3)).isoformat()
+    old = (now - timedelta(days=5)).isoformat()
+    model_id = "qwen/qwen3-embedding-8b"
+
+    store = StateStore(str(tmp_path / "t2a_cal.db"))
+    store.update_similarity_calibration(
+        model_id=model_id,
+        dimensions=6,
+        observed_median=0.74,
+        observed_sigma=0.04,
+        sample_count=5000,
+    )
+
+    dt = _resolve_track2b_dense_thresholds(
+        base_conv_threshold=0.78,
+        state_store=store,
+        model_id=model_id,
+        dimensions=6,
+    )
+    assert dt.source == "persisted_2a"
+    assert dt.convergence == pytest.approx(0.86, abs=1e-4)
+    assert dt.topic_cooldown > dt.convergence
+    assert dt.dedup >= dt.topic_cooldown
+    assert dt.novelty_low >= 0.80
+    assert dt.ext_sat_hard > 0.84
+
+    # Seed a previously surfaced pick in cooldown so we verify calibrated topic cooldown
+    surf_item = _make_item(999, title="Prior Surfaced Story SurfAnchor", published_at=fresh)
+    store.record_previral_picks(
+        [
+            {
+                "url": surf_item.url,
+                "composite_id": surf_item.composite_id,
+                "title": surf_item.title,
+                "match_text": surf_item.title,
+                "dedup_key": "arxiv:2612.00999",
+                "convergence_count": 1,
+            }
+        ],
+        surfaced_at_utc=(now - timedelta(hours=2)).isoformat(),
+    )
+
+    # Fresh item A, Fresh item B (0.82 to A: above old 0.78 dedup/conv, below calibrated 0.86/0.92),
+    # Archive item (0.80 to A: background noise under mu=0.74), External trend (0.85 to A: below
+    # calibrated ext_sat_hard=0.92, would have been disqualified under hardcoded 0.84!), and
+    # Surfaced item (0.82 to A: above old 0.78 topic cooldown, below calibrated 0.90!).
+    v_a = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    v_b = np.array([0.82, float(np.sqrt(1.0 - 0.82**2)), 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    v_arch = np.array([0.80, 0.0, float(np.sqrt(1.0 - 0.80**2)), 0.0, 0.0, 0.0], dtype=np.float32)
+    v_surf = np.array([0.82, 0.0, 0.0, float(np.sqrt(1.0 - 0.82**2)), 0.0, 0.0], dtype=np.float32)
+    v_ext = np.array([0.85, 0.0, 0.0, 0.0, float(np.sqrt(1.0 - 0.85**2)), 0.0], dtype=np.float32)
+    v_proto = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+
+    item_a = _make_item(
+        1,
+        title="ItemAlpha Photonic Interposer Cuts Power 42%",
+        source="arXiv / cs.AR",
+        published_at=fresh,
+        tech="ItemAlpha photonics",
+        bottleneck="Optical interconnect power",
+        rel=9.0,
+        raw_summary="ItemAlpha measurements verify 42% power cut.",
+    )
+    item_b = _make_item(
+        2,
+        bot_name="frontier_deeptech",
+        title="ItemBeta Cryo Superconductor Doubles Efficiency 2x",
+        source="Nature",
+        published_at=fresh,
+        tech="ItemBeta superconductor",
+        bottleneck="Cryogenic cooling power",
+        rel=9.0,
+        raw_summary="ItemBeta lab measurements verify 2x efficiency gain.",
+    )
+    archive_item = _make_item(
+        3,
+        title="ArchiveGamma Historical Wafer Note",
+        source="arXiv / cs.AR",
+        published_at=old,
+        tech="ArchiveGamma wafer",
+        bottleneck="Legacy metrology",
+        rel=8.0,
+        raw_summary="ArchiveGamma older note.",
+    )
+    ext_trend = ExternalTrendCluster(
+        cluster_id="ext_aniso_1",
+        label="ExtDelta Unrelated Active Trend",
+        signals=[
+            ExternalSignal(
+                signal_id="ext_sig_1",
+                platform="hacker_news",
+                source_name="Hacker News",
+                url=_make_item(70001).url,
+                title="ExtDelta Unrelated Active Trend",
+                summary="ExtDelta summary",
+                published_at_utc=fresh,
+                fetched_at_utc=now.isoformat(),
+                score=200.0,
+                comments=50.0,
+                age_hours=2.0,
+            )
+        ],
+        platforms=["hacker_news"],
+        trend_score=82.0,
+        centroid_embedding=v_ext.tolist(),
+        centroid_backend=model_id,
+    )
+
+    class Calibrated6DEmbedder:
+        enabled = True
+
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            rows = []
+            for t in texts:
+                low = t.lower()
+                if "instruct:" in low:
+                    rows.append(v_proto)
+                elif "itemalpha" in low:
+                    rows.append(v_a)
+                elif "itembeta" in low:
+                    rows.append(v_b)
+                elif "archivegamma" in low:
+                    rows.append(v_arch)
+                elif "surfanchor" in low:
+                    rows.append(v_surf)
+                else:
+                    rows.append(v_proto)
+            return np.asarray(rows, dtype=np.float32), model_id
+
+    picks = select_previral_standalone_picks(
+        db_items=[item_a, item_b, archive_item],
+        external_trends=[ext_trend],
+        embedding_engine=Calibrated6DEmbedder(),  # type: ignore[arg-type]
+        state_store=store,
+        llm_client=None,
+        min_quant_score=0.0,
+        max_picks=5,
+        now_utc=now,
+    )
+    by_id = {p["db_item_id"]: p for p in picks}
+    # Both ItemAlpha & ItemBeta survive: neither falsely deduped (0.82 < 0.92),
+    # neither falsely topic-cooldown-suppressed (0.82 < 0.90), and ItemAlpha is NOT
+    # falsely disqualified by external saturation (0.85 < 0.92).
+    assert set(by_id.keys()) == {1, 2}
+    assert by_id[1]["convergence_count"] == 1
+    assert by_id[2]["convergence_count"] == 1
+    # Archive item at 0.80 is at/below calibrated novelty_low (~0.82) -> high novelty (>= 0.95)
+    assert by_id[1]["corpus_novelty"] >= 0.95
+
+
 def test_alert_feedback_persistence_survives_prune_and_csv_roundtrip(tmp_path) -> None:
     """Human ground-truth feedback persists permanently across 30-day pruning and CSV export/import."""
     store = StateStore(str(tmp_path / "fb.db"))
@@ -476,6 +740,7 @@ def test_offline_scoring_backtest_joins_signal_snapshots_and_human_feedback(tmp_
 
     assert len(report["calibrations"]) == 1
     assert report["calibrations"][0]["derived_min_fit_cosine_025"] == pytest.approx(0.646, abs=0.002)
+    assert report["calibrations"][0]["derived_track2b_dedup"] >= report["calibrations"][0]["derived_track2b_convergence"]
     assert report["relevance_distributions"]["combined"] == {"7.0": 2, "9.0": 1}
 
     px = report["snapshot_proxy_backtest"]
