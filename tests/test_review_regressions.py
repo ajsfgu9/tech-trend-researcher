@@ -555,7 +555,13 @@ def test_pr_filter_spares_footers_and_passing_mentions() -> None:
 
 
 def test_pr_filter_catches_announcements_without_penalizing_technical_partner_to_headlines() -> None:
-    for title in ("Acme expands collaboration with Initech", "Acme announces strategic partnership with Initech"):
+    for title in (
+        "Acme expands collaboration with Initech",
+        "Acme announces strategic partnership with Initech",
+        "Acme partnered with Initech",
+        "Acme and Initech join forces",
+        "Acme is teaming up with Initech",
+    ):
         assert PR_FLUFF_RE.search(title)
     for title in (
         "TSMC and NVIDIA partner to tape out 1.6nm optical switch",
@@ -590,6 +596,26 @@ def test_category_labels_score_nothing_while_concise_real_bottlenecks_score() ->
         _item(1, "One part enters pilot use", bottleneck_addressed="CoWoS-L warpage")
     )[1]["quant_previral_score"]
     assert concise_real > base_score
+
+
+def test_company_pr_is_not_picked_for_the_strong_numbers_it_quotes() -> None:
+    """Without an LLM the score floor alone decides, so PR has to stay below it. The same facts reported as news pass."""
+    facts = {
+        "bottleneck_addressed": "Enterprise inference cost and rack power density limits",
+        "specific_tech": "Blackwell NVL72 deployment",
+        "relevance_score": 9.2,
+        "why_it_matters": "Vendors claim 40% lower inference cost and higher throughput per watt.",
+        "raw_summary": "Customers will see 40% lower inference cost and 2.1x throughput per watt on Blackwell racks.",
+    }
+    for title, picked in (
+        ("Dell partners with NVIDIA to cut enterprise inference cost 40% on Blackwell", False),
+        ("Siemens and Microsoft join forces to cut data center cooling power 30%", False),
+        ("Blackwell racks cut enterprise inference cost 40% in Dell tests", True),
+    ):
+        picks = select_previral_standalone_picks(
+            [_item(1, title, **facts)], embedding_engine=EmbeddingEngine(enable_embeddings=False)
+        )
+        assert bool(picks) is picked, title
 
 
 def test_a_confirmation_between_two_outlets_is_paid_once() -> None:
