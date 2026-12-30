@@ -43,8 +43,9 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      clinical "wet AMD", and "Rubin Observatory" false positives.
    - X-Aligned Freshness Decay (0-11, H = 24h) + External-Saturation Disqualification
      (drops stories already viral in Output 1; no inverted `0.34-0.58` adjacent-wave bonus) +
-     Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22, scoped to headline + lead
-     sentence so RSS footers never penalize technical stories) + Routine Academic/Survey
+     Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22, scoped to the headline and to a
+     partnership announced in the story's first sentence, so RSS footers and passing mentions of a
+     partner never penalize technical stories) + Routine Academic/Survey
      Dampener (-12 unless converged or refuted by dense breakthrough margin).
 
 3. Fixed-Reference 72h Statistical Outlier Gate + No-Backfill Cooldown & Rejection Memory:
@@ -347,11 +348,18 @@ EMPIRICAL_RIGOR_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A sentence that announces a partnership outright
+_PARTNERSHIP_NEWS = (
+    r"strategic partnership"
+    r"|(?:announc|expand|extend|deepen|form|strengthen)\w*\s+(?:(?:an?|its|our|their|the|new|strategic|global)\s+){0,3}"
+    r"(?:partnership|collaboration|alliance)"
+)
+PARTNERSHIP_NEWS_RE = re.compile(rf"\b(?:{_PARTNERSHIP_NEWS})\b", re.IGNORECASE)
+
 # Corporate PR fluff patterns that trigger X's `not_interested` (-61.8) / `mute` (-58.8) suppression
 PR_FLUFF_RE = re.compile(
-    r"\b(?:"
-    r"announces partnership|strategic partnership|partners?\s+with|partnering\s+with"
-    r"|teams?\s+up\s+with|collaborates?\s+with|announces\s+collaboration"
+    rf"\b(?:{_PARTNERSHIP_NEWS}|"
+    r"partner(?:s|ed|ing)?\s+(?:with|to|on)|teams?\s+up\s+with|joins?\s+forces|collaborates?\s+with"
     r"|signs\s+(?:mou|memorandum|agreement|deal)"
     r"|joins board|board of directors"
     r"|names new|appoints|appointed as|webinar|podcast|fireside chat|panel discussion"
@@ -362,7 +370,15 @@ PR_FLUFF_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s|\n")
+# What the upstream bots store in front of the article text: `Tags: .. | Author: .. | Summary: ..`,
+# `Author: J. Smith. Tags: a, b. ..` or `Newest Hacker News story. Points: 5. Comments: 2. Text: ..`.
+_FEED_PREFIX_RE = re.compile(
+    r"(?:Tags:[^|]*\|\s*)?(?:Author:[^|]*\|\s*)?Summary:\s*"
+    r"|\w+ Hacker News story\. Points: \d+\. Comments: \d+\. Text:\s*"
+    r"|(?:Author:(?:[^.]|(?<=\b[A-Z])\.)*\.\s+)?(?:Tags:(?:[^.]|(?<=\b[A-Z])\.|\.(?=\w))*\.\s+)?"
+)
+# A capital must follow, so `Inc. today` and `Dec. 30` do not end a sentence.
+_SENTENCE_END_RE = re.compile(r"[.!?][\"')\]”’]*\s+(?=[\"'“(\[]?[A-Z])|\n")
 
 # Routine academic surveys, literature reviews, and incremental empirical studies (dampened unless converged)
 ROUTINE_ACADEMIC_NOISE_RE = re.compile(
@@ -916,6 +932,15 @@ def _resolve_dense_convergence_threshold(
     ).convergence
 
 
+def _story_lead(raw_summary: str) -> str:
+    """First sentence of the story itself, without the byline and tags stored in front of it."""
+    text = strip_html(raw_summary).strip()
+    text = text[_FEED_PREFIX_RE.match(text).end() :]
+    # Anything shorter than 30 characters is a dateline or an abbreviation (`SAN JOSE, Calif. Acme ..`).
+    end = next((m.end() for m in _SENTENCE_END_RE.finditer(text) if m.start() >= 30), len(text))
+    return text[: min(end, 400)]
+
+
 def _build_primary_evidence_text(item: BotDBItem) -> str:
     """Build primary factual text strictly from source/structured fields (never upstream bot notes).
 
@@ -1286,12 +1311,11 @@ def _score_candidate(
         drivers.append(asym_label)
 
     # --- 7. Substance-Gated & Context-Aware X Liquidity / Ecosystem Bridge (0-9 pts) ---
-    # PR wording counts in the headline fields and the summary's first sentence. Later sentences
-    # are often feed boilerplate ("Register for our webinar"), which says nothing about the story.
-    summary_lead = _SENTENCE_END_RE.split(strip_html(item.raw_summary).strip(), maxsplit=1)[0]
-    fluff_hits = PR_FLUFF_RE.findall(
-        f"{item.title} {item.specific_tech} {item.bottleneck_addressed} {summary_lead}"
-    )
+    # PR wording counts in the headline fields. In the story's first sentence only an outright partnership
+    # announcement does: real releases also say "we collaborate with X" or "according to a press release",
+    # and later sentences are often feed boilerplate ("Register for our webinar").
+    fluff_hits = PR_FLUFF_RE.findall(f"{item.title} {item.specific_tech} {item.bottleneck_addressed}")
+    fluff_hits += PARTNERSHIP_NEWS_RE.findall(_story_lead(item.raw_summary))
     entities, cashtags = _extract_entities_and_cashtags(low)
     has_engineering_metric = any(not m.lstrip().startswith("$") for m in metrics)
     survey_text = f"{item.title} {item.specific_tech}"
