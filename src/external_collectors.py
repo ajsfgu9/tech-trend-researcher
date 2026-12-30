@@ -388,6 +388,10 @@ def _parse_hn_hits(
     return out
 
 
+HN_PAGE_SIZE = 100
+HN_MAX_PAGES = 5
+
+
 def collect_hacker_news(
     session: requests.Session,
     lookback_hours: int = 48,
@@ -406,28 +410,37 @@ def collect_hacker_news(
     domain_signals: list[ExternalSignal] = []
     errors: list[str] = []
 
+    # Results come newest first, so a single page would leave out the older part of the window, where the
+    # biggest stories have had time to grow. Read every page, then rank by velocity below.
     try:
-        resp = session.get(
-            "https://hn.algolia.com/api/v1/search_by_date",
-            params={
-                "tags": "story",
-                "numericFilters": f"created_at_i>{cutoff_unix},points>={min_points}",
-                "hitsPerPage": min(100, max(20, max_items)),
-            },
-            timeout=15,
-        )
-        if resp.status_code != 200:
-            msg = redact_secrets(f"HTTP {resp.status_code}: {resp.text[:160]}")
-            log.warning("HN Algolia collector failed: %s", msg)
-            errors.append(msg)
-            if resp.status_code in (401, 403, 429):
-                return [], CollectorStatus("hacker_news", True, "error", 0, msg)
-        else:
-            general_signals = _parse_hn_hits(resp.json().get("hits", []), seen_urls, now, now_iso)
+        for page in range(HN_MAX_PAGES):
+            resp = session.get(
+                "https://hn.algolia.com/api/v1/search_by_date",
+                params={
+                    "tags": "story",
+                    "numericFilters": f"created_at_i>{cutoff_unix},points>={min_points}",
+                    "hitsPerPage": HN_PAGE_SIZE,
+                    "page": page,
+                },
+                timeout=15,
+            )
+            if resp.status_code != 200:
+                msg = redact_secrets(f"HTTP {resp.status_code}: {resp.text[:160]}")
+                log.warning("HN Algolia collector failed: %s", msg)
+                errors.append(msg)
+                if not general_signals and resp.status_code in (401, 403, 429):
+                    return [], CollectorStatus("hacker_news", True, "error", 0, msg)
+                break
+            hits = resp.json().get("hits", [])
+            general_signals.extend(_parse_hn_hits(hits, seen_urls, now, now_iso))
+            if len(hits) < HN_PAGE_SIZE:
+                break
     except Exception as exc:
         safe_exc = redact_secrets(repr(exc))
         log.warning("HN Algolia collector exception: %s", safe_exc)
-        return [], CollectorStatus("hacker_news", True, "error", 0, safe_exc)
+        if not general_signals:
+            return [], CollectorStatus("hacker_news", True, "error", 0, safe_exc)
+        errors.append(safe_exc)
 
     # Domain-targeted single-term queries capture emerging vertical stories before frontpage saturation
     clean_queries = [q.strip() for q in (domain_queries or []) if q and q.strip()]
@@ -439,7 +452,7 @@ def collect_hacker_news(
                     "query": term,
                     "tags": "story",
                     "numericFilters": f"created_at_i>{cutoff_unix},points>={domain_min_points}",
-                    "hitsPerPage": 10,
+                    "hitsPerPage": 50,
                 },
                 timeout=12,
             )

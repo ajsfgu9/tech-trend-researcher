@@ -48,6 +48,7 @@ import hashlib
 import math
 import os
 import re
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -166,10 +167,38 @@ def _extract_signal_arxiv_ids(sig: ExternalSignal) -> set[str]:
     return ids
 
 
-def _hf_model_family(repo_id: str) -> str:
-    """`qwen/qwen3-8b` and `qwen/qwen3-32b` -> `qwen/qwen` (publisher + leading name)."""
-    org, _, name = repo_id.partition("/")
-    return f"{org}/{re.split(r'[^a-z]', name, maxsplit=1)[0]}"
+# Packaging and tuning suffixes that do not make a new model
+_HF_VARIANT_TOKENS = frozenset(
+    {"instruct", "chat", "base", "it", "hf", "gguf", "mlx", "awq", "gptq", "exl2", "exl3", "bnb", "dynamic", "i1",
+     "quantized", "fp8", "fp16", "bf16", "int4", "int8", "nvfp4", "4bit", "8bit"}
+)
+_HF_SIZE_TOKEN_RE = re.compile(r"a?\d+(?:\.\d+)?[bme]")
+
+
+def _is_same_hf_release(sig_a: ExternalSignal, sig_b: ExternalSignal) -> bool:
+    """`unsloth/Qwen4-32B-Instruct-GGUF` repackages `Qwen/Qwen4-32B`, and `Qwen/Qwen4-8B` is another size of it.
+
+    Across publishers the name must carry a version number (`qwen4`), or match in full: `voice-1b` and `voice-7b`
+    may have nothing in common. Other models of one publisher count only when they cite the same paper and share
+    the leading name. The paper alone proves nothing: default model cards and benchmark lists cite the same ones.
+    """
+    org_a, _, name_a = _extract_hf_model_repo_id(sig_a.url).partition("/")
+    org_b, _, name_b = _extract_hf_model_repo_id(sig_b.url).partition("/")
+    if not name_a or not name_b:
+        return False
+    parts_a, parts_b = (
+        [t for t in re.split(r"[-_]", name) if t and t not in _HF_VARIANT_TOKENS] for name in (name_a, name_b)
+    )
+    if parts_a and parts_a == parts_b:
+        return True
+    model_a, model_b = ([t for t in parts if not _HF_SIZE_TOKEN_RE.fullmatch(t)] for parts in (parts_a, parts_b))
+    if model_a == model_b and (org_a == org_b or re.search(r"\d", "".join(model_a))):
+        return True
+    if org_a != org_b:
+        return False
+    leading = [re.split(r"[^a-z]", name, maxsplit=1)[0] for name in (name_a, name_b)]
+    shared_papers = _extract_signal_arxiv_ids(sig_a) & _extract_signal_arxiv_ids(sig_b)
+    return bool(shared_papers) and leading[0] == leading[1]
 
 
 def _artifact_key(url: str) -> str:
@@ -319,28 +348,23 @@ def _apply_hf_model_isolation(
     repo IDs stops false mega-clusters while still letting each model merge freely with
     HN/GitHub/Bluesky/HF Papers discussing it.
 
-    Only sizes of one release (same publisher, name family, and arXiv ID) may still merge. The
-    arXiv ID alone proves nothing: default model cards and benchmark lists cite the same papers.
+    Only repos of one release (`_is_same_hf_release`) may still merge.
     """
-    hf_entries: list[tuple[int, str, set[str]]] = []
-    for idx, sig in enumerate(signals):
-        if (sig.platform or "").strip().lower() != "hf_trending_models":
-            continue
-        repo_id = _extract_hf_model_repo_id(sig.url)
-        if repo_id:
-            hf_entries.append((idx, repo_id, _extract_signal_arxiv_ids(sig)))
+    hf_entries = [
+        idx
+        for idx, sig in enumerate(signals)
+        if (sig.platform or "").strip().lower() == "hf_trending_models" and _extract_hf_model_repo_id(sig.url)
+    ]
 
     if len(hf_entries) < 2:
         return sim_matrix
 
     modified = False
     for pos_a in range(len(hf_entries)):
-        idx_a, repo_a, arxiv_a = hf_entries[pos_a]
+        idx_a = hf_entries[pos_a]
         for pos_b in range(pos_a + 1, len(hf_entries)):
-            idx_b, repo_b, arxiv_b = hf_entries[pos_b]
-            if repo_a == repo_b:
-                continue
-            if arxiv_a & arxiv_b and _hf_model_family(repo_a) == _hf_model_family(repo_b):
+            idx_b = hf_entries[pos_b]
+            if _is_same_hf_release(signals[idx_a], signals[idx_b]):
                 continue
             if not modified:
                 sim_matrix = sim_matrix.copy()
@@ -411,7 +435,10 @@ def _compute_cluster_evidence_confidence(
 
         same_plat_near_dup = any(
             (signals[j].platform or "").strip().lower() == plat
-            and float(raw_sim_matrix[idx, j]) >= syndication_sim_thresh
+            and (
+                float(raw_sim_matrix[idx, j]) >= syndication_sim_thresh
+                or _is_same_hf_release(sig, signals[j])
+            )
             for j in counted_indices
         )
         near_dup_count = sum(
@@ -543,6 +570,9 @@ def enrich_signal_velocities(
     state_store: StateStore,
 ) -> list[ExternalSignal]:
     """Compute real engagement rates, observed snapshot deltas, and baseline z-scores."""
+    # Read the baselines before storing this run's snapshots: a signal must not be compared with itself or
+    # with whichever other signals happened to be stored first.
+    baselines = {p: state_store.get_platform_rate_baseline(p) for p in {s.platform for s in signals}}
     for sig in signals:
         eng_total = sig.score + 2.0 * sig.comments + 1.5 * sig.shares
         eng_rate = eng_total / max(1.0, sig.age_hours)
@@ -559,7 +589,7 @@ def enrich_signal_velocities(
                 sig.delta_engagement = round(delta_eng, 2)
                 sig.delta_rate_per_hour = round(delta_eng / elapsed_h, 3)
 
-        baseline = state_store.get_platform_rate_baseline(sig.platform)
+        baseline = baselines[sig.platform]
         if baseline is not None:
             mean, std, _ = baseline
             sig.velocity_z_score = round((eng_rate - mean) / std, 3)
@@ -615,9 +645,12 @@ def detect_external_trends(
         n = len(ordered)
         platform_sizes[plat] = n
         denom = max(1, n - 1)
+        rates = [s.engagement_rate_per_hour for s in ordered]
         unique_pct: dict[str, float] = {}
-        for rank, s in enumerate(ordered):
-            unique_pct[s.signal_id] = (rank / denom) if n > 1 else 0.5
+        for s in ordered:
+            # Equal engagement gets equal standing: the middle of the ranks the tied stories occupy.
+            first, last = bisect_left(rates, s.engagement_rate_per_hour), bisect_right(rates, s.engagement_rate_per_hour) - 1
+            unique_pct[s.signal_id] = (0.5 * (first + last) / denom) if n > 1 else 0.5
         for s in plat_sigs:
             rep_id = rep_map.get(s.signal_id, s.signal_id)
             platform_pct[s.signal_id] = unique_pct.get(rep_id, 0.5)
