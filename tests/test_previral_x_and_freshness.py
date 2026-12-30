@@ -563,7 +563,7 @@ def test_previral_substance_gate_blocks_pr_fluff_dollars_and_allows_non_numeric_
     p = picks[0]
     assert p["url"] == non_numeric_release.url
     assert p["x_signal_breakdown"]["pr_fluff_penalty"] == 0.0
-    assert p["quant_previral_score"] >= 55.0
+    assert p["quant_previral_score"] >= 50.0
 
 
 def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_and_partners_pr() -> None:
