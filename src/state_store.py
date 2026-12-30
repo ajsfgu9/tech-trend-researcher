@@ -265,18 +265,34 @@ class StateStore:
                 state["reported_failures"][str(k).strip()] = now_iso
         self.set_state(self.TELEGRAM_DIGEST_STATE_KEY, json.dumps(state))
 
-    def get_previous_snapshot(self, signal_id: str) -> dict[str, float | str] | None:
+    def get_previous_snapshot(
+        self,
+        signal_id: str,
+        before_utc: str | None = None,
+    ) -> dict[str, float | str] | None:
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT observed_at_utc, score, comments, shares, engagement_total, engagement_rate_per_hour
-                FROM signal_snapshots
-                WHERE signal_id = ?
-                ORDER BY observed_at_utc DESC
-                LIMIT 1
-                """,
-                (signal_id,),
-            ).fetchone()
+            if before_utc:
+                row = conn.execute(
+                    """
+                    SELECT observed_at_utc, score, comments, shares, engagement_total, engagement_rate_per_hour
+                    FROM signal_snapshots
+                    WHERE signal_id = ? AND observed_at_utc <= ?
+                    ORDER BY observed_at_utc DESC
+                    LIMIT 1
+                    """,
+                    (signal_id, before_utc),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT observed_at_utc, score, comments, shares, engagement_total, engagement_rate_per_hour
+                    FROM signal_snapshots
+                    WHERE signal_id = ?
+                    ORDER BY observed_at_utc DESC
+                    LIMIT 1
+                    """,
+                    (signal_id,),
+                ).fetchone()
             if not row:
                 return None
             return {
@@ -978,8 +994,6 @@ class StateStore:
         ):
             raise ValueError("Invalid calibration parameters for similarity_calibration.")
 
-        # Single atomic SQL UPSERT computes EMA under the write lock (avoids DEFERRED
-        # SELECT-then-INSERT lock upgrade races in WAL mode).
         with self._connect() as conn:
             conn.execute(
                 """

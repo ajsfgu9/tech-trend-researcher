@@ -1,5 +1,6 @@
 """Regression tests for the loopholes found while reviewing PR #27 and PR #28,
-plus dual-cadence 10-minute delta alerts and periodic 2-4 hour full ranked digests.
+plus dual-cadence 10-minute delta alerts, periodic 2-4 hour full ranked digests,
+and Output 1 signed acceleration, causal-layer ordering, and 14d historical scaling.
 
 Everything runs offline: LLM answers and embedding cosines are synthetic.
 """
@@ -85,9 +86,9 @@ def _signal(idx: Any, platform: str, title: str, url: str, **kw: Any) -> Externa
         url=url,
         title=title,
         summary=kw.pop("summary", ""),
-        published_at_utc=_iso(5.0),
-        fetched_at_utc=NOW.isoformat(),
-        age_hours=5.0,
+        published_at_utc=kw.pop("published_at_utc", _iso(5.0)),
+        fetched_at_utc=kw.pop("fetched_at_utc", NOW.isoformat()),
+        age_hours=kw.pop("age_hours", 5.0),
         **{"score": 200.0, "comments": 50.0, **kw},
     )
 
@@ -258,6 +259,110 @@ def test_equal_engagement_gets_an_equal_score(tmp_path) -> None:
     clusters = detect_external_trends(signals, StateStore(str(tmp_path / "s.db")), top_n=None)
     assert len(clusters) == 6
     assert len({c.trend_score for c in clusters}) == 1
+
+
+def test_output1_acceleration_is_signed_and_immune_to_4_minute_jitter(tmp_path) -> None:
+    """True acceleration (`recent_rate - prev_rate`) requires >=30m between snapshots (so 4-minute
+    runs never amplify short-interval noise), scores 0 on steady speed, positive on surge, and
+    negative on stalling."""
+    store = StateStore(str(tmp_path / "accel.db"))
+    t0 = datetime(2026, 12, 30, 10, 0, 0, tzinfo=timezone.utc)
+    t_4m = t0 + timedelta(minutes=4)
+    t_30m = t0 + timedelta(minutes=30)
+
+    # Seed t0 snapshots for three stories all starting at exact rate = 20.0/hr (eng=100, age=5h)
+    for sid in ("hacker_news_steady", "hacker_news_surge", "hacker_news_stall"):
+        store.record_snapshot(sid, "hacker_news", t0.isoformat(), 100.0, 0.0, 0.0, 100.0, 20.0)
+
+    # 1. A run only 4 minutes later must NOT compute noisy short-interval acceleration
+    s_4m = _signal("steady", "hacker_news", "Alpha steady story", "https://a.example/steady",
+                   score=104.0, comments=0.0, age_hours=5.067, fetched_at_utc=t_4m.isoformat())
+    c_4m = detect_external_trends([s_4m], store, top_n=None)[0]
+    assert c_4m.max_delta_rate_per_hour is None
+
+    # 2. At t=+30m (even though a 4m snapshot exists!), compares against t0 (>=30m ago):
+    #    - steady: +10 eng in 0.5h -> recent_rate=20/hr == prev_rate=20/hr -> accel == 0.0
+    #    - surge:  +40 eng in 0.5h -> recent_rate=80/hr >  prev_rate=20/hr -> accel == +60.0
+    #    - stall:   +0 eng in 0.5h -> recent_rate=0/hr  <  prev_rate=20/hr -> accel == -20.0
+    s_steady = _signal("steady", "hacker_news", "Alpha steady optics", "https://a.example/steady",
+                       score=110.0, comments=0.0, age_hours=5.5, fetched_at_utc=t_30m.isoformat())
+    s_surge = _signal("surge", "hacker_news", "Beta surge photonics", "https://b.example/surge",
+                      score=140.0, comments=0.0, age_hours=5.5, fetched_at_utc=t_30m.isoformat())
+    s_stall = _signal("stall", "hacker_news", "Gamma stall ceramics", "https://c.example/stall",
+                      score=100.0, comments=0.0, age_hours=5.5, fetched_at_utc=t_30m.isoformat())
+    clusters = detect_external_trends([s_steady, s_surge, s_stall], store, top_n=None)
+    by_label = {c.label: c for c in clusters}
+    assert by_label["Alpha steady optics"].max_delta_rate_per_hour == pytest.approx(0.0, abs=0.05)
+    assert by_label["Beta surge photonics"].max_delta_rate_per_hour > 50.0
+    assert by_label["Gamma stall ceramics"].max_delta_rate_per_hour < -15.0
+    assert (
+        by_label["Beta surge photonics"].trend_score
+        > by_label["Alpha steady optics"].trend_score
+        > by_label["Gamma stall ceramics"].trend_score
+    )
+
+
+def test_output1_causal_layer_bonus_rewards_forward_l1_l2_l3_over_reverse_order(tmp_path) -> None:
+    """Forward causal propagation (L1 -> L2 -> L3) must score higher than reverse-order L3 -> L2 -> L1."""
+    now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+    t_early = (now - timedelta(hours=10)).isoformat()
+    t_mid = (now - timedelta(hours=5)).isoformat()
+    t_late = (now - timedelta(hours=1)).isoformat()
+
+    fwd = detect_external_trends(
+        signals=[
+            _signal("f1", "github_releases", "DeepSeek V5 FP4 kernel release", "https://github.com/org/ds5",
+                    score=40.0, comments=0.0, age_hours=4.0, published_at_utc=t_early, fetched_at_utc=now.isoformat()),
+            _signal("f2", "hacker_news", "DeepSeek V5 FP4 kernel release benchmarks", "https://blog.example/ds5",
+                    score=40.0, comments=0.0, age_hours=4.0, published_at_utc=t_mid, fetched_at_utc=now.isoformat()),
+            _signal("f3", "techmeme", "DeepSeek V5 FP4 kernel release coverage", "https://news.example/ds5",
+                    score=40.0, comments=0.0, age_hours=4.0, published_at_utc=t_late, fetched_at_utc=now.isoformat()),
+        ],
+        state_store=StateStore(str(tmp_path / "fwd.db")),
+        top_n=None,
+    )[0]
+
+    rev = detect_external_trends(
+        signals=[
+            _signal("r1", "github_releases", "DeepSeek V5 FP4 kernel release", "https://github.com/org/ds5",
+                    score=40.0, comments=0.0, age_hours=4.0, published_at_utc=t_late, fetched_at_utc=now.isoformat()),
+            _signal("r2", "hacker_news", "DeepSeek V5 FP4 kernel release benchmarks", "https://blog.example/ds5",
+                    score=40.0, comments=0.0, age_hours=4.0, published_at_utc=t_mid, fetched_at_utc=now.isoformat()),
+            _signal("r3", "techmeme", "DeepSeek V5 FP4 kernel release coverage", "https://news.example/ds5",
+                    score=40.0, comments=0.0, age_hours=4.0, published_at_utc=t_early, fetched_at_utc=now.isoformat()),
+        ],
+        state_store=StateStore(str(tmp_path / "rev.db")),
+        top_n=None,
+    )[0]
+
+    assert fwd.causal_layers == rev.causal_layers == ["L1", "L2", "L3"]
+    assert fwd.trend_score > rev.trend_score
+
+
+def test_output1_trend_score_responds_to_10x_platform_surge_against_14d_baseline(tmp_path) -> None:
+    """Once a 14-day platform baseline exists, multiplying every story on that platform by 10x
+    must raise `trend_score`, and dividing by 10x (quiet day) must lower `trend_score`."""
+    now = datetime.now(timezone.utc)
+
+    def run_with_scale(scale: float, tag: str) -> float:
+        store = StateStore(str(tmp_path / f"scale_{tag}.db"))
+        # Seed 20 historical HN snapshots centered around 20/hr (std ~ 5/hr)
+        for i in range(20):
+            ts = (now - timedelta(days=3) + timedelta(hours=i)).isoformat()
+            rate = 15.0 + (i % 11)
+            store.record_snapshot(f"hist_{i}", "hacker_news", ts, rate * 2.0, 0.0, 0.0, rate * 2.0, rate)
+        sigs = [
+            _signal(f"{tag}_{i}", "hacker_news", f"distinct topic{i} alpha{i}", f"https://s.example/{tag}/{i}",
+                    score=scale * (10.0 + 10.0 * i), comments=0.0, age_hours=2.0, fetched_at_utc=now.isoformat())
+            for i in range(5)
+        ]
+        clusters = detect_external_trends(sigs, store, top_n=None)
+        return max(c.trend_score for c in clusters)
+
+    score_quiet = run_with_scale(0.1, "quiet")
+    score_normal = run_with_scale(1.0, "normal")
+    score_surge = run_with_scale(10.0, "surge")
+    assert score_surge > score_normal > score_quiet
 
 
 def test_hacker_news_collector_reads_the_whole_window() -> None:
