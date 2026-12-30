@@ -60,11 +60,33 @@ _SHORT_TECH_PLURALS: dict[str, str] = {
     "bits": "bit",
 }
 
-# Words that name no product in front of a one-letter suffix: `type-c` and `type-n` are not siblings.
-_GENERIC_VARIANT_HEADS = frozenset(
-    {"base", "class", "grade", "group", "layer", "level", "model", "part", "phase", "plan", "series", "stage", "type"}
+# Ordinary English & generic modifier stems that must never link two distinct hyphenated compounds
+# (e.g., `state-of-the-art` vs `state-space`, `error-prone` vs `error-corrected`, `type-c` vs `type-n`,
+# `self-driving` vs `self-attention`), while keeping real technical compound stems such as `cowos`,
+# `hbm4`, `solid`, `chiplet`, `wafer`, `liquid`, `blackwell` eligible to match across variants.
+_GENERIC_COMPOUND_STEMS = frozenset(
+    {
+        "self", "high", "low", "open", "real", "dual", "full", "half", "zero", "auto",
+        "multi", "meta", "anti", "post", "semi", "micro", "macro", "nano", "ultra",
+        "super", "cross", "inter", "intra", "over", "under", "data", "time", "long",
+        "short", "fast", "deep", "wide", "fine", "well", "line", "base", "core", "edge",
+        "next", "back", "side", "free", "soft", "hard", "mini", "mega", "single", "double",
+        "triple", "large", "small", "first", "second", "third", "best", "scale", "level",
+        "grade", "class", "stage", "phase", "layer", "based", "driven", "aware", "state",
+        "error", "type", "model", "part", "plan", "group", "series", "power", "energy",
+        "speed", "rate", "cost", "size", "form", "mode", "work", "life", "world", "user",
+        "ready", "native", "centric", "oriented", "bound", "limited", "resistant",
+        "tolerant", "capable", "enabled", "powered", "cooled", "backed", "hosted",
+        "managed", "guided", "assisted", "focused", "specific", "related", "friendly",
+        "heavy", "light", "rich", "poor", "only", "like", "style", "term", "step",
+        "band", "path", "flow", "load", "test", "code", "tool", "task", "hand", "body",
+        "face", "head", "foot", "mark", "word", "text", "name", "case", "rule", "note",
+        "list", "view", "page", "site", "link", "node", "port", "host", "grid", "mesh",
+        "ring", "tree", "graph", "block", "chain", "stack", "queue", "frame", "field",
+        "space", "plane", "point", "range", "order", "value", "count", "index", "score",
+        "rank", "ratio", "delta", "alpha", "beta", "gamma", "omega", "prone", "corrected",
+    }
 )
-_PRODUCT_CODE_RE = re.compile(r"[a-z]+[.+]?\d[a-z0-9.+]*")
 
 
 def normalize_embedding_provider(name: str | None) -> str:
@@ -222,32 +244,43 @@ def _with_parts(tokens: frozenset[str]) -> frozenset[str]:
 
 
 @lru_cache(maxsize=8192)
-def _product_stems(tokens: frozenset[str]) -> frozenset[str]:
-    """The product a compound names: `cowos` in `cowos-l`, `hbm4` in `hbm4-based`.
+def _specific_compound_stems(tokens: frozenset[str]) -> frozenset[str]:
+    """Specific technical stems from hyphenated compounds (`cowos`, `hbm4`, `solid`, `chiplet`).
 
-    Ordinary words say nothing about the topic: `state-of-the-art` and `state-space` only share `state`."""
+    Skips ordinary English modifiers (`state`, `error`, `type`, `self`, etc.) and 2-part
+    `<name>-<version>` tokens (`llama-2`, `llama-4`, `gpt-2`, `gpt-6`) so distinct major
+    generations do not cross-link on their base name alone.
+    """
     stems: set[str] = set()
     for tok in tokens:
-        head, _, tail = tok.rpartition("-")
-        if len(tail) == 1 and tail.isalpha() and head.isalpha() and head not in _GENERIC_VARIANT_HEADS:
-            stems.add(head)
-        stems.update(p for p in tok.split("-") if head and _PRODUCT_CODE_RE.fullmatch(p))
-    return frozenset(s for s in stems if len(s) >= 4)
+        if "-" not in tok:
+            continue
+        raw_parts = tok.split("-")
+        # Avoid linking distinct numbered major versions like `llama-2` and `llama-4`.
+        if len(raw_parts) == 2 and raw_parts[1].replace(".", "").isdigit():
+            continue
+        for part in raw_parts:
+            sub = _normalize_single_token(part)
+            if len(sub) >= 4 and sub not in _GENERIC_COMPOUND_STEMS:
+                stems.add(sub)
+    return frozenset(stems)
 
 
 def find_shared_terms(tokens_a: set[str] | frozenset[str], tokens_b: set[str] | frozenset[str]) -> set[str]:
     """Terms both texts use.
 
     - Whole words match whole words and compound parts (`CoWoS-L` ~ `CoWoS`).
-    - Two distinct compounds match on the product they name (`CoWoS-L` ~ `CoWoS-S` via `cowos`), but never on
-      short stems or ordinary words (`GPT-2` is not `GPT-6`, `self-driving` is not `self-attention`).
+    - Two distinct compounds match on a shared specific technical stem (`CoWoS-L` ~ `CoWoS-S` via
+      `cowos`, `HBM4-based` ~ `HBM4-class` via `hbm4`, `solid-state` ~ `all-solid-state` via `solid`),
+      but never on ordinary words (`state-of-the-art` vs `state-space`, `error-prone` vs `error-corrected`)
+      or distinct versioned releases (`GPT-2` vs `GPT-6`, `Llama-2` vs `Llama-4`).
+    - An identical compound present in both texts counts once (never double-counted with its stem).
     """
     fa = frozenset(tokens_a)
     fb = frozenset(tokens_b)
     shared = (fa & _with_parts(fb)) | (_with_parts(fa) & fb)
-    stems = _product_stems(fa) & _product_stems(fb)
+    stems = _specific_compound_stems(fa) & _specific_compound_stems(fb)
     if stems:
-        # A compound both texts use already counts as a whole.
         stems -= {part for tok in shared if "-" in tok for part in tok.split("-")}
     return set(shared | stems)
 

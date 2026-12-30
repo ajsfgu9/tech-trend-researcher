@@ -38,7 +38,7 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
    - Host-Aware Primary Research & Specialist Source Asymmetry (0-9).
    - X-Aligned Freshness Decay (0-11, H = 24h) + External-Saturation Disqualification
      (drops stories already viral in Output 1; no inverted `0.34-0.58` adjacent-wave bonus) +
-     Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -27, scoped to the headline and to a
+     Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22, scoped to the headline and to a
      partnership announced in the story's first sentence, so RSS footers and passing mentions of a
      partner never penalize technical stories) + Routine Academic/Survey Dampener (-12 unless
      converged or refuted by dense breakthrough margin).
@@ -247,7 +247,7 @@ PARTNERSHIP_NEWS_RE = re.compile(rf"\b(?:{_PARTNERSHIP_NEWS})\b", re.IGNORECASE)
 # Corporate PR fluff patterns that trigger X's `not_interested` (-61.8) / `mute` (-58.8) suppression
 PR_FLUFF_RE = re.compile(
     rf"\b(?:{_PARTNERSHIP_NEWS}|"
-    r"partner(?:s|ed|ing)?\s+with|team(?:s|ed|ing)?\s+up\s+with|join(?:s|ed|ing)?\s+forces|collaborates?\s+with"
+    r"partner(?:s|ed|ing)?\s+with|team(?:s|ed|ing)?\s+up\s+with|collaborates?\s+with"
     r"|signs\s+(?:mou|memorandum|agreement|deal)"
     r"|joins board|board of directors"
     r"|names new|appoints|appointed as|webinar|podcast|fireside chat|panel discussion"
@@ -1228,7 +1228,7 @@ def _score_candidate(
             elif best_ext_sim >= 0.55:
                 wave_pts = -4.0
 
-    # --- 9. Smooth Hybrid Semantic + Lexical PR-Fluff Guard (up to -27) & Survey Dampener (-12) ---
+    # --- 9. Smooth Hybrid Semantic + Lexical PR-Fluff Guard (up to -22) & Survey Dampener (-12) ---
     # PR wording counts in the headline fields. In the story's first sentence only an outright partnership
     # announcement does: real releases also say "we collaborate with X" or "according to a press release",
     # and later sentences are often feed boilerplate ("Register for our webinar").
@@ -1256,12 +1256,10 @@ def _score_candidate(
     else:
         substance_confidence = round(max(0.0, 1.0 - max(sem_neg_conf, lex_survey_active)), 3)
 
-    # Includes the 5 points PR used to lose on the removed X-liquidity bridge. Without them, PR that quotes strong
-    # numbers clears the 48 floor.
-    lex_fluff_pen = min(27.0, 19.0 * len(fluff_hits))
+    lex_fluff_pen = min(22.0, 14.0 * len(fluff_hits)) if fluff_hits else 0.0
     sem_fluff_pen = round(18.0 * _ramp(sem_pr_margin, 0.03, 0.21), 2) if has_proto else 0.0
     no_substance_surcharge = round(8.0 * (1.0 - substance_confidence), 2)
-    fluff_penalty = min(27.0, max(lex_fluff_pen, sem_fluff_pen) + no_substance_surcharge)
+    fluff_penalty = min(22.0, max(lex_fluff_pen, sem_fluff_pen) + no_substance_surcharge)
 
     survey_penalty = 0.0
     if cand.convergence_count < 2:
