@@ -1182,12 +1182,18 @@ def test_unclear_llm_verdict_is_held_and_asked_again_instead_of_cached_as_reject
     assert [m["db_item_id"] for m in second["matched_database_items"]] == [1]
 
 
-def test_item_held_by_track_2a_is_not_sent_as_track_2b_pick(tmp_path) -> None:
+def test_item_held_by_track_2a_remains_eligible_for_independent_track_2b_evaluation(tmp_path) -> None:
+    """An item whose Track 2A LLM check fails stays held out of Track 2A (fail-closed)
+    without being blocked from independent Track 2B pre-viral evaluation."""
     now_iso = datetime.now(timezone.utc).isoformat()
     held = _make_item(
         1,
-        url="https://semiengineering.com/cowos-l-held",
-        title="TSMC CoWoS-L Interposer Warpage Cuts Yield 35%",
+        url="https://semiengineering.com/glass-core-cowos-warpage-35pct",
+        title="Glass Core Interposer Cuts TSMC CoWoS-L Warpage 35% in Wafer Tests",
+        tech="Glass core interposer",
+        bottleneck="Thermomechanical warpage cliff in reticle-scale panels",
+        rel=9.4,
+        why="Experimental silicon test vehicles verify 35% lower warpage on glass core interposers.",
     )
     unrelated = _make_item(
         2,
@@ -1235,8 +1241,8 @@ def test_item_held_by_track_2a_is_not_sent_as_track_2b_pick(tmp_path) -> None:
                 platform="hacker_news",
                 source_name="Hacker News",
                 url="https://news.ycombinator.com/item?id=90003",
-                title="TSMC CoWoS-L interposer warpage hits packaging yield",
-                summary="TSMC CoWoS-L interposer warpage",
+                title="TSMC CoWoS packaging capacity outlook for 2027",
+                summary="Foundry supply chain debate over CoWoS capacity expansion and substrate demand.",
                 published_at_utc=now_iso,
                 fetched_at_utc=now_iso,
                 score=300.0,
@@ -1247,8 +1253,9 @@ def test_item_held_by_track_2a_is_not_sent_as_track_2b_pick(tmp_path) -> None:
         trigger_reason="test_held_items",
     )
     matches = payload["output_2_database_viral_matches"]
+    assert matches["matched_database_items"] == []
     assert [f["url"] for f in matches["llm_verification_failures"]] == [held.url]
-    assert [p["url"] for p in matches["previral_standalone_picks"]] == [unrelated.url]
+    assert {p["url"] for p in matches["previral_standalone_picks"]} == {held.url, unrelated.url}
 
 
 def test_hf_models_sharing_a_paper_tag_merge_only_within_one_release(tmp_path) -> None:

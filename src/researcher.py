@@ -436,11 +436,10 @@ def run_pipeline(
     db_matches["llm_verification_failure_count"] = len(all_llm_verification_failures)
 
     # Step 4B: Track 2B — Silence-by-default Dense-Semantic Tech Breakthrough × X Phoenix engine (<=72h)
-    # Items held above because their LLM check failed stay held: 2B must not publish them instead.
+    # Exclude only confirmed Track 2A and Catalyst matches; items whose Track 2A/Catalyst check
+    # failed stay held out of Track 2A/Catalyst without blocking independent Track 2B evaluation.
     previral_exclude_urls = matched_urls | {
-        str(entry["url"])
-        for entry in [*catalyst_matches, *all_llm_verification_failures]
-        if entry.get("url")
+        str(cm.get("url") or "") for cm in catalyst_matches if cm.get("url")
     }
     previral_picks = select_previral_standalone_picks(
         db_items=db_items,
