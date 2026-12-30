@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 import requests
 
-from src.db_bridge import load_bot_db_items
+from src.db_bridge import DB_FUTURE_TIMESTAMP_SKEW_HOURS, load_bot_db_items
 from src.external_collectors import canonicalize_url, collect_hacker_news
 from src.llm_client import DualLLMClient
 from src.market_taxonomy import (
@@ -28,7 +28,8 @@ from src.market_taxonomy import (
     _mentions_name,
 )
 from src.matcher import match_db_items_to_external_trends
-from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, SourceDBConfig
+from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, MarketCatalyst, SourceDBConfig
+from src.polymarket_and_catalyst import retrieve_catalyst_db_context
 from src.previral_x import (
     PARTNERSHIP_NEWS_RE,
     PR_FLUFF_RE,
@@ -43,6 +44,7 @@ from src.similarity import EmbeddingEngine, compute_tfidf_sparse, weighted_lexic
 from src.specialist_convergence import detect_specialist_convergence
 from src.state_store import StateStore
 from src.telegram_notifier import format_telegram_report_html
+from src.time_utils import resolve_item_freshness_utc
 from src.trend_detector import _causal_layer_order_factor, detect_external_trends
 
 NOW = datetime.now(timezone.utc)
@@ -217,6 +219,33 @@ def test_compound_stem_matching_blocks_generic_collisions_but_links_technical_si
 def test_two_compounds_share_the_product_they_name_or_nothing(text_a: str, text_b: str, shared: list[str]) -> None:
     _, idf, sets = compute_tfidf_sparse([text_a, text_b])
     assert sorted(weighted_lexical_overlap(sets[0], sets[1], idf)[1]) == shared
+
+
+def test_local_time_stamps_reach_catalysts_and_convergence_with_their_real_age() -> None:
+    """A story from Seoul, stamped 9 hours ahead of UTC and stored 5 hours ago. Track 2B keeps its 2-hour guard."""
+
+    def check(stored_h: float, **kw: Any) -> tuple[bool, float | None, str]:
+        ahead = _iso(-9)
+        fresh, _, age, reason = resolve_item_freshness_utc(ahead, _iso(stored_h), "https://k.example/1", now_utc=NOW, **kw)
+        return fresh, age, reason
+
+    allowance = {"max_future_skew_hours": DB_FUTURE_TIMESTAMP_SKEW_HOURS}
+    assert check(5) == (False, -9.0, "future_published_at")
+    assert check(5, **allowance) == (True, 5.0, "ok")
+    assert check(80, **allowance) == (False, 80.0, "older_than_window")
+
+    stories = [_story(1, "trendforce.com", CROWDED_A, 0, 9.0), _story(2, "digitimes.com", CROWDED_B, 0, 8.0)]
+    for story in stories:
+        story.published_at, story.created_at = _iso(-9), _iso(5)
+    assert len(detect_specialist_convergence(stories, now_utc=NOW)) == 1
+    assert select_previral_standalone_picks(stories, min_quant_score=0.0, cohort_z_min=0.0, now_utc=NOW) == []
+    shock = MarketCatalyst(
+        "c1", "ticker_anomaly", "market_anomaly", "TSMC +9% on CoWoS packaging capacity", "https://q.example/TSM", NOW.isoformat(),
+        ticker="TSM", company_name="TSMC", entity_aliases=["tsmc", "cowos"], domain_keywords=["packaging"],
+        pct_change=9.0, return_z_score=4.0, catalyst_strength=80.0,
+    )
+    matches = retrieve_catalyst_db_context([shock], stories, now_utc=NOW)
+    assert [m["published_age_hours"] for m in matches] == [5.0] * len(matches) != []
 
 
 def test_future_dated_rows_reject_conferences_but_allow_asian_timezone_offsets(tmp_path) -> None:

@@ -34,6 +34,7 @@ from urllib.parse import unquote, urlsplit
 
 import numpy as np
 
+from src.db_bridge import DB_FUTURE_TIMESTAMP_SKEW_HOURS
 from src.external_collectors import _AUTO_RELEASE_TAG_RE, canonicalize_url
 from src.models import BotDBItem, ExternalTrendCluster, SpecialistConvergenceCluster
 from src.similarity import (
@@ -180,6 +181,7 @@ def detect_specialist_convergence(
             source_type=item.source_type,
             now_utc=now,
             lookback_hours=lookback_hours,
+            max_future_skew_hours=DB_FUTURE_TIMESTAMP_SKEW_HOURS,
         )
         if not is_fresh or age_h is None:
             continue
