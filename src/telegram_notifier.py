@@ -167,12 +167,10 @@ def _render_previral_lines(p: dict[str, Any], *, llm_in_use: bool) -> list[str]:
         if isinstance(quant_val, (int, float)) and quant_val > 0
         else ""
     )
-    tags = " ".join(p.get("target_cashtags") or [])
-    tags_part = f" | <code>{_esc(tags)}</code>" if tags else ""
     unchecked = " | ⚠️ LLM down, not checked" if llm_in_use and p.get("scoring_mode") == "deterministic" else ""
     out = [
         f"🚀 <b>[{_esc(p.get('bot_name'))} #{p.get('db_item_id')}] {title_link}</b>\n"
-        f"• X Score: <code>{p.get('x_virality_score', 0):.1f}</code>{quant_part}{age_part}{tags_part}{unchecked}"
+        f"• X Score: <code>{p.get('x_virality_score', 0):.1f}</code>{quant_part}{age_part}{unchecked}"
     ]
     overview = _brief_overview(
         p.get("why_it_matters"),

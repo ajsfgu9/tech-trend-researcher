@@ -13,22 +13,21 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      `trunk/*`, `b130xx`, `-rc2`) and already-live `x.com`/`twitter.com` status links.
    - Admits upstream items with `relevance_score >= 7.0` (`PREVIRAL_MIN_RELEVANCE=7.0`).
 
-2. Primary-Fact-Grounded Dense-Semantic Breakthrough × X Phoenix Quantitative Score (0-100 pts):
-   - Evaluates regex mechanisms, hard metrics, empirical rigor, PR fluff, and entity cashtags
-     strictly on **primary factual fields** (`title`, `specific_tech`, substantive
-     `bottleneck_addressed`, HTML-stripped `raw_summary`) — never allowing upstream bots'
-     subjective `why_it_matters`/`thesis` commentary or bare category enum labels to fabricate
-     metrics or swing scores.
-   - Semantic Breakthrough & Technical Depth (0-20): projects each fresh candidate (raw
+2. Pure-Merit Primary-Fact Dense-Semantic Breakthrough × X Phoenix Quantitative Score (0-100 pts, zero cashtag/ticker bias):
+   - Evaluates regex mechanisms, hard metrics, empirical rigor, and PR fluff strictly on
+     **primary factual fields** (`title`, `specific_tech`, substantive `bottleneck_addressed`,
+     HTML-stripped `raw_summary`) — never allowing upstream bots' subjective `why_it_matters`/`thesis`
+     commentary, bare category enum labels, or public stock tickers to fabricate evidence or swing scores.
+   - Semantic Breakthrough & Technical Depth (0-24): projects each fresh candidate (raw
      primary document text) onto cached, instruction-prefixed (`Instruct:/Query:`) dense
      contrastive prototype banks (6 multi-vertical breakthrough anchors vs. PR-fluff and
      routine-survey negative anchors) with symmetric hardware/systems bottleneck vocabulary.
-   - Empirical Proof & Copy-Link / DM-Share Density (0-16): hard numeric/unit step-change
+   - Empirical Proof & Copy-Link / DM-Share Density (0-19): hard numeric/unit step-change
      extraction (`>=20%`, `>=2x`, `TB/s`, `GW/MW`, `Phase 2/3`, `qubits`, `sub-2nm`) paired
      with contrastive dense semantic empirical/open-artifact proof scoring (`proof_sim - neg_sim`).
-   - Empirically Calibrated Upstream Domain-Bot Conviction (0-14): calibrated to the observed
+   - Empirically Calibrated Upstream Domain-Bot Conviction (0-16): calibrated to the observed
      4-tier upstream integer distribution (`7.0`: ~47%, `8.0`: ~45%, `9.0`: ~9.4%, `10.0`: ~0.2%):
-     `7.0 -> 0.0`, `8.0 -> 2.5`, `9.0 -> 9.5`, `10.0 -> 14.0` (piecewise-linear interpolation).
+     `7.0 -> 0.0`, `8.0 -> 3.0`, `9.0 -> 11.0`, `10.0 -> 16.0` (piecewise-linear interpolation).
    - Model-Calibrated Dense Pairwise Thresholds: reuses Track 2A's persisted `similarity_calibration`
      (plus empirical off-diagonal `fresh_vs_fresh` MAD calibration on pools >= 15) across ALL
      dense similarity gates — convergence (`>=0.78`), topic cooldown (`>=0.84`), fresh-cluster
@@ -37,10 +36,6 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      silenced while Stage 2 LLM avoids duplicate-story picks. One publisher counts as one source,
      and a confirmation between two outlets is paid once, to the stronger item.
    - Host-Aware Primary Research & Specialist Source Asymmetry (0-9).
-   - Substance-Gated & Context-Aware X Liquidity Bridge (0-9): unlocked smoothly via continuous
-     `substance_confidence`, capped at `2.0` for corporate PR or routine surveys, and guarded
-     against robotics "arm", electrical "18A", "meta-learning", satellite "constellation",
-     clinical "wet AMD", and "Rubin Observatory" false positives.
    - X-Aligned Freshness Decay (0-11, H = 24h) + External-Saturation Disqualification
      (drops stories already viral in Output 1; no inverted `0.34-0.58` adjacent-wave bonus) +
      Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22, scoped to the headline and to a
@@ -80,7 +75,6 @@ import numpy as np
 
 from src.external_collectors import canonicalize_url
 from src.llm_client import DualLLMClient
-from src.market_taxonomy import _is_amd_company_mention, _is_nvidia_rubin_mention, _mentions_name
 from src.models import BotDBItem, ExternalTrendCluster, PreViralPick
 from src.security_utils import strip_html
 from src.similarity import (
@@ -93,112 +87,6 @@ from src.time_utils import parse_timestamp_utc, resolve_item_freshness_utc
 from src.trend_detector import _artifact_key, _publisher_origin_key
 
 log = logging.getLogger(__name__)
-
-# High-liquidity X entities mapped to ticker labels for out-of-network X reach.
-# Ambiguous bare words (`arm`, `18a`, `a16`, `constellation`, `amd`, `rubin`, `meta`) use
-# explicit silicon/company forms or contextual regexes so robotics arms, electrical currents,
-# satellite constellations, macular degeneration, and Rubin Observatory never false-trigger.
-ENTITY_TO_CASHTAG: dict[str, str] = {
-    "nvidia": "$NVDA",
-    "blackwell": "$NVDA",
-    "rubin": "$NVDA",
-    "cuda": "$NVDA",
-    "nvlink": "$NVDA",
-    "tsmc": "$TSM",
-    "tsmc a16": "$TSM",
-    "cowos": "$TSM",
-    "cowos-l": "$TSM",
-    "cowos-s": "$TSM",
-    "asml": "$ASML",
-    "high-na": "$ASML",
-    "euv": "$ASML",
-    "amd": "$AMD",
-    "mi350": "$AMD",
-    "mi400": "$AMD",
-    "broadcom": "$AVGO",
-    "micron": "$MU",
-    "hbm4": "$MU",
-    "hbm3e": "$MU",
-    "intel": "$INTC",
-    "intel 18a": "$INTC",
-    "google": "$GOOG",
-    "deepmind": "$GOOG",
-    "tpu": "$GOOG",
-    "meta": "$META",
-    "microsoft": "$MSFT",
-    "amazon": "$AMZN",
-    "aws": "$AMZN",
-    "trainium": "$AMZN",
-    "apple": "$AAPL",
-    "tesla": "$TSLA",
-    "optimus": "$TSLA",
-    "arm holdings": "$ARM",
-    "arm cortex": "$ARM",
-    "arm neoverse": "$ARM",
-    "arm64": "$ARM",
-    "aarch64": "$ARM",
-    "armv9": "$ARM",
-    "armv8": "$ARM",
-    "qualcomm": "$QCOM",
-    "marvell": "$MRVL",
-    "astera": "$ALAB",
-    "synopsys": "$SNPS",
-    "cadence": "$CDNS",
-    "applied materials": "$AMAT",
-    "lam research": "$LRCX",
-    "ionq": "$IONQ",
-    "rigetti": "$RGTI",
-    "oklo": "$OKLO",
-    "constellation energy": "$CEG",
-    "bloom energy": "$BE",
-    "nebius": "$NBIS",
-}
-
-# Contextual Arm Holdings silicon/ISA matcher (avoids humanoid/robotic/clinical "arm")
-_ARM_SILICON_RE = re.compile(
-    r"(?:(?<![a-z0-9-])arm(?:'s|-based)?\s+(?:cpu|cpus|core|cores|soc|socs|chip|chips|isa|"
-    r"architecture|processor|processors|server|servers|silicon|foundry|license|licensing|ipo)\b"
-    r"|\b(?:cpu|soc|isa|neoverse|cortex|graviton|grace)\s+arm(?![a-z0-9-]))",
-    re.IGNORECASE,
-)
-
-# Blocks scientific/ML compound uses of "meta" (`meta-learning`, `meta analysis`, `meta-material`, etc.)
-_META_COMPANY_RE = re.compile(
-    r"(?<![a-z0-9-])meta(?:'s)?(?![a-z0-9-])(?!\s+(?:learning|analysis|analyses|heuristic|heuristics|"
-    r"model|models|surface|surfaces|material|materials|atom|atoms|data|stable|stability|"
-    r"bolic|bolism|static|stasis|cognitive|programming|language|study|studies|review|reviews)\b)",
-    re.IGNORECASE,
-)
-
-# Major private labs, foundries, and open-source frontier ecosystems with high X reach
-FLAGSHIP_PRIVATE_ENTITIES: tuple[str, ...] = (
-    "openai",
-    "anthropic",
-    "claude",
-    "deepseek",
-    "xai",
-    "grok",
-    "spacex",
-    "sk hynix",
-    "samsung",
-    "huawei",
-    "ascend",
-    "smic",
-    "cerebras",
-    "groq",
-    "tenstorrent",
-    "sglang",
-    "vllm",
-    "triton",
-    "pytorch",
-    "quantinuum",
-    "psiquantum",
-    "helion",
-    "commonwealth fusion",
-    "figure ai",
-    "unitree",
-    "crispr",
-)
 
 # Qwen3-Embedding asymmetric query instruction applied strictly to the 13 static prototypes
 # (candidate DB articles remain raw documents, matching Qwen3-Embedding's official format with
@@ -575,13 +463,13 @@ DEFAULT_DENSE_EXT_SAT_HARD = 0.84
 TRACK2B_BATCH_CALIBRATION_MIN_ITEMS = 15
 DEFAULT_LLM_BLEND_WEIGHT = 0.60  # Legacy direct-call fallback; `run_pipeline()` and `.env.example` default to 0.85
 
-# Empirically calibrated Track 2B upstream conviction curve (0-14 pts) anchored on the live
+# Empirically calibrated Track 2B upstream conviction curve (0-16 pts) anchored on the live
 # 17.5k-row multi-bot distribution (7.0: 47.2%, 8.0: 45.5%, 9.0: 9.4%, 10.0: 0.17%).
 _RELEVANCE_CONVICTION_ANCHORS: tuple[tuple[float, float], ...] = (
     (7.0, 0.0),
-    (8.0, 2.5),
-    (9.0, 9.5),
-    (10.0, 14.0),
+    (8.0, 3.0),
+    (9.0, 11.0),
+    (10.0, 16.0),
 )
 
 
@@ -609,8 +497,6 @@ class _FreshCandidate:
     cohort_z_score: float | None = None
     semantic_breakthrough_margin: float | None = None
     drivers: list[str] = field(default_factory=list)
-    cashtags: list[str] = field(default_factory=list)
-    entities: list[str] = field(default_factory=list)
     metrics: list[str] = field(default_factory=list)
     mechanism_hits: list[str] = field(default_factory=list)
     convergence_count: int = 1
@@ -644,12 +530,12 @@ def _ramp(val: float, lo: float, hi: float) -> float:
 
 
 def _score_db_conviction(relevance_score: float) -> float:
-    """Map upstream bot `relevance_score` onto 0-14 pts calibrated to empirical rarity.
+    """Map upstream bot `relevance_score` onto 0-16 pts calibrated to empirical rarity.
 
     Live multi-bot distributions contain exclusively integer scores >= 7.0 where ~92.7%
     sit at 7.0 or 8.0 and only ~9.6% reach 9.0+. Piecewise-linear interpolation across
-    `(7.0 -> 0.0, 8.0 -> 2.5, 9.0 -> 9.5, 10.0 -> 14.0)` gives 7.0 baseline admission
-    with zero free points while cleanly separating true top-decile 9.0+ items (+7.0 pts
+    `(7.0 -> 0.0, 8.0 -> 3.0, 9.0 -> 11.0, 10.0 -> 16.0)` gives 7.0 baseline admission
+    with zero free points while cleanly separating true top-decile 9.0+ items (+8.0 pts
     above 8.0) and preserving strict monotonicity for fractional scores.
     """
     rel = float(relevance_score)
@@ -694,46 +580,6 @@ def _is_already_on_x_url(url: str) -> bool:
     """Return True when a DB item points directly to an already-live X/Twitter post."""
     host = urlsplit((url or "").strip()).netloc.lower().removeprefix("www.")
     return host in _ALREADY_ON_X_HOSTS
-
-
-def _extract_entities_and_cashtags(low_text: str) -> tuple[list[str], list[str]]:
-    entities: list[str] = []
-    cashtags: list[str] = []
-    seen_ent: set[str] = set()
-    seen_tag: set[str] = set()
-
-    for ent, tag in ENTITY_TO_CASHTAG.items():
-        if ent == "meta":
-            matched = bool(_META_COMPANY_RE.search(low_text))
-        elif ent == "amd":
-            matched = _is_amd_company_mention(low_text)
-        elif ent == "rubin":
-            matched = _is_nvidia_rubin_mention(low_text)
-        else:
-            matched = _mentions_name(ent, low_text)
-        if matched:
-            if ent not in seen_ent:
-                seen_ent.add(ent)
-                entities.append(ent)
-            if tag not in seen_tag:
-                seen_tag.add(tag)
-                cashtags.append(tag)
-
-    if "$ARM" not in seen_tag and _ARM_SILICON_RE.search(low_text):
-        seen_ent.add("arm")
-        entities.append("arm")
-        seen_tag.add("$ARM")
-        cashtags.append("$ARM")
-
-    for ent in FLAGSHIP_PRIVATE_ENTITIES:
-        if (
-            re.search(rf"(?<![a-z0-9-]){re.escape(ent)}(?![a-z0-9-])", low_text)
-            and ent not in seen_ent
-        ):
-            seen_ent.add(ent)
-            entities.append(ent)
-
-    return entities, cashtags
 
 
 def _publisher_key(item: BotDBItem) -> str:
@@ -1217,7 +1063,6 @@ def _score_candidate(
     # Score strictly on primary factual fields (title, specific_tech, substantive bottleneck,
     # HTML-stripped raw_summary) so upstream bot commentary cannot fabricate evidence.
     text = _build_primary_evidence_text(item)
-    low = text.lower()
     drivers: list[str] = []
 
     dt = dense_thresholds or _Track2BDenseThresholds(
@@ -1264,67 +1109,67 @@ def _score_candidate(
         survey_neg_conf = _ramp(sem_survey_margin, 0.03, 0.14) if cand.convergence_count < 2 else 0.0
         sem_neg_conf = max(pr_neg_conf, survey_neg_conf)
 
-    # --- 1. Semantic Breakthrough & X Debate Depth (0-20 pts) ---
+    # --- 1. Semantic Breakthrough & Technical Depth (0-24 pts) ---
     mech_hits = list(dict.fromkeys(m.lower() for m in TECH_MECHANISM_RE.findall(text)))
     bottleneck_depth = (
         3.0 if len((item.bottleneck_addressed or "").strip()) >= MIN_BOTTLENECK_FINDING_CHARS else 0.0
     )
     tech_depth = 1.5 if len((item.specific_tech or "").strip()) >= 12 else 0.0
     lex_mech_pts = (
-        (6.0 + 2.5 * (len(mech_hits) - 1) + (1.0 if len(mech_hits) >= 2 else 0.0))
+        (7.5 + 2.5 * (len(mech_hits) - 1) + (1.0 if len(mech_hits) >= 2 else 0.0))
         if mech_hits
         else 0.0
     )
     if has_proto:
         abs_norm = _ramp(pos_sim, 0.30, 0.70)
         margin_norm = _ramp(sem_breakthrough_margin, 0.0, eff_margin_scale)
-        sem_pts = 16.0 * margin_norm * (0.55 + 0.45 * abs_norm) * (1.0 - sem_neg_conf)
+        sem_pts = 20.0 * margin_norm * (0.55 + 0.45 * abs_norm) * (1.0 - sem_neg_conf)
         retention = _ramp(sem_breakthrough_margin, -0.10, 0.04) * (1.0 - sem_neg_conf)
         combined_mech = max(sem_pts, 0.55 * sem_pts + 0.45 * (lex_mech_pts * retention))
-        mech_pts = min(20.0, combined_mech + (bottleneck_depth + tech_depth) * retention)
+        mech_pts = min(24.0, combined_mech + (bottleneck_depth + tech_depth) * retention)
         if sem_breakthrough_margin >= 0.06 and pos_sim >= 0.42:
             drivers.append(f"Semantic breakthrough (+{sem_breakthrough_margin:.2f} margin)")
         elif mech_hits and retention > 0.2:
             drivers.append(f"Mechanism/debate: {', '.join(mech_hits[:2])}")
     else:
-        mech_pts = min(20.0, lex_mech_pts + bottleneck_depth + tech_depth)
+        mech_pts = min(24.0, lex_mech_pts + bottleneck_depth + tech_depth)
         if mech_hits:
             drivers.append(f"Mechanism/debate: {', '.join(mech_hits[:2])}")
 
-    # --- 2. Empirical Proof & Copy-Link / DM-Share Density (0-16 pts) ---
+    # --- 2. Empirical Proof & Copy-Link / DM-Share Density (0-19 pts) ---
     metrics = list(dict.fromkeys(m.strip() for m in QUANT_BENCHMARK_RE.findall(text)))
     rigor_hits = list(dict.fromkeys(m.lower() for m in EMPIRICAL_RIGOR_RE.findall(text)))
-    metric_pts = min(9.0, 5.5 + 2.0 * (len(metrics) - 1)) if metrics else 0.0
+    metric_pts = min(11.0, 6.5 + 2.25 * (len(metrics) - 1)) if metrics else 0.0
     step_change_bonus = (
         2.0
         if (bool(STEP_CHANGE_METRIC_RE.search(text)) or len(metrics) >= 2)
         else 0.0
     )
-    lex_rigor_pts = min(6.0, 2.0 * len(rigor_hits)) if rigor_hits else 0.0
+    lex_rigor_pts = min(6.5, 2.2 * len(rigor_hits)) if rigor_hits else 0.0
     if has_proto:
         proof_margin = proof_sim - neg_sim
         proof_abs = _ramp(proof_sim, 0.35, 0.75)
         proof_margin_norm = _ramp(proof_margin, 0.0, max(0.14, eff_margin_scale))
-        sem_proof_pts = 6.0 * proof_margin_norm * (0.55 + 0.45 * proof_abs) * (1.0 - sem_neg_conf)
+        sem_proof_pts = 6.5 * proof_margin_norm * (0.55 + 0.45 * proof_abs) * (1.0 - sem_neg_conf)
         lex_rigor_eff = lex_rigor_pts * (1.0 - 0.70 * sem_neg_conf)
-        rigor_pts = min(6.0, max(sem_proof_pts, lex_rigor_eff))
+        rigor_pts = min(6.5, max(sem_proof_pts, lex_rigor_eff))
         has_open_artifact = (not metrics) and (
             (proof_margin >= 0.05 and sem_breakthrough_margin >= 0.05)
             or (len(rigor_hits) >= 3 and bool(OPEN_ARTIFACT_PROOF_RE.search(text)))
         )
-        artifact_bonus = round(2.0 * (1.0 - sem_neg_conf), 2) if has_open_artifact else 0.0
+        artifact_bonus = round(2.5 * (1.0 - sem_neg_conf), 2) if has_open_artifact else 0.0
     else:
         rigor_pts = lex_rigor_pts
         artifact_bonus = (
-            2.0
+            2.5
             if (not metrics and len(rigor_hits) >= 3 and bool(OPEN_ARTIFACT_PROOF_RE.search(text)))
             else 0.0
         )
-    evidence_pts = min(16.0, metric_pts + step_change_bonus + rigor_pts + artifact_bonus)
+    evidence_pts = min(19.0, metric_pts + step_change_bonus + rigor_pts + artifact_bonus)
     if metrics:
         drivers.append(f"Copy-link metric: {', '.join(metrics[:2])}")
 
-    # --- 3. Empirically Calibrated Upstream Domain-Bot Technical Conviction (0-14 pts) ---
+    # --- 3. Empirically Calibrated Upstream Domain-Bot Technical Conviction (0-16 pts) ---
     db_conv_pts = _score_db_conviction(item.relevance_score)
 
     # --- 4. Independent Multi-Source / Cross-Bot Convergence (0-11 pts) ---
@@ -1353,13 +1198,42 @@ def _score_candidate(
     if asym_label:
         drivers.append(asym_label)
 
-    # --- 7. Substance-Gated & Context-Aware X Liquidity / Ecosystem Bridge (0-9 pts) ---
+    # --- 7. X-Aligned Freshness Decay (0-11 pts, H = 24h for X's 48h For-You cutoff) ---
+    decay = math.exp(-math.log(2.0) * (cand.age_hours / FRESHNESS_HALF_LIFE_HOURS))
+    freshness_pts = round(11.0 * decay, 2)
+    if cand.age_hours <= 12.0:
+        drivers.append(f"Ultra-fresh ({max(1, int(round(cand.age_hours)))}h old)")
+    elif cand.age_hours <= 24.0:
+        drivers.append(f"Fresh ({int(round(cand.age_hours))}h old)")
+
+    # --- 8. Hard External Saturation Guard (inverted 0.34-0.58 adjacent-wave bonus removed) ---
+    wave_pts = 0.0
+    cand.is_externally_saturated = False
+    if fresh_vs_ext is not None and external_trends and fresh_vs_ext.shape[1] > 0:
+        best_ext_idx = int(np.argmax(fresh_vs_ext[idx]))
+        best_ext_sim = float(fresh_vs_ext[idx, best_ext_idx])
+        best_trend = external_trends[best_ext_idx]
+        cand.adjacent_trend_sim = round(best_ext_sim, 3)
+
+        if is_dense:
+            if best_ext_sim >= dt.ext_sat_hard and best_trend.trend_score >= 45.0:
+                cand.is_externally_saturated = True
+                wave_pts = -18.0
+            elif best_ext_sim >= dt.ext_sat_soft:
+                wave_pts = -4.0
+        else:
+            if best_ext_sim >= 0.62 and best_trend.trend_score >= 45.0:
+                cand.is_externally_saturated = True
+                wave_pts = -18.0
+            elif best_ext_sim >= 0.55:
+                wave_pts = -4.0
+
+    # --- 9. Smooth Hybrid Semantic + Lexical PR-Fluff Guard (up to -22) & Survey Dampener (-12) ---
     # PR wording counts in the headline fields. In the story's first sentence only an outright partnership
     # announcement does: real releases also say "we collaborate with X" or "according to a press release",
     # and later sentences are often feed boilerplate ("Register for our webinar").
     fluff_hits = PR_FLUFF_RE.findall(f"{item.title} {item.specific_tech} {item.bottleneck_addressed}")
     fluff_hits += PARTNERSHIP_NEWS_RE.findall(_story_lead(item.raw_summary))
-    entities, cashtags = _extract_entities_and_cashtags(low)
     has_engineering_metric = any(not m.lstrip().startswith("$") for m in metrics)
     survey_text = f"{item.title} {item.specific_tech}"
     lex_survey_hit = bool(ROUTINE_ACADEMIC_NOISE_RE.search(survey_text))
@@ -1382,49 +1256,6 @@ def _score_candidate(
     else:
         substance_confidence = round(max(0.0, 1.0 - max(sem_neg_conf, lex_survey_active)), 3)
 
-    bridge_pts = 0.0
-    if cashtags:
-        raw_bridge = min(9.0, 7.0 + 1.0 * (len(cashtags) - 1))
-        bridge_pts = round(2.0 + (raw_bridge - 2.0) * substance_confidence, 2)
-        if substance_confidence >= 0.5:
-            drivers.append(f"X liquidity: {' '.join(cashtags[:3])}")
-    elif entities:
-        raw_bridge = min(7.5, 5.5 + 1.0 * (len(entities) - 1))
-        bridge_pts = round(1.5 + (raw_bridge - 1.5) * substance_confidence, 2)
-        if substance_confidence >= 0.5:
-            drivers.append(f"Flagship ecosystem: {', '.join(e.upper() for e in entities[:2])}")
-
-    # --- 8. X-Aligned Freshness Decay (0-11 pts, H = 24h for X's 48h For-You cutoff) ---
-    decay = math.exp(-math.log(2.0) * (cand.age_hours / FRESHNESS_HALF_LIFE_HOURS))
-    freshness_pts = round(11.0 * decay, 2)
-    if cand.age_hours <= 12.0:
-        drivers.append(f"Ultra-fresh ({max(1, int(round(cand.age_hours)))}h old)")
-    elif cand.age_hours <= 24.0:
-        drivers.append(f"Fresh ({int(round(cand.age_hours))}h old)")
-
-    # --- 9. Hard External Saturation Guard (inverted 0.34-0.58 adjacent-wave bonus removed) ---
-    wave_pts = 0.0
-    cand.is_externally_saturated = False
-    if fresh_vs_ext is not None and external_trends and fresh_vs_ext.shape[1] > 0:
-        best_ext_idx = int(np.argmax(fresh_vs_ext[idx]))
-        best_ext_sim = float(fresh_vs_ext[idx, best_ext_idx])
-        best_trend = external_trends[best_ext_idx]
-        cand.adjacent_trend_sim = round(best_ext_sim, 3)
-
-        if is_dense:
-            if best_ext_sim >= dt.ext_sat_hard and best_trend.trend_score >= 45.0:
-                cand.is_externally_saturated = True
-                wave_pts = -18.0
-            elif best_ext_sim >= dt.ext_sat_soft:
-                wave_pts = -4.0
-        else:
-            if best_ext_sim >= 0.62 and best_trend.trend_score >= 45.0:
-                cand.is_externally_saturated = True
-                wave_pts = -18.0
-            elif best_ext_sim >= 0.55:
-                wave_pts = -4.0
-
-    # --- 10. Smooth Hybrid Semantic + Lexical PR-Fluff Guard (up to -22) & Survey Dampener (-12) ---
     lex_fluff_pen = min(22.0, 14.0 * len(fluff_hits)) if fluff_hits else 0.0
     sem_fluff_pen = round(18.0 * _ramp(sem_pr_margin, 0.03, 0.21), 2) if has_proto else 0.0
     no_substance_surcharge = round(8.0 * (1.0 - substance_confidence), 2)
@@ -1448,7 +1279,6 @@ def _score_candidate(
             + conv_pts
             + novelty_pts
             + asym_pts
-            + bridge_pts
             + freshness_pts
             + wave_pts
             - fluff_penalty
@@ -1466,8 +1296,6 @@ def _score_candidate(
     cand.quant_score = raw_total
     cand.semantic_breakthrough_margin = round(sem_breakthrough_margin, 3) if has_proto else None
     cand.drivers = drivers[:5]
-    cand.cashtags = cashtags[:5]
-    cand.entities = entities[:5]
     cand.metrics = metrics[:5]
     cand.mechanism_hits = mech_hits[:5]
     cand.breakdown = {
@@ -1477,7 +1305,6 @@ def _score_candidate(
         "convergence": round(conv_pts, 1),
         "corpus_novelty": round(novelty_pts, 1),
         "source_asymmetry": round(asym_pts, 1),
-        "x_liquidity_bridge": round(bridge_pts, 1),
         "freshness_decay": round(freshness_pts, 1),
         "wave_adjacency": round(wave_pts, 1),
         "pr_fluff_penalty": round(-fluff_penalty, 1),
@@ -1932,7 +1759,6 @@ def select_previral_standalone_picks(
             "semantic_breakthrough_margin": c.semantic_breakthrough_margin,
             "convergence_count": c.convergence_count,
             "corpus_novelty_pct": int(round(c.corpus_novelty * 100)),
-            "target_cashtags": c.cashtags,
             "adjacent_external_trend": c.adjacent_trend_label,
         }
         for c in shortlist
@@ -1982,12 +1808,6 @@ def select_previral_standalone_picks(
                         + cand.drivers
                     )
                 )[:6]
-                cashtags = list(
-                    dict.fromkeys(
-                        [str(t).strip() for t in (lp.get("target_cashtags") or []) if str(t).strip()]
-                        + cand.cashtags
-                    )
-                )[:5]
                 picks.append(
                     PreViralPick(
                         bot_name=it.bot_name,
@@ -2008,7 +1828,6 @@ def select_previral_standalone_picks(
                         published_age_hours=cand.age_hours,
                         quant_previral_score=cand.quant_score,
                         blended_previral_score=blended,
-                        target_cashtags=cashtags,
                         convergence_count=cand.convergence_count,
                         corpus_novelty=cand.corpus_novelty,
                         adjacent_external_trend=cand.adjacent_trend_label,
@@ -2079,7 +1898,6 @@ def select_previral_standalone_picks(
                     published_age_hours=cand.age_hours,
                     quant_previral_score=cand.quant_score,
                     blended_previral_score=cand.quant_score,
-                    target_cashtags=cand.cashtags,
                     convergence_count=cand.convergence_count,
                     corpus_novelty=cand.corpus_novelty,
                     adjacent_external_trend=cand.adjacent_trend_label,

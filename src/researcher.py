@@ -263,8 +263,8 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
     else:
         lines.extend(
             [
-                "| Bot DB | ID | Age | X Score | Quant | Cashtags | Title | Drivers |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| Bot DB | ID | Age | X Score | Quant | Title | Drivers |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for p in previral:
@@ -272,12 +272,11 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
             age_str = f"{age_val:.0f}h" if isinstance(age_val, (int, float)) else "-"
             q_val = p.get("quant_previral_score")
             q_str = f"{q_val:.1f}" if isinstance(q_val, (int, float)) else "-"
-            tags = escape_markdown_cell(" ".join(p.get("target_cashtags") or []) or "-")
             drivers = escape_markdown_cell("; ".join(p.get("virality_drivers") or []), max_len=65)
             title_md = _md_link(p.get("title", ""), p.get("url", ""), max_len=48)
             lines.append(
                 f"| `{escape_markdown_cell(p['bot_name'])}` | `{p['db_item_id']}` | `{age_str}` | **{p['x_virality_score']:.1f}** | "
-                f"`{q_str}` | `{tags}` | {title_md} | {drivers} |"
+                f"`{q_str}` | {title_md} | {drivers} |"
             )
 
     conv_clusters = out2.get("specialist_convergence") or []
