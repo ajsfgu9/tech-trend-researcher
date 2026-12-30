@@ -24,6 +24,7 @@ from src.security_utils import (
     parse_optional_bool,
     parse_strict_bool,
     redact_secrets,
+    strip_html,
     validate_gemini_model_id,
     validate_subreddit_name,
 )
@@ -407,3 +408,14 @@ def test_gitignore_and_dockerignore_protect_secrets_and_state() -> None:
         assert pattern in gitignore
     for pattern in (".env", ".git", "data/", "*.db"):
         assert pattern in dockerignore
+
+
+def test_strip_html_removes_markup_but_keeps_comparisons() -> None:
+    assert strip_html('<p>Yield up <b>35%</b><br/><img src="a.jpg" width="100%"></p>').split() == ["Yield", "up", "35%"]
+    assert strip_html("<!-- ad 50% -->Flat &lt;20 um &amp; stable").strip() == "Flat <20 um & stable"
+    for prose in ("error <0.1% at >99% yield", "latency <5 ms, throughput > 40 GB/s", "for T <Tc and H> Hc2"):
+        assert strip_html(prose) == prose
+    assert strip_html(None) == ""
+    # Hostile feed text must not trigger quadratic backtracking (would take hours at this size).
+    hostile = "<a " + "=" * 500_000 + "<!--" * 100_000 + "<a x=" + " " * 500_000
+    assert strip_html(hostile) == hostile

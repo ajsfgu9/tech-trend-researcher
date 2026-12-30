@@ -279,9 +279,10 @@ def run_scoring_backtest(
         # Qualify as a downstream external breakout when seen at or after bot ingestion
         # (allowing 2h clock/scrape slack) with meaningful engagement.
         breakout_snaps = []
+        stored_dt = parse_timestamp_utc(cand.item.created_at) or cand.effective_dt
         for sp in matched_snaps:
             first_dt = parse_timestamp_utc(sp["first_seen_utc"])
-            if first_dt is not None and first_dt < cand.effective_dt - timedelta(hours=2):
+            if first_dt is not None and first_dt < stored_dt - timedelta(hours=2):
                 continue
             if float(sp["max_engagement_total"]) >= float(min_external_engagement):
                 breakout_snaps.append(sp)

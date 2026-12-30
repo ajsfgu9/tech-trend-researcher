@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import ipaddress
 import logging
 import os
@@ -153,12 +154,24 @@ def sanitize_url_for_markdown(url: str) -> str:
     )
 
 
+# A tag has no attributes or at least one `name=value`, so `T <Tc and H> Hc` is not mistaken for one.
+# Runs in linear time: feed summaries are third-party text and must not be able to stall a cycle.
+_HTML_MARKUP_RE = re.compile(
+    r"<!--[^<>]*-->|</?[a-z][a-z0-9:-]*(?:\s*/?|\s[^<>=]*=[^<>]*)>", re.IGNORECASE
+)
+
+
 def sanitize_single_line(text: Any, max_len: int | None = None) -> str:
     """Strip control characters and collapse whitespace to a clean single line."""
     cleaned = " ".join(_CTRL_CHARS_RE.sub(" ", str(text or "")).split())
     if max_len is not None and len(cleaned) > max_len:
         return cleaned[:max_len]
     return cleaned
+
+
+def strip_html(text: Any) -> str:
+    """Drop HTML tags and comments and decode entities, but keep prose like `<0.1% at >99%`."""
+    return html.unescape(_HTML_MARKUP_RE.sub(" ", str(text or "")))
 
 
 def escape_markdown_cell(text: Any, max_len: int | None = None) -> str:

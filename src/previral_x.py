@@ -34,7 +34,8 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      (plus empirical off-diagonal `fresh_vs_fresh` MAD calibration on pools >= 15) across ALL
      dense similarity gates — convergence, fresh-cluster dedup, topic cooldown, archive novelty,
      and external saturation — so anisotropic embedding models never trigger false 11/11
-     convergence or over-dedup unrelated items.
+     convergence or over-dedup unrelated items. Dedup and cooldown share the convergence
+     cut-off, so a story confirmed by two outlets is sent once.
    - Host-Aware Primary Research & Specialist Source Asymmetry (0-9).
    - Substance-Gated & Context-Aware X Liquidity Bridge (0-9): unlocked smoothly via continuous
      `substance_confidence`, capped at `2.0` for corporate PR or routine surveys, and guarded
@@ -79,6 +80,7 @@ from src.external_collectors import canonicalize_url
 from src.llm_client import DualLLMClient
 from src.market_taxonomy import _is_amd_company_mention, _is_nvidia_rubin_mention
 from src.models import BotDBItem, ExternalTrendCluster, PreViralPick
+from src.security_utils import strip_html
 from src.similarity import (
     EmbeddingEngine,
     compute_tfidf_sparse,
@@ -359,6 +361,8 @@ PR_FLUFF_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s|\n")
+
 # Routine academic surveys, literature reviews, and incremental empirical studies (dampened unless converged)
 ROUTINE_ACADEMIC_NOISE_RE = re.compile(
     r"\b(?:"
@@ -515,8 +519,10 @@ MIN_SEMANTIC_MARGIN_SCALE = 0.10
 MAX_SEMANTIC_MARGIN_SCALE = 0.22
 MAX_ARCHIVE_NOVELTY_ITEMS = 3000
 DEFAULT_DENSE_CONVERGENCE_THRESHOLD = 0.78
-DEFAULT_DENSE_DEDUP_THRESHOLD = 0.86
-DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD = 0.84
+# "Same story" has one cut-off. If dedup or cooldown asked for more similarity than convergence, two
+# outlets could confirm each other and still go out as two picks (same-story pairs: 0.78-0.92 on Qwen3).
+DEFAULT_DENSE_DEDUP_THRESHOLD = DEFAULT_DENSE_CONVERGENCE_THRESHOLD
+DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD = DEFAULT_DENSE_CONVERGENCE_THRESHOLD
 DEFAULT_DENSE_NOVELTY_LOW = 0.55
 DEFAULT_DENSE_NOVELTY_HIGH = 0.92
 DEFAULT_DENSE_EXT_SAT_SOFT = 0.80
@@ -786,7 +792,7 @@ def _resolve_track2b_dense_thresholds(
     Track 2B dense gate — convergence, fresh-cluster dedup, topic cooldown, archive novelty,
     and external saturation — scales consistently with the active embedding model (e.g.
     `qwen/qwen3-embedding-8b`) and preserves strict ordering:
-        `novelty_low < convergence < topic_cooldown <= dedup <= novelty_high`.
+        `novelty_low < convergence <= topic_cooldown <= dedup <= novelty_high`.
     """
     from src.matcher import _calibration_from_stats, _estimate_dense_background
 
@@ -831,32 +837,25 @@ def _resolve_track2b_dense_thresholds(
 
     if cal_db is not None:
         convergence = min(0.90, max(conv_floor, cal_db.drift_guard))
-        dedup = min(
-            0.94,
+        novelty_high = min(
+            0.96,
             max(
-                DEFAULT_DENSE_DEDUP_THRESHOLD,
-                convergence + 0.06,
-                cal_db.drift_guard + cal_db.bg_sigma,
+                DEFAULT_DENSE_NOVELTY_HIGH,
+                convergence + 0.12,
+                cal_db.drift_guard + cal_db.bg_sigma + 0.06,
             ),
         )
-        topic_cooldown = min(
-            0.93,
-            max(
-                DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD,
-                convergence + 0.04,
-                cal_db.drift_guard + 0.75 * cal_db.bg_sigma,
-            ),
-        )
-        novelty_high = min(0.96, max(DEFAULT_DENSE_NOVELTY_HIGH, dedup + 0.06))
         novelty_low = min(novelty_high - 0.10, max(0.45, cal_db.entry_threshold))
         source = cal_db.source
     else:
         convergence = conv_floor
-        dedup = min(0.94, max(DEFAULT_DENSE_DEDUP_THRESHOLD, convergence + 0.06))
-        topic_cooldown = min(0.93, max(DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD, convergence + 0.04))
-        novelty_high = min(0.96, max(DEFAULT_DENSE_NOVELTY_HIGH, dedup + 0.06))
+        novelty_high = min(0.96, max(DEFAULT_DENSE_NOVELTY_HIGH, convergence + 0.12))
         novelty_low = min(novelty_high - 0.10, DEFAULT_DENSE_NOVELTY_LOW)
         source = "default"
+
+    # Follow convergence upward, but never drop below 0.78 when an operator lowers its floor.
+    dedup = max(DEFAULT_DENSE_DEDUP_THRESHOLD, convergence)
+    topic_cooldown = max(DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD, convergence)
 
     # External saturation compares DB items against external Output 1 centroids — the exact same
     # cross-distribution calibrated by Track 2A (`cal_2a`).
@@ -918,7 +917,7 @@ def _build_primary_evidence_text(item: BotDBItem) -> str:
         item.title,
         item.specific_tech,
         item.bottleneck_addressed,
-        item.raw_summary,
+        strip_html(item.raw_summary),
     ]
     return " ".join(p.strip() for p in parts if p and p.strip())
 
@@ -929,7 +928,7 @@ def _build_semantic_eval_text(item: BotDBItem) -> str:
     Prefers the source article's `raw_summary` over upstream bot editorial notes (`why_it_matters`,
     `thesis`) so prototype projections stay grounded in the underlying article.
     """
-    raw_sum = (item.raw_summary or "").strip()
+    raw_sum = strip_html(item.raw_summary).strip()
     parts = [
         item.title,
         item.domain,
@@ -1278,7 +1277,12 @@ def _score_candidate(
         drivers.append(asym_label)
 
     # --- 7. Substance-Gated & Context-Aware X Liquidity / Ecosystem Bridge (0-9 pts) ---
-    fluff_hits = PR_FLUFF_RE.findall(text)
+    # PR wording counts in the headline fields and the summary's first sentence. Later sentences
+    # are often feed boilerplate ("Register for our webinar"), which says nothing about the story.
+    summary_lead = _SENTENCE_END_RE.split(strip_html(item.raw_summary).strip(), maxsplit=1)[0]
+    fluff_hits = PR_FLUFF_RE.findall(
+        f"{item.title} {item.specific_tech} {item.bottleneck_addressed} {summary_lead}"
+    )
     entities, cashtags = _extract_entities_and_cashtags(low)
     has_engineering_metric = any(not m.lstrip().startswith("$") for m in metrics)
     survey_text = f"{item.title} {item.specific_tech}"

@@ -40,6 +40,7 @@ from src.security_utils import (
     parse_optional_bool,
     redact_secrets,
     sanitize_single_line,
+    strip_html,
     validate_gemini_model_id,
 )
 
@@ -597,7 +598,8 @@ class DualLLMClient:
                 f"  Title: {it.title}\n"
                 f"  Domain: {it.domain} | Tech: {it.specific_tech}\n"
                 f"  Bottleneck: {it.bottleneck_addressed}\n"
-                f"  Why: {it.why_it_matters[:260]}\n"
+                f"  Source summary: {sanitize_single_line(strip_html(it.raw_summary), max_len=400) or '-'}\n"
+                f"  Bot note (unverified): {it.why_it_matters[:260]}\n"
                 f"  Thesis: {it.thesis[:180]}{adj_line}"
             )
         items_block = "\n".join(lines)
@@ -613,7 +615,8 @@ class DualLLMClient:
             "or unlocks a step-change capability.\n"
             "2. Copy-Link & DM-Share Proof Density (0-25): Concrete numbers, yield/latency/cost deltas, "
             "open weights, or visualizable chart/table proof that engineers & analysts copy-link (+20 in Phoenix), "
-            "DM-share (+5), and read to the end (click/dwell).\n"
+            "DM-share (+5), and read to the end (click/dwell). Proof must appear in the Title or Source "
+            "summary: Bot note and Thesis are an upstream bot's unverified commentary.\n"
             "3. Substantive Reply & Quote-Tweet Polarity (0-20): Real engineering trade-offs, architectural "
             "shifts, or supply-chain stakes that spark strong replies (+5 / +20 mutual) and quote-tweets (+5).\n"
             "4. Out-of-Network X Ecosystem Reach (0-15): Connects a real technical mechanism to major "
