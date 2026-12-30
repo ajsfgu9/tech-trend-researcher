@@ -5,7 +5,7 @@ from __future__ import annotations
 from src.telegram_notifier import format_telegram_report_html
 
 
-def test_telegram_report_omits_bulky_x_copy_and_keeps_brief_overview() -> None:
+def test_telegram_report_omits_bulky_x_copy_and_cashtags_and_keeps_brief_overview() -> None:
     payload = {
         "generated_at_utc": "2026-12-08T00:00:00+00:00",
         "source_health": {
@@ -86,7 +86,7 @@ def test_telegram_report_omits_bulky_x_copy_and_keeps_brief_overview() -> None:
     assert "PART 2A: LIVE TREND × BOT DB MATCHES" in rendered
     assert "PART 2B: PRE-VIRAL X PICKS" in rendered
 
-    # Bulky tweet-drafting / playbook fields stripped
+    # Bulky tweet-drafting / playbook fields and cashtags stripped
     for forbidden in (
         "• Link:",
         "• X Hook:",
@@ -96,6 +96,8 @@ def test_telegram_report_omits_bulky_x_copy_and_keeps_brief_overview() -> None:
         "Archetype:",
         "Format:",
         "Mode:",
+        "$ASML",
+        "$TSM",
         "Everyone models 2027 GPU supply",
         "FEA shows warpage above 3.5x",
         "Native 3-row spec table",
@@ -107,7 +109,7 @@ def test_telegram_report_omits_bulky_x_copy_and_keeps_brief_overview() -> None:
     assert "Utility: <code>68.4</code>" in rendered
     assert "Match: <code>74.2%</code>" in rendered
     assert "Interposer warpage limits AI accelerator packaging yields above 3.5x reticle." in rendered
-    assert "X Score: <code>90.0</code> (Quant: <code>76.5</code>) | <code>5h</code> | <code>$ASML $TSM</code>" in rendered
+    assert "X Score: <code>90.0</code> (Quant: <code>76.5</code>) | <code>5h</code>" in rendered
     assert "High-NA EUV stochastic defect ceiling at 1.4nm pitch" in rendered
     assert "• Platforms:" not in rendered
 

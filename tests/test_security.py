@@ -21,6 +21,7 @@ from src.security_utils import (
     atomic_write_text,
     check_dotenv_permissions,
     is_safe_http_url,
+    is_valid_cashtag,
     parse_optional_bool,
     parse_strict_bool,
     redact_secrets,
@@ -215,6 +216,9 @@ def test_llm_client_validates_gemini_model_id_strict_bool_and_cashtags() -> None
     assert [parse_optional_bool(v) for v in (False, "No", "0", 0)] == [False, False, False, False]
     assert [parse_optional_bool(v) for v in (None, "", "unsure", [], {})] == [None] * 5
 
+    assert is_valid_cashtag("$NVDA") is True
+    assert is_valid_cashtag("https://evil.example/phish") is False
+
     class StringFalseAndBadTagsSession:
         def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
             user_txt = json["messages"][1]["content"]
@@ -286,7 +290,7 @@ def test_llm_client_validates_gemini_model_id_strict_bool_and_cashtags() -> None
 
     picks = client.score_previral_db_items([db_item], max_picks=1)
     assert len(picks) == 1
-    assert picks[0]["target_cashtags"] == ["$NVDA", "$TSM"]
+    assert "target_cashtags" not in picks[0]
     assert "\n" not in picks[0]["virality_drivers"][0]
 
 
