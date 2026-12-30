@@ -82,7 +82,7 @@ import numpy as np
 
 from src.external_collectors import canonicalize_url
 from src.llm_client import DualLLMClient
-from src.market_taxonomy import _is_amd_company_mention, _is_nvidia_rubin_mention
+from src.market_taxonomy import _is_amd_company_mention, _is_nvidia_rubin_mention, _mentions_name
 from src.models import BotDBItem, ExternalTrendCluster, PreViralPick
 from src.security_utils import strip_html
 from src.similarity import (
@@ -291,7 +291,7 @@ QUANT_BENCHMARK_RE = re.compile(
     r"\$\d+(?:\.\d+)?\s*(?:[bmk]\b|billion\b|million\b|trillion\b|/[a-z]+)"
     r"|\b\d+(?:\.\d+)?\s*(?:%"
     r"|x\b|nm\b|um\b|mm\b|gb\b|tb\b|pb\b|gb/s\b|tb/s\b|gbps\b|tbps\b"
-    r"|mw\b|gw\b|kw\b|w\b|kv\b|pj/bit\b|ms\b|us\b|ns\b|kelvin\b|mk\b|ghz\b|mhz\b"
+    r"|mw\b|gw\b|kw\b|w\b|kv\b|pj/bit\b|(?-i:ms|us|µs|μs|ns)\b|kelvin\b|mk\b|ghz\b|mhz\b"
     r"|tflops\b|pflops\b|tops\b|tok/s\b|tokens/s\b|fps\b"
     r"|qubits?\b|reticles?\b|layers?\b|billion\b|million\b)"
     r"|\b\d+(?:\.\d+)?(?-i:\s+K\b)"
@@ -684,7 +684,7 @@ def _extract_entities_and_cashtags(low_text: str) -> tuple[list[str], list[str]]
         elif ent == "rubin":
             matched = _is_nvidia_rubin_mention(low_text)
         else:
-            matched = bool(re.search(rf"(?<![a-z0-9-]){re.escape(ent)}(?![a-z0-9-])", low_text))
+            matched = _mentions_name(ent, low_text)
         if matched:
             if ent not in seen_ent:
                 seen_ent.add(ent)
@@ -727,7 +727,9 @@ def _text_matches_source_names(src_meta: str, names: tuple[str, ...]) -> bool:
     if not src_meta:
         return False
     for name in names:
-        if re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", src_meta):
+        # Journal names double as common words: `Science Robotics` counts, `Ars Technica Science` does not.
+        start = r"(?:^|/ )" if name in {"nature", "science"} else r"(?<![a-z0-9])"
+        if re.search(rf"{start}{re.escape(name)}(?![a-z0-9])", src_meta):
             return True
     return False
 

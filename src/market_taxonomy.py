@@ -264,10 +264,10 @@ _AMD_MEDICAL_NOISE_RE = re.compile(
     r"|\b(?:macular\s+degeneration|retinal\s+pigment|ophthalmolog|intravitreal|anti-?vegf|photoreceptor|drusen|choroidal|fovea|ocular|eye\s+disease)\b)",
     re.IGNORECASE,
 )
-_AMD_SILICON_CTX_RE = re.compile(
-    r"\b(?:ryzen|epyc|radeon|instinct|rocm|mi\d{3}[a-z]?|threadripper|xilinx|fpga|gpu|gpus|cpu|cpus|"
-    r"chip|chips|silicon|foundry|tsmc|nvidia|intel|semiconductor|server|datacenter|data\s+center|"
-    r"accelerator|processor|interconnect|hbm\d?|cowos|chiplet|cuda|kernel|inference|training)\b",
+# Only words the company alone uses can override an eye-disease context: medical papers also mention
+# GPUs, training, inference and NVIDIA cards.
+_AMD_COMPANY_RE = re.compile(
+    r"\b(?:ryzen|epyc|radeon|instinct|rocm|mi\d{3}[a-z]?|threadripper|xilinx|advanced\s+micro\s+devices|lisa\s+su)\b",
     re.IGNORECASE,
 )
 
@@ -286,11 +286,40 @@ _RUBIN_NVIDIA_CTX_RE = re.compile(
 )
 
 
+# Names only NVIDIA's Rubin products use; the observatory also has GPUs, racks and data centers.
+_RUBIN_PRODUCT_RE = re.compile(r"\b(?:nvidia|blackwell|nvl\s?\d+|cpx|vr200|rubin\s+ultra)\b", re.IGNORECASE)
+
+# Company names that are also ordinary words: `5 micron pitch`, `release cadence`, `threat intel`,
+# an NVIDIA `Tesla T4` card or a `3 tesla` magnet, `Blackwell dominance` in statistics.
+_AMBIGUOUS_NAME_RES: dict[str, re.Pattern[str]] = {
+    "micron": re.compile(
+        r"(?<![a-z0-9-])(?<!\d )(?<!sub )(?<!per )(?<!one )(?<!few )(?<!half )(?<!square )(?<!cubic )micron(?![a-z0-9-])"
+    ),
+    "cadence": re.compile(
+        r"\bcadence(?:'s)?\s+(?:design|cerebrus|palladium|virtuoso|innovus|allegro|spectre|tensilica|millennium)\b"
+        r"|\b(?:eda|synopsys)\b.*\bcadence\b|\bcadence\b.*\b(?:eda|synopsys)\b"
+    ),
+    "intel": re.compile(
+        r"(?<![a-z0-9-])(?<!threat )(?<!market )(?<!competitive )(?<!security )(?<!cyber )(?<!source )intel(?![a-z0-9-])"
+    ),
+    "tesla": re.compile(r"(?<![a-z0-9-])(?<!\d )(?<!nvidia )tesla(?![a-z0-9-])(?!\s+(?:[tkpvm]\d+|mri|scanner|magnet)\b)"),
+    "blackwell": re.compile(
+        r"(?<![a-z0-9-])blackwell(?![a-z0-9-])(?!\s+(?:dominan|order|experiment|sufficien|theorem|optimal|approachab))"
+    ),
+}
+
+
+def _mentions_name(name: str, low_text: str) -> bool:
+    """Return True when `name` occurs as a whole word and, for ambiguous names, means the company."""
+    pattern = _AMBIGUOUS_NAME_RES.get(name) or re.compile(rf"(?<![a-z0-9-]){re.escape(name)}(?![a-z0-9-])")
+    return bool(pattern.search(low_text))
+
+
 def _is_amd_company_mention(low_text: str) -> bool:
     """Return True when `amd` refers to AMD the semiconductor company rather than macular degeneration."""
     if not low_text or not _AMD_TOKEN_RE.search(low_text):
         return False
-    if _AMD_MEDICAL_NOISE_RE.search(low_text) and not _AMD_SILICON_CTX_RE.search(low_text):
+    if _AMD_MEDICAL_NOISE_RE.search(low_text) and not _AMD_COMPANY_RE.search(low_text):
         return False
     return True
 
@@ -299,9 +328,9 @@ def _is_nvidia_rubin_mention(low_text: str) -> bool:
     """Return True when `rubin` refers to NVIDIA's Rubin silicon architecture rather than Rubin Observatory."""
     if not low_text or not _RUBIN_TOKEN_RE.search(low_text):
         return False
-    if _RUBIN_ASTRO_NOISE_RE.search(low_text) and not _RUBIN_NVIDIA_CTX_RE.search(low_text):
-        return False
-    return bool(_RUBIN_NVIDIA_CTX_RE.search(low_text))
+    if _RUBIN_PRODUCT_RE.search(low_text):
+        return True
+    return not _RUBIN_ASTRO_NOISE_RE.search(low_text) and bool(_RUBIN_NVIDIA_CTX_RE.search(low_text))
 
 
 _POLY_STOPWORDS = frozenset(
