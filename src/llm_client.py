@@ -37,7 +37,7 @@ from src.http_client import build_http_session
 from src.models import BotDBItem, ExternalTrendCluster
 from src.security_utils import (
     is_valid_cashtag,
-    parse_strict_bool,
+    parse_optional_bool,
     redact_secrets,
     sanitize_single_line,
     validate_gemini_model_id,
@@ -513,8 +513,15 @@ class DualLLMClient:
             '  "rationale": "1 concise sentence explaining the exact direct or second-order technical link (or why false positive)"'
         )
         parsed = self.generate_json(system_prompt, user_prompt, max_retries=max_retries)
-        if not parsed:
-            err = self.last_error or "LLM verification failed after retries"
+        # An answer without a clear true/false (missing key, null, "unsure") is a failed check, not a
+        # rejection: callers hold the pair and ask again, instead of caching a "no" nobody gave.
+        is_match = parse_optional_bool(parsed.get("is_true_match")) if parsed else None
+        if is_match is None:
+            err = (
+                "LLM answer had no clear true/false verdict"
+                if parsed
+                else self.last_error or "LLM verification failed after retries"
+            )
             return {
                 "is_true_match": None,
                 "match_type": "none",
@@ -523,7 +530,6 @@ class DualLLMClient:
                 "attempts": self.last_attempts,
                 "error": err,
             }
-        is_match = parse_strict_bool(parsed.get("is_true_match"), default=False)
         raw_type = str(parsed.get("match_type") or "").strip().lower()
         match_type = raw_type if raw_type in {"direct", "adjacent"} else ("direct" if is_match else "none")
         return {

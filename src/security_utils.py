@@ -265,6 +265,14 @@ def parse_strict_bool(value: Any, default: bool = False) -> bool:
     return default
 
 
+def parse_optional_bool(value: Any) -> bool | None:
+    """Like `parse_strict_bool`, but `None` when the value is no clear true/false answer."""
+    if isinstance(value, str) and not value.strip():
+        return None
+    parsed = parse_strict_bool(value, default=True)
+    return parsed if parsed == parse_strict_bool(value, default=False) else None
+
+
 def restrict_file_permissions(path: str, mode: int = 0o600) -> None:
     """Apply restrictive POSIX permissions (owner-only by default) on a best-effort basis."""
     if os.name != "posix":

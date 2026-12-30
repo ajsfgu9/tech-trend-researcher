@@ -75,9 +75,13 @@ def _normalize_single_token(raw: str) -> str:
     return t
 
 
-def tokenize_technical(text: str) -> list[str]:
+def tokenize_technical(text: str, split_hyphens: bool = True) -> list[str]:
     """Tokenize technical prose while preserving domain identifiers (hbm4, 2nm, cowos-l, fp4, c++)
-    and emitting hyphenated sub-components so `CoWoS-L` matches `CoWoS` and `KV-cache` matches `KV cache`."""
+    and emitting hyphenated sub-components so `CoWoS-L` matches `CoWoS` and `KV-cache` matches `KV cache`.
+
+    TF-IDF vectors use `split_hyphens=False`: counting a compound and its parts would weigh
+    hyphenated terms two or three times and move every cosine away from its calibrated cut-off.
+    """
     raw_tokens = TOKEN_RE.findall((text or "").lower())
     cleaned: list[str] = []
     for tok in raw_tokens:
@@ -85,7 +89,7 @@ def tokenize_technical(text: str) -> list[str]:
         if not t:
             continue
         cleaned.append(t)
-        if "-" in t:
+        if split_hyphens and "-" in t:
             for part in t.split("-"):
                 sub = _normalize_single_token(part)
                 if sub and sub != t:
@@ -101,8 +105,8 @@ def compute_tfidf_sparse(
     Avoids allocating a dense `(n_docs, vocab_size)` float32 NumPy array, which can exceed
     250-350 MB on multi-thousand-item DB corpora and trigger OOM kills on 1 GB droplets.
     """
-    docs_tokens = [tokenize_technical(t) for t in texts]
-    token_sets = [set(toks) for toks in docs_tokens]
+    docs_tokens = [tokenize_technical(t, split_hyphens=False) for t in texts]
+    token_sets = [set(tokenize_technical(t)) for t in texts]
     n_docs = len(docs_tokens)
     if n_docs == 0:
         return [], {}, []
@@ -171,8 +175,8 @@ def sparse_cosine_similarity_matrix(
 
 def compute_tfidf_matrix(texts: list[str]) -> tuple[np.ndarray, dict[str, float], list[set[str]]]:
     """Build real L2-normalized dense corpus TF-IDF vectors and IDF dictionary."""
-    docs_tokens = [tokenize_technical(t) for t in texts]
-    token_sets = [set(toks) for toks in docs_tokens]
+    docs_tokens = [tokenize_technical(t, split_hyphens=False) for t in texts]
+    token_sets = [set(tokenize_technical(t)) for t in texts]
     n_docs = len(docs_tokens)
     if n_docs == 0:
         return np.zeros((0, 0), dtype=np.float32), {}, []

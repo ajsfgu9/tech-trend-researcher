@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import numpy as np
+import pytest
 
 import src.llm_client as llm_client_mod
 from src.llm_client import DualLLMClient
@@ -1116,3 +1117,178 @@ def test_track2b_convergence_raised_to_078_and_inverted_wave_bonus_removed(tmp_p
         now_utc=now,
     )
     assert picks_cal[0]["convergence_count"] == 1
+
+
+class _ScriptedLLMSession:
+    """Answers 2A checks with `verify_answer` and approves every item listed in a 2B prompt."""
+
+    def __init__(self, verify_answer: dict[str, Any]) -> None:
+        self.verify_answer = verify_answer
+
+    def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
+        prompt = json["messages"][1]["content"]
+        if "ARCHIVED BOT DATABASE ITEM" in prompt:
+            answer = self.verify_answer
+        else:
+            ids = [line.split("|")[0].removeprefix("- ID:").strip() for line in prompt.splitlines() if line.startswith("- ID:")]
+            answer = {"summary": "ok", "picks": [{"composite_id": cid, "x_virality_score": 95} for cid in ids]}
+        content = __import__("json").dumps(answer)
+        return _DummyResponse(200, {"choices": [{"message": {"content": content}}]})
+
+
+def _scripted_llm(verify_answer: dict[str, Any]) -> DualLLMClient:
+    return DualLLMClient(
+        provider="openrouter",
+        openrouter_api_key="test_key",
+        session=_ScriptedLLMSession(verify_answer),
+        max_retries=1,
+    )
+
+
+@pytest.mark.parametrize(
+    "unclear_answer",
+    [
+        {"match_type": "direct", "rationale": "forgot the verdict"},
+        {"is_true_match": None},
+        {"is_true_match": "unsure"},
+        {"error": "model overloaded"},
+    ],
+)
+def test_unclear_llm_verdict_is_held_and_asked_again_instead_of_cached_as_rejection(unclear_answer, tmp_path) -> None:
+    now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+    store = StateStore(str(tmp_path / "unclear.db"))
+    trend = _make_cluster(
+        cid="ext_cowos",
+        title="TSMC CoWoS-L interposer warpage packaging limits",
+        url="https://news.ycombinator.com/item?id=90002",
+    )
+    item = _make_item(1, title="TSMC CoWoS-L Interposer Warpage Yield Study", rel=9.4)
+
+    def cycle(answer: dict[str, Any], at: datetime) -> dict[str, Any]:
+        return match_db_items_to_external_trends(
+            external_trends=[trend],
+            db_items=[item],
+            llm_client=_scripted_llm(answer),
+            state_store=store,
+            verdict_cache_ttl_hours=6.0,
+            now_utc=at,
+        )
+
+    first = cycle(unclear_answer, now)
+    assert first["matched_database_items"] == []
+    assert first["llm_verification_failure_count"] == 1
+
+    second = cycle({"is_true_match": True, "match_type": "direct"}, now + timedelta(minutes=30))
+    assert [m["db_item_id"] for m in second["matched_database_items"]] == [1]
+
+
+def test_item_held_by_track_2a_is_not_sent_as_track_2b_pick(tmp_path) -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    held = _make_item(
+        1,
+        url="https://semiengineering.com/cowos-l-held",
+        title="TSMC CoWoS-L Interposer Warpage Cuts Yield 35%",
+    )
+    unrelated = _make_item(
+        2,
+        url="https://www.nature.com/articles/cryo-qubit-readout",
+        title="Cryogenic Qubit Readout Reaches 99.9% Fidelity at 4x Lower Power",
+        source="Nature",
+        tech="Cryogenic qubit readout",
+        bottleneck="Quantum error correction readout latency",
+        why="Measured 99.9% readout fidelity.",
+    )
+    columns = {
+        "url": "url",
+        "title": "title",
+        "source": "source",
+        "source_type": "source_type",
+        "published_at": "published_at",
+        "hardware_domain": "domain",
+        "bottleneck_addressed": "bottleneck_addressed",
+        "specific_tech": "specific_tech",
+        "relevance_score": "relevance_score",
+        "why_it_matters": "why_it_matters",
+        "ai_revolution_thesis": "thesis",
+        "raw_summary": "raw_summary",
+        "created_at": "created_at",
+    }
+    db_file = tmp_path / "hw.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute(f"CREATE TABLE items (id INTEGER PRIMARY KEY, {', '.join(columns)})")
+    conn.executemany(
+        f"INSERT INTO items ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
+        [tuple(getattr(it, attr) for attr in columns.values()) for it in (held, unrelated)],
+    )
+    conn.commit()
+    conn.close()
+
+    payload, _md = run_pipeline(
+        db_configs=[SourceDBConfig("ai_hardware", str(db_file))],
+        state_db_path=str(tmp_path / "state.db"),
+        output_json_path=str(tmp_path / "out.json"),
+        dashboard_md_path=str(tmp_path / "dash.md"),
+        llm_client=_scripted_llm({"error": "model overloaded"}),
+        external_signals_override=[
+            ExternalSignal(
+                signal_id="hn_cowos",
+                platform="hacker_news",
+                source_name="Hacker News",
+                url="https://news.ycombinator.com/item?id=90003",
+                title="TSMC CoWoS-L interposer warpage hits packaging yield",
+                summary="TSMC CoWoS-L interposer warpage",
+                published_at_utc=now_iso,
+                fetched_at_utc=now_iso,
+                score=300.0,
+                comments=120.0,
+                age_hours=2.0,
+            )
+        ],
+        trigger_reason="test_held_items",
+    )
+    matches = payload["output_2_database_viral_matches"]
+    assert [f["url"] for f in matches["llm_verification_failures"]] == [held.url]
+    assert [p["url"] for p in matches["previral_standalone_picks"]] == [unrelated.url]
+
+
+def test_hf_models_sharing_a_paper_tag_merge_only_within_one_release(tmp_path) -> None:
+    """The default model card cites arXiv 1910.09700, so that tag links models that have nothing in common."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    def model(repo: str, paper: str) -> ExternalSignal:
+        return ExternalSignal(
+            signal_id=repo,
+            platform="hf_trending_models",
+            source_name="Hugging Face Trending Models",
+            url=f"https://huggingface.co/{repo}",
+            title=f"HF Model {repo}",
+            summary=repo,
+            published_at_utc=now_iso,
+            fetched_at_utc=now_iso,
+            score=80.0,
+            tags=[f"arxiv:{paper}"],
+            age_hours=2.0,
+        )
+
+    class IdenticalEmbedder:
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            return np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32), "fake-qwen3"
+
+    clusters = detect_external_trends(
+        signals=[
+            model("nova-labs/story-writer-12b", "1910.09700"),
+            model("nova-labs/clear-asr-large", "1910.09700"),
+            model("medvision/retina-vit-base", "1910.09700"),
+            model("Qwen/Qwen3-8B", "2505.09388"),
+            model("Qwen/Qwen3-32B", "2505.09388"),
+        ],
+        state_store=StateStore(str(tmp_path / "hf_paper_tag.db")),
+        embedding_engine=IdenticalEmbedder(),  # type: ignore[arg-type]
+        top_n=None,
+    )
+    assert sorted(sorted(s.signal_id for s in c.signals) for c in clusters) == [
+        ["Qwen/Qwen3-32B", "Qwen/Qwen3-8B"],
+        ["medvision/retina-vit-base"],
+        ["nova-labs/clear-asr-large"],
+        ["nova-labs/story-writer-12b"],
+    ]
