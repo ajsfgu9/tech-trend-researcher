@@ -131,7 +131,8 @@ class StateStore:
                     already_in_output1 INTEGER NOT NULL DEFAULT 0,
                     last_surfaced_at_utc TEXT NOT NULL,
                     surface_count INTEGER NOT NULL DEFAULT 1,
-                    member_keys TEXT NOT NULL DEFAULT ''
+                    member_keys TEXT NOT NULL DEFAULT '',
+                    publishers TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_convergence_alert_history_time
                     ON convergence_alert_history (last_surfaced_at_utc DESC);
@@ -174,6 +175,10 @@ class StateStore:
             if "member_keys" not in conv_cols:
                 conn.execute(
                     "ALTER TABLE convergence_alert_history ADD COLUMN member_keys TEXT NOT NULL DEFAULT ''"
+                )
+            if "publishers" not in conv_cols:
+                conn.execute(
+                    "ALTER TABLE convergence_alert_history ADD COLUMN publishers TEXT NOT NULL DEFAULT ''"
                 )
 
     def get_state(self, key: str) -> str | None:
@@ -736,7 +741,7 @@ class StateStore:
             rows = conn.execute(
                 """
                 SELECT cluster_key, label, independent_publishers, already_in_output1,
-                       last_surfaced_at_utc, surface_count, member_keys
+                       last_surfaced_at_utc, surface_count, member_keys, publishers
                 FROM convergence_alert_history
                 WHERE last_surfaced_at_utc >= ?
                 """,
@@ -744,15 +749,7 @@ class StateStore:
             ).fetchall()
         out: dict[str, dict[str, Any]] = {}
         for r in rows:
-            raw_mkeys = str(r["member_keys"] or "").strip()
-            parsed_mkeys: list[str] = []
-            if raw_mkeys:
-                try:
-                    loaded = json.loads(raw_mkeys)
-                    if isinstance(loaded, list):
-                        parsed_mkeys = [str(k) for k in loaded if str(k).strip()]
-                except json.JSONDecodeError:
-                    parsed_mkeys = []
+            parsed_mkeys, parsed_pubs = (self._load_str_list(r[c]) for c in ("member_keys", "publishers"))
             out[str(r["cluster_key"])] = {
                 "label": str(r["label"] or ""),
                 "independent_publishers": int(r["independent_publishers"] or 2),
@@ -760,8 +757,25 @@ class StateStore:
                 "last_surfaced_at_utc": str(r["last_surfaced_at_utc"]),
                 "surface_count": int(r["surface_count"] or 1),
                 "member_keys": parsed_mkeys,
+                "publishers": parsed_pubs,
             }
         return out
+
+    @staticmethod
+    def _load_str_list(raw: Any) -> list[str]:
+        try:
+            loaded = json.loads(str(raw or "[]"))
+        except json.JSONDecodeError:
+            return []
+        return [str(v) for v in loaded if str(v).strip()] if isinstance(loaded, list) else []
+
+    def extend_convergence_members(self, cluster_key: str, member_keys: list[str]) -> None:
+        """Remember follow-ups of an already-alerted cluster without restarting its cooldown."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE convergence_alert_history SET member_keys = ? WHERE cluster_key = ?",
+                (json.dumps(list(dict.fromkeys(member_keys))), cluster_key),
+            )
 
     def record_convergence_alerts(
         self,
@@ -788,6 +802,7 @@ class StateStore:
                     1 if r.get("already_in_output1") else 0,
                     now_iso,
                     json.dumps(list(dict.fromkeys(mkeys))),
+                    json.dumps(sorted({str(p) for p in (r.get("publishers") or [])})),
                 )
             )
         if not rows:
@@ -797,16 +812,17 @@ class StateStore:
                 """
                 INSERT INTO convergence_alert_history (
                     cluster_key, label, independent_publishers, already_in_output1,
-                    last_surfaced_at_utc, surface_count, member_keys
+                    last_surfaced_at_utc, surface_count, member_keys, publishers
                 )
-                VALUES (?, ?, ?, ?, ?, 1, ?)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
                 ON CONFLICT(cluster_key) DO UPDATE SET
                     label = excluded.label,
                     independent_publishers = MAX(convergence_alert_history.independent_publishers, excluded.independent_publishers),
                     already_in_output1 = MAX(convergence_alert_history.already_in_output1, excluded.already_in_output1),
                     last_surfaced_at_utc = excluded.last_surfaced_at_utc,
                     surface_count = convergence_alert_history.surface_count + 1,
-                    member_keys = CASE WHEN excluded.member_keys != '' THEN excluded.member_keys ELSE convergence_alert_history.member_keys END
+                    member_keys = CASE WHEN excluded.member_keys != '' THEN excluded.member_keys ELSE convergence_alert_history.member_keys END,
+                    publishers = excluded.publishers
                 """,
                 rows,
             )

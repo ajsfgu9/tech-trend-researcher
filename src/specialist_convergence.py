@@ -374,8 +374,17 @@ def detect_specialist_convergence(
                 if hit[1] >= max_prior_pubs:
                     max_prior_pubs = hit[1]
                     matched_prior_key = hit[0]
-        if matched_prior_key is not None and n_indep_pubs <= max_prior_pubs:
-            continue
+        prior_rec = prior_clusters.get(matched_prior_key or "", {})
+        known_pubs = set(prior_rec.get("publishers") or [])
+        if matched_prior_key is not None:
+            # Alerts stored before publisher names were kept can only be compared by count.
+            has_news = bool(set(publishers) - known_pubs) if known_pubs else n_indep_pubs > max_prior_pubs
+            if not has_news:
+                if state_store is not None:
+                    state_store.extend_convergence_members(
+                        matched_prior_key, [*(prior_rec.get("member_keys") or []), *member_keys]
+                    )
+                continue
         cluster_key = matched_prior_key or akeys[independent_members[0]]
 
         # Transparent 0-100 Specialist Convergence Score
@@ -453,6 +462,7 @@ def detect_specialist_convergence(
                     "member_keys": mkeys,
                     "label": cl.label,
                     "independent_publishers": cl.independent_publishers,
+                    "publishers": [*cl.publishers, *(prior_clusters.get(ckey, {}).get("publishers") or [])],
                     "already_in_output1": cl.already_in_output1,
                 }
                 for ckey, mkeys, cl in selected
