@@ -6,7 +6,7 @@ import argparse
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from dotenv import load_dotenv
@@ -54,6 +54,8 @@ log = logging.getLogger("tech-trend-researcher")
 DEFAULT_MAX_DISPLAY_HF_MODELS = 2
 DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT = 0.85
 DEFAULT_FULL_DIGEST_INTERVAL_HOURS = 3.0
+TREND_SUMMARY_REUSE_HOURS = 24.0
+TREND_SUMMARY_STATE_KEY = "trend_summaries"
 
 
 def _configure_logging() -> None:
@@ -125,6 +127,33 @@ def _shown_or_known(keys: list[str], shown: int, reported: dict[str, str]) -> li
 
     The rest has never been in a message, so it stays new and follows in the next update."""
     return keys[:shown] + [k for k in keys[shown:] if k in reported]
+
+
+def _summarize_trends(
+    trends: list[ExternalTrendCluster],
+    llm: DualLLMClient,
+    state_store: StateStore,
+    now: datetime,
+) -> None:
+    """Attach one LLM sentence per trend, reused while the trend keeps the same links.
+
+    Otherwise every 10-minute scan would pay for the same sentences, even when it sends nothing."""
+    cutoff = (now - timedelta(hours=TREND_SUMMARY_REUSE_HOURS)).isoformat()
+    try:
+        stored = json.loads(state_store.get_state(TREND_SUMMARY_STATE_KEY) or "{}")
+    except json.JSONDecodeError:
+        stored = {}
+    summaries = {k: v for k, v in stored.items() if v["at"] >= cutoff}
+    for trend in trends:
+        key = " ".join(sorted(_output1_trend_keys(trend)))
+        if key in summaries:
+            trend.llm_analysis = {"mode": "llm", "summary": summaries[key]["summary"]}
+            continue
+        trend.llm_analysis = llm.analyze_external_trend(trend)
+        if trend.llm_analysis.get("mode") == "llm" and trend.llm_analysis.get("summary"):
+            summaries[key] = {"at": now.isoformat(), "summary": trend.llm_analysis["summary"]}
+    if summaries != stored:
+        state_store.set_state(TREND_SUMMARY_STATE_KEY, json.dumps(summaries))
 
 
 def _llm_failure_key(fail: dict[str, Any]) -> str:
@@ -438,8 +467,7 @@ def run_pipeline(
         top_n=top_n,
         max_single_platform_hf_models=eff_max_display_hf,
     )
-    for cluster in display_trends[:max_llm_trend_analyses]:
-        cluster.llm_analysis = llm.analyze_external_trend(cluster)
+    _summarize_trends(display_trends[:max_llm_trend_analyses], llm, state_store, run_now)
 
     alerts_started_utc = run_now.isoformat()
 

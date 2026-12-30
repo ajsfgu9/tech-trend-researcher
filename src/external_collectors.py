@@ -35,6 +35,7 @@ import math
 import os
 import re
 import xml.etree.ElementTree as ET
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Any
@@ -721,6 +722,34 @@ def collect_github_core_releases(
     signals = signals[:max_items]
     status = "ok" if signals or not errors else "error"
     return signals, CollectorStatus("github_releases", True, status, len(signals), "; ".join(errors[:2]))
+
+
+_last_release_check: dict[tuple[str, ...], tuple[datetime, list[ExternalSignal], CollectorStatus]] = {}
+
+
+def _collect_releases_within_rate_limit(
+    session: requests.Session,
+    repos: list[str],
+    github_token: str,
+    **options: int,
+) -> tuple[list[ExternalSignal], CollectorStatus]:
+    """Check releases on every scan with a token. Without one, reuse the last answer until the next check fits.
+
+    GitHub allows 60 requests an hour without a token and each repository costs one, so 12 repositories
+    on 10-minute scans would be cut off before the hour is over."""
+    now = datetime.now(timezone.utc)
+    last = _last_release_check.get(tuple(repos))
+    if github_token or last is None or now - last[0] >= timedelta(hours=len(repos) / 50):
+        signals, status = collect_github_core_releases(session, repos, github_token=github_token, **options)
+        if status.status == "ok":
+            # The trend detector writes into the signals it gets, so keep copies.
+            _last_release_check[tuple(repos)] = (now, [replace(s) for s in signals], status)
+        return signals, status
+    reused = []
+    for sig in last[1]:
+        age_h = (now - datetime.fromisoformat(sig.published_at_utc)).total_seconds() / 3600.0
+        reused.append(replace(sig, fetched_at_utc=now.isoformat(), age_hours=max(1.0, age_h)))
+    return reused, last[2]
 
 
 def collect_hf_trending_models(
@@ -1766,12 +1795,12 @@ def collect_all_external_signals(
             if raw_core_repos is not None
             else list(DEFAULT_GITHUB_CORE_REPOS)
         )
-        sigs, st = collect_github_core_releases(
-            session=http,
-            repos=core_repos,
+        sigs, st = _collect_releases_within_rate_limit(
+            http,
+            core_repos,
+            github_token,
             lookback_days=int(os.getenv("GITHUB_RELEASES_LOOKBACK_DAYS", "7")),
             max_items=int(os.getenv("GITHUB_RELEASES_MAX_ITEMS", "25")),
-            github_token=github_token,
         )
         all_signals.extend(sigs)
         statuses.append(st)

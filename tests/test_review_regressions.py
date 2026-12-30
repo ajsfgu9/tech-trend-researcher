@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 import requests
 
+from src import external_collectors
 from src.db_bridge import DB_FUTURE_TIMESTAMP_SKEW_HOURS, load_bot_db_items
 from src.external_collectors import canonicalize_url, collect_hacker_news
 from src.llm_client import DualLLMClient
@@ -458,6 +459,37 @@ def test_hacker_news_collector_reads_the_whole_window() -> None:
     signals, status = collect_hacker_news(Session(), max_items=60)
     assert (status.status, len(signals)) == ("ok", 60)
     assert signals[0].title == "the big one"
+
+
+def test_release_checks_stay_within_githubs_limit_without_a_token(monkeypatch) -> None:
+    """12 repositories on every 10-minute scan are 72 requests an hour. GitHub allows 60 without a token."""
+    memory: dict[Any, Any] = {}
+    monkeypatch.setattr(external_collectors, "_last_release_check", memory)
+    calls: list[str] = []
+
+    class Session:
+        def get(self, url: str, **_kw: Any) -> _Response:
+            calls.append(url)
+            return _Response([{"tag_name": "v1.2.0", "published_at": _iso(5.0), "html_url": f"{url}/tag/v1.2.0"}])
+
+    def scan(token: str = "") -> list[ExternalSignal]:
+        repos = [f"acme/repo{i}" for i in range(12)]
+        return external_collectors._collect_releases_within_rate_limit(Session(), repos, token)[0]
+
+    first = scan()
+    for sig in first:
+        sig.engagement_total = 999.0  # as the trend detector does
+    again = scan()
+    assert len(calls) == 12
+    assert {s.url for s in again} == {s.url for s in first}
+    assert {s.engagement_total for s in again} == {0.0}
+
+    for key, (checked_at, *answer) in memory.items():
+        memory[key] = (checked_at - timedelta(minutes=15), *answer)
+    scan()
+    assert len(calls) == 24
+    scan(token="t")
+    assert len(calls) == 36
 
 
 # --- Track 2C cooldown --------------------------------------------------------------------------
@@ -940,6 +972,19 @@ def test_alerts_wait_for_the_digest_when_updates_are_switched_off(tmp_path) -> N
     mode, text = _scan(tmp_path, [GLASS], 180, **off)
     assert mode == "full_digest"
     assert "Glass Core Interposer" in text
+
+
+def test_a_trend_is_summarised_once_while_its_links_stay_the_same(tmp_path) -> None:
+    answers = iter(['{"oops": 1}', '{"summary": "first"}', '{"summary": "second"}'])
+    llm = _llm(lambda _prompt: next(answers))
+    first, second = (_signal(i, "hacker_news", "HBM4 stack runs 41% cooler", f"https://n.example/{i}") for i in (1, 2))
+
+    def summary(signals: list[ExternalSignal], hour: float) -> str:
+        payload = _run(tmp_path, [], llm_client=llm, external_signals_override=signals, now_utc=NOW + timedelta(hours=hour))
+        return payload["output_1_external_trends"][0]["llm_analysis"]["summary"]
+
+    assert [summary([first], h) for h in (0, 1, 2)] == ["", "first", "first"]
+    assert summary([first, second], 3) == "second"
 
 
 def test_a_hanging_llm_cannot_block_the_run_for_hours(monkeypatch) -> None:
