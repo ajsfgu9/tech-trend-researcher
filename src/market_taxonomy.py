@@ -288,31 +288,29 @@ _RUBIN_NVIDIA_CTX_RE = re.compile(
 # Names only NVIDIA's Rubin products use; the observatory also has GPUs, racks and data centers.
 _RUBIN_PRODUCT_RE = re.compile(r"\b(?:nvidia|blackwell|nvl\s?\d+|cpx|vr200|rubin\s+ultra)\b", re.IGNORECASE)
 
-# Contextual Cadence Design Systems ($CDNS) guard: excludes ordinary English "release cadence",
-# "weekly cadence", "astronomy cadence", etc. while catching real Cadence foundry/EDA/financial
-# coverage even when "Cadence Design", "EDA", or "Synopsys" is not written verbatim.
-_CADENCE_TOKEN_RE = re.compile(r"(?<![a-z0-9-])cadence(?:'s)?(?![a-z0-9-])", re.IGNORECASE)
-_CADENCE_ENGLISH_NOISE_RE = re.compile(
-    r"(?:"
-    r"\b(?:release|update|shipping|ship|launch|product|deployment|deploy|publishing|publication|"
-    r"reporting|review|sprint|meeting|training|sampling|observing|observation|survey|imaging|"
-    r"capture|measurement|data|astronomy|astronomical|faster|rapid|steady|regular|normal|"
-    r"high|low|daily|weekly|monthly|quarterly|annual|yearly|biweekly|new|same|higher|lower|"
-    r"slower|quicker|shorter|longer|fixed|variable|strict|tight|brisk|aggressive|accelerated|"
-    r"predictable|consistent|constant|natural|human|walking|running|cycling|pedal|step|speech|"
-    r"voice|rhythmic|musical|its|their|our|your|my|the|a|an|this|that)\s+cadence\b"
-    r"|\bcadence\s+of\b"
-    r")",
+# Cadence Design Systems ($CDNS) or an ordinary cadence? After a noun, an adjective or a number it is a rhythm
+# ("GPU cadence", "two-year node cadence", "its cadence"). The company opens a clause or follows a small word, in a
+# text about chips or its results, or it stands in front of its own products and shares.
+_CADENCE_PRODUCT_RE = re.compile(
+    r"(?<![a-z0-9-])cadence(?:['’]s)?\s+(?:design|cerebrus|palladium|virtuoso|innovus|allegro|spectre|"
+    r"tensilica|protium|xcelium|jasper|voltus|orcad|pegasus|stock|shares|ceo|\(?(?:nasdaq:\s?)?\$?cdns)\b",
+    re.IGNORECASE,
+)
+_CADENCE_NAME_RE = re.compile(
+    r"(?:^|[,.;:!?&/|(\[—–]\s*|\s-\s+|[\"“‘']"
+    r"|\b(?:and|or|but|as|if|when|while|after|before|since|than|that|like|by|with|from|at|vs|versus|against|"
+    r"why|how|can|could|will|would|did|does|has)\s+)"
+    r"cadence(?:['’]s)?(?![a-z0-9-])(?!\s+(?:of|bank)\b)",
     re.IGNORECASE,
 )
 _CADENCE_COMPANY_CTX_RE = re.compile(
     r"\b(?:"
-    r"cadence(?:'s)?\s+(?:design|cerebrus|palladium|virtuoso|innovus|allegro|spectre|tensilica|"
-    r"millennium|protium|xcelium|jasper|voltus|tempus|clarity|celsius|orcad|pegasus|"
-    r"stock|shares|earnings|revenue|raises|cuts|beats|misses|certif\w*|acquir\w*|announc\w*|unveil\w*|launch\w*|partner\w*)"
-    r"|eda|synopsys|siemens\s+eda|ansys|cdns|tsmc|foundry|semiconductor|silicon|"
+    r"cadence(?:['’]s)?\s+(?:millennium|tempus|clarity|celsius|earnings|revenue|raises|cuts|beats|misses|"
+    r"certif\w*|acquir\w*|announc\w*|unveil\w*|launch\w*|partner\w*|introduc\w*|releases|reports|adds|expands|"
+    r"completes|appoints|collaborat\w*|to\s+(?:buy|acquire)|ai|ip)"
+    r"|eda|synopsys|siemens\s+eda|ansys|cdns|nvidia|tsmc|foundry|semiconductor|silicon|"
     r"chip(?:let|s|\s*-?design)?|wafer|asic|soc|rtl|tape-?out|verification|emulation|"
-    r"3d-?ic|1\.6nm|2nm|18a|14a|a16"
+    r"3d-?ic|1\.6nm|2nm|18a|14a|a16|earnings"
     r")\b",
     re.IGNORECASE,
 )
@@ -337,12 +335,9 @@ _AMBIGUOUS_NAME_RES: dict[str, re.Pattern[str]] = {
 
 def _is_cadence_company_mention(low_text: str) -> bool:
     """Return True when `cadence` refers to Cadence Design Systems ($CDNS) rather than ordinary English cadence."""
-    if not low_text or not _CADENCE_TOKEN_RE.search(low_text):
-        return False
-    cleaned = _CADENCE_ENGLISH_NOISE_RE.sub(" ", low_text)
-    if not _CADENCE_TOKEN_RE.search(cleaned):
-        return False
-    return bool(_CADENCE_COMPANY_CTX_RE.search(low_text))
+    if _CADENCE_PRODUCT_RE.search(low_text):
+        return True
+    return bool(_CADENCE_NAME_RE.search(low_text)) and bool(_CADENCE_COMPANY_CTX_RE.search(low_text))
 
 
 def _mentions_name(name: str, low_text: str) -> bool:
