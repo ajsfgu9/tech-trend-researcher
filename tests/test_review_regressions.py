@@ -203,6 +203,22 @@ def test_compound_stem_matching_blocks_generic_collisions_but_links_technical_si
     assert weighted_lexical_overlap(sets[5], sets[6], idf)[1] == []
 
 
+@pytest.mark.parametrize(
+    ("text_a", "text_b", "shared"),
+    [
+        ("State-of-the-art protein folding", "State-space layers in Mamba", []),
+        ("Error-prone PCR kit", "Error-corrected logical qubits", []),
+        ("Llama-2 watermark study", "Llama-4 decoding cost", []),
+        ("Type-C docking station", "Type-N wafer cracks", []),
+        ("HBM4-based racks", "HBM4-class stacks", ["hbm4"]),
+        ("CoWoS-L warpage", "CoWoS-L warpage", ["cowos-l", "warpage"]),
+    ],
+)
+def test_two_compounds_share_the_product_they_name_or_nothing(text_a: str, text_b: str, shared: list[str]) -> None:
+    _, idf, sets = compute_tfidf_sparse([text_a, text_b])
+    assert sorted(weighted_lexical_overlap(sets[0], sets[1], idf)[1]) == shared
+
+
 def test_future_dated_rows_reject_conferences_but_allow_asian_timezone_offsets(tmp_path) -> None:
     conference = (NOW + timedelta(days=70)).strftime("%B %Y")
     asia_naive = (NOW + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")

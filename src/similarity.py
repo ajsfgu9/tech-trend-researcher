@@ -60,19 +60,11 @@ _SHORT_TECH_PLURALS: dict[str, str] = {
     "bits": "bit",
 }
 
-# Generic English/modifier prefixes that must never link two distinct hyphenated compounds
-# (e.g. `self-driving` vs `self-attention`, `open-source` vs `open-loop`, `high-speed` vs `high-na`).
-_GENERIC_COMPOUND_STEMS = frozenset(
-    {
-        "self", "high", "low", "open", "real", "dual", "full", "half", "zero", "auto",
-        "multi", "meta", "anti", "post", "semi", "micro", "macro", "nano", "ultra",
-        "super", "cross", "inter", "intra", "over", "under", "data", "time", "long",
-        "short", "fast", "deep", "wide", "fine", "well", "line", "base", "core", "edge",
-        "next", "back", "side", "free", "soft", "hard", "mini", "mega", "single", "double",
-        "triple", "large", "small", "first", "second", "third", "best", "full", "scale",
-        "level", "grade", "class", "stage", "phase", "layer", "based", "driven", "aware",
-    }
+# Words that name no product in front of a one-letter suffix: `type-c` and `type-n` are not siblings.
+_GENERIC_VARIANT_HEADS = frozenset(
+    {"base", "class", "grade", "group", "layer", "level", "model", "part", "phase", "plan", "series", "stage", "type"}
 )
+_PRODUCT_CODE_RE = re.compile(r"[a-z]+[.+]?\d[a-z0-9.+]*")
 
 
 def normalize_embedding_provider(name: str | None) -> str:
@@ -85,7 +77,7 @@ def _normalize_single_token(raw: str) -> str:
         return ""
     if t in _SHORT_TECH_PLURALS:
         return _SHORT_TECH_PLURALS[t]
-    if len(t) > 4 and t.endswith("s") and not t.endswith(("ss", "us", "is", "os", "ics")):
+    if len(t) > 4 and t.endswith("s") and not t.endswith(("ss", "us", "is", "os", "ics", "-s")):
         t = t[:-1]
     return t
 
@@ -230,32 +222,34 @@ def _with_parts(tokens: frozenset[str]) -> frozenset[str]:
 
 
 @lru_cache(maxsize=8192)
-def _specific_compound_stems(tokens: frozenset[str]) -> frozenset[str]:
-    stems = {
-        _normalize_single_token(p)
-        for t in tokens
-        if "-" in t
-        for p in t.split("-")
-    }
-    return frozenset(
-        s for s in stems if len(s) >= 4 and s not in _GENERIC_COMPOUND_STEMS
-    )
+def _product_stems(tokens: frozenset[str]) -> frozenset[str]:
+    """The product a compound names: `cowos` in `cowos-l`, `hbm4` in `hbm4-based`.
+
+    Ordinary words say nothing about the topic: `state-of-the-art` and `state-space` only share `state`."""
+    stems: set[str] = set()
+    for tok in tokens:
+        head, _, tail = tok.rpartition("-")
+        if len(tail) == 1 and tail.isalpha() and head.isalpha() and head not in _GENERIC_VARIANT_HEADS:
+            stems.add(head)
+        stems.update(p for p in tok.split("-") if head and _PRODUCT_CODE_RE.fullmatch(p))
+    return frozenset(s for s in stems if len(s) >= 4)
 
 
 def find_shared_terms(tokens_a: set[str] | frozenset[str], tokens_b: set[str] | frozenset[str]) -> set[str]:
     """Terms both texts use.
 
     - Whole words match whole words and compound parts (`CoWoS-L` ~ `CoWoS`).
-    - Two distinct compounds match on a shared specific technical stem (`CoWoS-L` ~ `CoWoS-S` via `cowos`),
-      but never on short/generic stems (`GPT-2` is not `GPT-6`, `self-driving` is not `self-attention`).
+    - Two distinct compounds match on the product they name (`CoWoS-L` ~ `CoWoS-S` via `cowos`), but never on
+      short stems or ordinary words (`GPT-2` is not `GPT-6`, `self-driving` is not `self-attention`).
     """
     fa = frozenset(tokens_a)
     fb = frozenset(tokens_b)
-    return set(
-        (fa & _with_parts(fb))
-        | (_with_parts(fa) & fb)
-        | (_specific_compound_stems(fa) & _specific_compound_stems(fb))
-    )
+    shared = (fa & _with_parts(fb)) | (_with_parts(fa) & fb)
+    stems = _product_stems(fa) & _product_stems(fb)
+    if stems:
+        # A compound both texts use already counts as a whole.
+        stems -= {part for tok in shared if "-" in tok for part in tok.split("-")}
+    return set(shared | stems)
 
 
 def weighted_lexical_overlap(
