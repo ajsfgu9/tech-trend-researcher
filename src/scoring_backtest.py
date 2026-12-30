@@ -20,7 +20,9 @@ import csv
 import hashlib
 import json
 import os
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -29,17 +31,21 @@ from dotenv import load_dotenv
 
 from src.db_bridge import load_all_bot_databases, parse_source_db_specs
 from src.external_collectors import canonicalize_url
-from src.matcher import DEFAULT_MIN_DENSE_MATCH_FIT, _calibration_from_stats
+from src.matcher import DEFAULT_MIN_DENSE_MATCH_FIT, _calibration_from_stats, _infer_db_origin_platform
 from src.models import BotDBItem, SourceDBConfig
 from src.previral_x import (
     DEFAULT_DENSE_CONVERGENCE_THRESHOLD,
+    SPARSE_CONVERGENCE_THRESHOLD,
     _FreshCandidate,
+    _compute_semantic_margin_scale,
+    _compute_semantic_quality_scores,
     _compute_similarity_blocks,
     _median,
     _resolve_track2b_dense_thresholds,
-    _score_candidate,
+    _score_all_candidates,
     _url_dedup_key,
 )
+from src.similarity import EmbeddingEngine
 from src.state_store import StateStore
 from src.time_utils import parse_timestamp_utc
 from src.trend_detector import _extract_arxiv_id
@@ -59,6 +65,104 @@ EXTERNAL_SNAPSHOT_PLATFORMS: tuple[str, ...] = (
     "reddit",
     "x_twitter",
 )
+
+
+# Stars, likes and downloads are lifetime totals, not engagement with one story
+LIFETIME_COUNTER_PLATFORMS = frozenset({"github", "github_releases", "hf_trending_models", "hf_trending_spaces"})
+
+CONVERGENCE_WINDOW_SECONDS = 72 * 3600.0
+MAX_ROWS_PER_BOT = 20_000
+
+
+class _StoredEmbeddings:
+    """Embedding engine for offline use: reads the vectors live runs already saved and never calls the API.
+
+    A text without a saved vector gets a zero vector, which is similar to nothing.
+    """
+
+    enabled = True
+
+    def __init__(self, engine: EmbeddingEngine) -> None:
+        self._engine = engine
+
+    def embed_texts(self, texts: list[str]) -> tuple[np.ndarray | None, str]:
+        rows = self._engine.stored_vectors(texts)
+        dims = max((r.size for r in rows if r is not None), default=0)
+        if dims == 0:
+            return None, "tfidf_bm25"
+        matrix = np.zeros((len(rows), dims), dtype=np.float32)
+        for i, row in enumerate(rows):
+            if row is not None and row.size == dims:
+                matrix[i] = row
+        return matrix, self._engine.openrouter_model
+
+
+def _score_like_a_live_run(
+    candidates: list[_FreshCandidate], embeddings: _StoredEmbeddings, store: StateStore
+) -> tuple[list[_FreshCandidate], int]:
+    """Score each item (sorted by date) against everything published within 72 hours of it.
+
+    Works in 72-hour blocks: one similarity matrix for a whole month would not fit on a small server.
+    Returns the scored items and how many of them had a stored embedding.
+    """
+    times = [c.effective_dt.timestamp() for c in candidates]
+    scored: list[_FreshCandidate] = []
+    with_embedding = 0
+    while len(scored) < len(candidates):
+        start = len(scored)
+        end = bisect_right(times, times[start] + CONVERGENCE_WINDOW_SECONDS)
+        lo = bisect_left(times, times[start] - CONVERGENCE_WINDOW_SECONDS)
+        hi = bisect_right(times, times[end - 1] + CONVERGENCE_WINDOW_SECONDS)
+        pool = [replace(c) for c in candidates[lo:hi]]
+        sims, _, _, _, is_dense, model_id, dims = _compute_similarity_blocks(
+            fresh_texts=[c.item.match_text() or c.item.url or "untitled" for c in pool],
+            archive_texts=[],
+            surfaced_texts=[],
+            external_trends=None,
+            embedding_engine=embeddings,
+        )
+        block = slice(start - lo, end - lo)
+        if is_dense:  # an item without a stored vector is not even similar to itself
+            with_embedding += int(np.count_nonzero(sims.diagonal()[block]))
+        for i, t in enumerate(times[lo:hi]):
+            sims[i, : max(0, bisect_left(times, t - CONVERGENCE_WINDOW_SECONDS) - lo)] = 0.0
+            sims[i, bisect_right(times, t + CONVERGENCE_WINDOW_SECONDS) - lo :] = 0.0
+        thresholds = (
+            _resolve_track2b_dense_thresholds(
+                DEFAULT_DENSE_CONVERGENCE_THRESHOLD, store, model_id, dims, sims[block, block]
+            )
+            if is_dense
+            else None
+        )
+        # Without a stored vector for the item or the prototypes, the lexical path applies (`None`).
+        proto_rows = [r if any(r) else None for r in _compute_semantic_quality_scores(pool, embeddings) or []]
+        _score_all_candidates(
+            pool,
+            sims,
+            thresholds.convergence if thresholds is not None else SPARSE_CONVERGENCE_THRESHOLD,
+            fresh_vs_arch=None,
+            fresh_vs_ext=None,
+            external_trends=None,
+            is_dense=is_dense,
+            proto_score_rows=proto_rows or None,
+            margin_scale=_compute_semantic_margin_scale([r for r in proto_rows if r]),
+            dense_thresholds=thresholds,
+        )
+        scored.extend(pool[block])
+    return scored, with_embedding
+
+
+def _engagement_won(snapshot: dict[str, Any], origin_platform: str | None) -> float:
+    """Engagement a story won after the bot could have called it.
+
+    On a platform it newly reaches, it starts at zero. On the platform the bot read it from, and for lifetime
+    counters, only growth since we first saw it counts, and only when it at least doubled: a story that was
+    already big when the bot found it is not a prediction.
+    """
+    total, first_seen = float(snapshot["max_engagement_total"]), float(snapshot["min_engagement_total"])
+    if snapshot["platform"] != origin_platform and snapshot["platform"] not in LIFETIME_COUNTER_PLATFORMS:
+        return total
+    return total - first_seen if total >= 2.0 * first_seen else 0.0
 
 
 def _make_snapshot_signal_id(platform: str, canonical_url: str) -> str:
@@ -167,6 +271,7 @@ def run_scoring_backtest(
         lookback_hours=lookback_hours,
         min_relevance=0.0,
         auto_detect_single_db=auto_detect_single_db,
+        max_rows_per_bot=MAX_ROWS_PER_BOT,
     )
 
     # Per-bot & combined relevance_score distributions
@@ -223,43 +328,8 @@ def run_scoring_backtest(
             )
         )
 
-    if candidates:
-        texts = [c.item.match_text() or c.item.url or "untitled" for c in candidates]
-        (
-            fresh_vs_fresh,
-            _fresh_vs_arch,
-            _fresh_vs_surf,
-            _fresh_vs_ext,
-            is_dense,
-            _backend,
-            _dims,
-        ) = _compute_similarity_blocks(
-            fresh_texts=texts,
-            archive_texts=[],
-            surfaced_texts=[],
-            external_trends=None,
-            embedding_engine=None,
-        )
-        # Prevent cross-week items (>72h apart) from counting as simultaneous 72h convergence
-        n_c = len(candidates)
-        for i in range(n_c):
-            for j in range(i + 1, n_c):
-                if abs((candidates[i].effective_dt - candidates[j].effective_dt).total_seconds()) > 72 * 3600:
-                    fresh_vs_fresh[i, j] = 0.0
-                    fresh_vs_fresh[j, i] = 0.0
-
-        for idx, cand in enumerate(candidates):
-            _score_candidate(
-                cand=cand,
-                idx=idx,
-                all_fresh=candidates,
-                fresh_vs_fresh=fresh_vs_fresh,
-                fresh_vs_arch=None,
-                fresh_vs_ext=None,
-                external_trends=None,
-                is_dense=is_dense,
-                proto_scores=None,
-            )
+    embeddings = _StoredEmbeddings(EmbeddingEngine(state_store=store, enable_embeddings=True))
+    candidates, items_with_embedding = _score_like_a_live_run(candidates, embeddings, store)
 
     # 5. Match outcomes (external breakout proxy + human feedback)
     feedback_map = store.get_alert_feedback()
@@ -277,22 +347,23 @@ def run_scoring_backtest(
             if sid in snap_stats
         ]
         # Qualify as a downstream external breakout when seen at or after bot ingestion
-        # (allowing 2h clock/scrape slack) with meaningful engagement.
-        breakout_snaps = []
+        # (allowing 2h clock/scrape slack) with meaningful engagement won since then.
+        breakouts: dict[str, float] = {}
+        origin_platform = _infer_db_origin_platform(cand.item)
         stored_dt = parse_timestamp_utc(cand.item.created_at) or cand.effective_dt
         for sp in matched_snaps:
             first_dt = parse_timestamp_utc(sp["first_seen_utc"])
             if first_dt is not None and first_dt < stored_dt - timedelta(hours=2):
                 continue
-            if float(sp["max_engagement_total"]) >= float(min_external_engagement):
-                breakout_snaps.append(sp)
+            won = _engagement_won(sp, origin_platform)
+            if won >= float(min_external_engagement):
+                breakouts[sp["platform"]] = max(won, breakouts.get(sp["platform"], 0.0))
 
-        is_hit = bool(breakout_snaps)
+        is_hit = bool(breakouts)
         scored_proxy.append((cand.quant_score, is_hit))
         if is_hit:
             hit_cands.append(cand)
             if cand.quant_score < float(min_quant_floor):
-                top_sp = max(breakout_snaps, key=lambda s: s["max_engagement_total"])
                 missed_breakouts.append(
                     {
                         "bot_name": cand.item.bot_name,
@@ -300,8 +371,8 @@ def run_scoring_backtest(
                         "url": cand.item.url,
                         "relevance_score": cand.item.relevance_score,
                         "quant_score": cand.quant_score,
-                        "external_platforms": sorted({s["platform"] for s in breakout_snaps}),
-                        "max_external_engagement": round(float(top_sp["max_engagement_total"]), 1),
+                        "external_platforms": sorted(breakouts),
+                        "max_external_engagement": round(max(breakouts.values()), 1),
                     }
                 )
         else:
@@ -359,6 +430,7 @@ def run_scoring_backtest(
         },
         "snapshot_proxy_backtest": {
             "evaluated_items": n_eval,
+            "items_with_stored_embedding": items_with_embedding,
             "external_breakouts": n_hits,
             "base_rate": base_rate,
             "hit_mean_quant": round(sum(c.quant_score for c in hit_cands) / n_hits, 2) if n_hits else None,
@@ -419,7 +491,8 @@ def format_backtest_report(report: dict[str, Any]) -> str:
         [
             "",
             "3. Track 2B Offline Proxy Backtest (via `signal_snapshots`):",
-            f"  - Evaluated items ({report['window_days']['min_age_days']}d..{report['window_days']['max_age_days']}d old): {px['evaluated_items']}",
+            f"  - Evaluated items ({report['window_days']['min_age_days']}d..{report['window_days']['max_age_days']}d old): "
+            f"{px['evaluated_items']} ({px['items_with_stored_embedding']} with a stored embedding; the rest use word overlap only)",
             f"  - Downstream external breakouts: {px['external_breakouts']} (base rate: {px['base_rate'] * 100:.2f}%)",
             f"  - Quant score — Hit mean/med: {px['hit_mean_quant']} / {px['hit_median_quant']} | "
             f"Miss mean/med: {px['miss_mean_quant']} / {px['miss_median_quant']}",

@@ -321,6 +321,7 @@ class StateStore:
                         MAX(observed_at_utc) AS last_seen_utc,
                         MAX(score) AS max_score,
                         MAX(engagement_total) AS max_engagement_total,
+                        MIN(engagement_total) AS min_engagement_total,
                         MAX(engagement_rate_per_hour) AS max_rate_per_hour,
                         COUNT(*) AS obs_count
                     FROM signal_snapshots
@@ -338,6 +339,7 @@ class StateStore:
                         "last_seen_utc": str(r["last_seen_utc"]),
                         "max_score": float(r["max_score"] or 0.0),
                         "max_engagement_total": float(r["max_engagement_total"] or 0.0),
+                        "min_engagement_total": float(r["min_engagement_total"] or 0.0),
                         "max_rate_per_hour": float(r["max_rate_per_hour"] or 0.0),
                         "obs_count": int(r["obs_count"] or 0),
                     }

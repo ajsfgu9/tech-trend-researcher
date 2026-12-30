@@ -467,16 +467,34 @@ class EmbeddingEngine:
             )
             return None
 
+    def _cache_input(self, text: str) -> str:
+        return (text or "")[:4000].strip() or "N/A"
+
+    def _cache_keys(self, texts: list[str]) -> list[str]:
+        return [
+            StateStore.make_embedding_cache_key(self.openrouter_model, self.dimensions, self._cache_input(t))
+            for t in texts
+        ]
+
+    def stored_vectors(self, texts: list[str]) -> list[np.ndarray | None]:
+        """Vectors that earlier runs saved, `None` where there is none. Never calls the API."""
+        if self.state_store is None or not self._enable_flag:
+            return [None] * len(texts)
+        keys = self._cache_keys(texts)
+        out: list[np.ndarray | None] = []
+        for start in range(0, len(keys), 500):  # small chunks: parsed JSON floats take 8x the memory of float32
+            chunk = keys[start : start + 500]
+            cached = self.state_store.get_cached_embeddings(chunk)
+            out.extend(np.asarray(cached[k], dtype=np.float32) if k in cached else None for k in chunk)
+        return out
+
     def _embed_with_openrouter(
         self,
         texts: list[str],
     ) -> tuple[np.ndarray | None, str]:
         model_id = self.openrouter_model
-        normalized_texts = [((t or "")[:4000].strip() or "N/A") for t in texts]
-        keys = [
-            StateStore.make_embedding_cache_key(model_id, self.dimensions, t)
-            for t in normalized_texts
-        ]
+        normalized_texts = [self._cache_input(t) for t in texts]
+        keys = self._cache_keys(texts)
         cached = self.state_store.get_cached_embeddings(keys) if self.state_store else {}
 
         # Deduplicate missing keys within the same call so repeated texts are fetched only once

@@ -191,12 +191,15 @@ def open_readonly_sqlite(db_path: str, retries: int = 3) -> Iterator[sqlite3.Con
     )
 
 
+DEFAULT_MAX_ROWS_PER_BOT = 2000
+
+
 def load_bot_db_items(
     config: SourceDBConfig,
     lookback_hours: int = 336,
     min_relevance: float = 0.0,
     auto_detect_single_db: bool = True,
-    max_rows: int = 2000,
+    max_rows: int = DEFAULT_MAX_ROWS_PER_BOT,
 ) -> tuple[list[BotDBItem], str]:
     """Load and schema-normalize classified items from one upstream bot SQLite database."""
     resolved = resolve_db_path(config.db_path, auto_detect_single_db=auto_detect_single_db)
@@ -290,6 +293,7 @@ def load_all_bot_databases(
     lookback_hours: int = 336,
     min_relevance: float = 0.0,
     auto_detect_single_db: bool = True,
+    max_rows_per_bot: int = DEFAULT_MAX_ROWS_PER_BOT,
 ) -> tuple[list[BotDBItem], dict[str, dict[str, int | str]]]:
     """Load items from all configured bot DBs and return items + per-DB health summary."""
     all_items: list[BotDBItem] = []
@@ -301,6 +305,7 @@ def load_all_bot_databases(
             lookback_hours=lookback_hours,
             min_relevance=min_relevance,
             auto_detect_single_db=auto_detect_single_db,
+            max_rows=max_rows_per_bot,
         )
         all_items.extend(items)
         db_health[cfg.name] = {
