@@ -166,6 +166,12 @@ def _extract_signal_arxiv_ids(sig: ExternalSignal) -> set[str]:
     return ids
 
 
+def _hf_model_family(repo_id: str) -> str:
+    """`qwen/qwen3-8b` and `qwen/qwen3-32b` -> `qwen/qwen` (publisher + leading name)."""
+    org, _, name = repo_id.partition("/")
+    return f"{org}/{re.split(r'[^a-z]', name, maxsplit=1)[0]}"
+
+
 def _artifact_key(url: str) -> str:
     """Canonical underlying artifact key collapsing arXiv URL variants, http/https/www mirrors,
     trailing `/index.html` pages, and case variants on GitHub/Hugging Face paths."""
@@ -290,7 +296,9 @@ def _apply_exact_artifact_links(
         if len(uniq_idxs) < 2:
             continue
         if not linked:
-            sim_matrix = sim_matrix.copy()
+            # Keep look-alikes below 1.0 so an exact link always merges first, even against an
+            # identical embedding. (`np.minimum` also returns a copy.)
+            sim_matrix = np.minimum(sim_matrix, 0.999)
             linked = True
         for i in uniq_idxs:
             for j in uniq_idxs:
@@ -308,8 +316,11 @@ def _apply_hf_model_isolation(
     Hugging Face trending model cards share highly uniform metadata (`HF Model org/repo`,
     pipeline tags, library tags), which pushes unrelated models (Llama, Qwen, Mistral, etc.)
     above dense clustering cutoffs. Zeroing pairwise similarity between distinct HF model
-    repo IDs (unless they share an exact arXiv ID) stops false mega-clusters while still
-    letting each model merge freely with HN/GitHub/Bluesky/HF Papers discussing it.
+    repo IDs stops false mega-clusters while still letting each model merge freely with
+    HN/GitHub/Bluesky/HF Papers discussing it.
+
+    Only sizes of one release (same publisher, name family, and arXiv ID) may still merge. The
+    arXiv ID alone proves nothing: default model cards and benchmark lists cite the same papers.
     """
     hf_entries: list[tuple[int, str, set[str]]] = []
     for idx, sig in enumerate(signals):
@@ -329,7 +340,7 @@ def _apply_hf_model_isolation(
             idx_b, repo_b, arxiv_b = hf_entries[pos_b]
             if repo_a == repo_b:
                 continue
-            if arxiv_a and arxiv_b and (arxiv_a & arxiv_b):
+            if arxiv_a & arxiv_b and _hf_model_family(repo_a) == _hf_model_family(repo_b):
                 continue
             if not modified:
                 sim_matrix = sim_matrix.copy()

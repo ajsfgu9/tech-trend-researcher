@@ -21,6 +21,7 @@ from src.security_utils import (
     atomic_write_text,
     check_dotenv_permissions,
     is_safe_http_url,
+    parse_optional_bool,
     parse_strict_bool,
     redact_secrets,
     validate_gemini_model_id,
@@ -208,6 +209,10 @@ def test_llm_client_validates_gemini_model_id_strict_bool_and_cashtags() -> None
     assert parse_strict_bool("0") is False
     assert parse_strict_bool("true") is True
     assert parse_strict_bool(True) is True
+
+    assert [parse_optional_bool(v) for v in (True, "yes", 1)] == [True, True, True]
+    assert [parse_optional_bool(v) for v in (False, "No", "0", 0)] == [False, False, False, False]
+    assert [parse_optional_bool(v) for v in (None, "", "unsure", [], {})] == [None] * 5
 
     class StringFalseAndBadTagsSession:
         def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
