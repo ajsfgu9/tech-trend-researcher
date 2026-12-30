@@ -17,7 +17,13 @@ from src.external_collectors import collect_all_external_signals
 from src.llm_client import DualLLMClient
 from src.market_catalysts import retrieve_catalyst_db_context
 from src.matcher import match_db_items_to_external_trends, select_previral_standalone_picks
-from src.models import CollectorStatus, ExternalSignal, MarketCatalyst, SourceDBConfig
+from src.models import (
+    CollectorStatus,
+    ExternalSignal,
+    ExternalTrendCluster,
+    MarketCatalyst,
+    SourceDBConfig,
+)
 from src.security_utils import (
     atomic_write_text,
     check_dotenv_permissions,
@@ -34,6 +40,8 @@ from src.trend_detector import detect_external_trends
 
 log = logging.getLogger("tech-trend-researcher")
 
+DEFAULT_MAX_DISPLAY_HF_MODELS = 2
+
 
 def _configure_logging() -> None:
     level_name = os.getenv("LOG_LEVEL", "INFO").strip().upper()
@@ -43,6 +51,39 @@ def _configure_logging() -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
     install_log_redaction()
+
+
+def _select_diverse_display_trends(
+    all_external_trends: list[ExternalTrendCluster],
+    top_n: int,
+    max_single_platform_hf_models: int = DEFAULT_MAX_DISPLAY_HF_MODELS,
+) -> list[ExternalTrendCluster]:
+    """Select Output 1 display trends up to `top_n` while capping single-platform Hugging Face
+    model cards so distinct HF repos cannot crowd out other tech verticals.
+
+    - The full `all_external_trends` pool (e.g. top 60) remains untouched for Track 2A/2B/2C.
+    - Any Hugging Face model cluster that breaks out onto a second platform (HN, GitHub,
+      Techmeme, Bluesky, etc.) bypasses the single-platform cap automatically.
+    - Setting `max_single_platform_hf_models <= 0` disables the display cap.
+    """
+    if top_n <= 0 or not all_external_trends:
+        return []
+    cap = int(max_single_platform_hf_models)
+    if cap <= 0:
+        return all_external_trends[:top_n]
+
+    selected: list[ExternalTrendCluster] = []
+    hf_single_count = 0
+    for cluster in all_external_trends:
+        plats = {(p or "").strip().lower() for p in (cluster.platforms or []) if p}
+        if plats == {"hf_trending_models"}:
+            if hf_single_count >= cap:
+                continue
+            hf_single_count += 1
+        selected.append(cluster)
+        if len(selected) >= top_n:
+            break
+    return selected
 
 
 def _md_link(title: Any, url: Any, max_len: int) -> str:
@@ -244,11 +285,13 @@ def run_pipeline(
     db_lookback_hours: int = 336,
     top_n: int = 12,
     match_top_n: int = 60,
+    max_display_hf_models: int | None = None,
     cluster_similarity_threshold: float = 0.28,
     db_match_threshold: float = 0.18,
     dense_match_threshold: float = 0.58,
     min_db_relevance: float = 7.0,
     min_match_utility: float = 32.0,
+    min_dense_match_fit: float | None = None,
     match_mmr_lambda: float = 0.72,
     max_track2a_matches: int = 15,
     track2a_verdict_cache_hours: float | None = None,
@@ -265,6 +308,7 @@ def run_pipeline(
     previral_min_llm_score: float = 72.0,
     previral_min_blended_score: float = 65.0,
     previral_cohort_z_min: float = 1.0,
+    previral_dense_convergence_threshold: float | None = None,
     convergence_lookback_hours: int = 48,
     convergence_min_relevance: float = 7.5,
     convergence_min_publishers: int = 2,
@@ -284,6 +328,16 @@ def run_pipeline(
     state_store = StateStore(state_db_path)
     llm = llm_client or DualLLMClient()
     embedder = embedding_engine or EmbeddingEngine(state_store=state_store)
+
+    if max_display_hf_models is None:
+        try:
+            eff_max_display_hf = int(
+                os.getenv("MAX_DISPLAY_HF_MODELS", str(DEFAULT_MAX_DISPLAY_HF_MODELS))
+            )
+        except ValueError:
+            eff_max_display_hf = DEFAULT_MAX_DISPLAY_HF_MODELS
+    else:
+        eff_max_display_hf = int(max_display_hf_models)
 
     # Step 1: Strictly external live trend collection (L1 + L2 + L3)
     live_catalysts: list[MarketCatalyst] = []
@@ -328,11 +382,15 @@ def run_pipeline(
         similarity_threshold=cluster_similarity_threshold,
         top_n=max(top_n, match_top_n),
     )
-    display_trends = all_external_trends[:top_n]
+    display_trends = _select_diverse_display_trends(
+        all_external_trends,
+        top_n=top_n,
+        max_single_platform_hf_models=eff_max_display_hf,
+    )
     for cluster in display_trends[:max_llm_trend_analyses]:
         cluster.llm_analysis = llm.analyze_external_trend(cluster)
 
-    # Step 4A: Track 2A — Discovery-first Utility, TTL verdict cache & fail-closed MMR cross-matching
+    # Step 4A: Track 2A — Discovery-first Utility, hard dense fit gate, TTL verdict cache & fail-closed MMR
     db_matches = match_db_items_to_external_trends(
         external_trends=all_external_trends,
         db_items=db_items,
@@ -344,6 +402,7 @@ def run_pipeline(
         max_llm_verifications=max_llm_match_verifications,
         max_matches=max_track2a_matches,
         min_match_utility=min_match_utility,
+        min_dense_match_fit=min_dense_match_fit,
         mmr_lambda=match_mmr_lambda,
         verdict_cache_ttl_hours=track2a_verdict_cache_hours,
         verify_max_retries=llm_verify_max_retries,
@@ -395,6 +454,7 @@ def run_pipeline(
         min_llm_score=previral_min_llm_score,
         min_blended_score=previral_min_blended_score,
         cohort_z_min=previral_cohort_z_min,
+        dense_convergence_threshold=previral_dense_convergence_threshold,
     )
     db_matches["previral_standalone_picks"] = previral_picks
     db_matches["previral_count"] = len(previral_picks)
@@ -521,6 +581,12 @@ def main() -> None:
     def _execute(reason: str) -> None:
         raw_vr = os.getenv("LLM_VERIFY_MAX_RETRIES", "").strip()
         verify_retries = int(raw_vr) if raw_vr else None
+        raw_fit = os.getenv("MIN_DENSE_MATCH_FIT", "").strip()
+        min_dense_fit = float(raw_fit) if raw_fit else None
+        raw_hf_cap = os.getenv("MAX_DISPLAY_HF_MODELS", "").strip()
+        max_hf_disp = int(raw_hf_cap) if raw_hf_cap else None
+        raw_pv_conv = os.getenv("PREVIRAL_DENSE_CONVERGENCE_THRESHOLD", "").strip()
+        pv_conv_thresh = float(raw_pv_conv) if raw_pv_conv else None
         run_pipeline(
             db_configs=db_configs,
             state_db_path=state_db,
@@ -530,11 +596,13 @@ def main() -> None:
             db_lookback_hours=args.db_hours,
             top_n=args.top,
             match_top_n=int(os.getenv("MATCH_TOP_N_TRENDS", "60")),
+            max_display_hf_models=max_hf_disp,
             cluster_similarity_threshold=float(os.getenv("CLUSTER_SIMILARITY_THRESHOLD", "0.28")),
             db_match_threshold=float(os.getenv("DB_MATCH_THRESHOLD", "0.18")),
             dense_match_threshold=float(os.getenv("DENSE_MATCH_THRESHOLD", "0.58")),
             min_db_relevance=float(os.getenv("MIN_DB_RELEVANCE_SCORE", "7.0")),
             min_match_utility=float(os.getenv("MIN_MATCH_UTILITY", "32.0")),
+            min_dense_match_fit=min_dense_fit,
             match_mmr_lambda=float(os.getenv("MATCH_MMR_LAMBDA", "0.72")),
             max_track2a_matches=int(os.getenv("MAX_TRACK2A_MATCHES", "15")),
             track2a_verdict_cache_hours=float(os.getenv("TRACK2A_VERDICT_CACHE_HOURS", "6")),
@@ -551,6 +619,7 @@ def main() -> None:
             previral_min_llm_score=float(os.getenv("PREVIRAL_MIN_LLM_SCORE", "72.0")),
             previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "65.0")),
             previral_cohort_z_min=float(os.getenv("PREVIRAL_COHORT_Z_MIN", "1.0")),
+            previral_dense_convergence_threshold=pv_conv_thresh,
             convergence_lookback_hours=int(os.getenv("CONVERGENCE_LOOKBACK_HOURS", "48")),
             convergence_min_relevance=float(os.getenv("CONVERGENCE_MIN_RELEVANCE", "7.5")),
             convergence_min_publishers=int(os.getenv("CONVERGENCE_MIN_PUBLISHERS", "2")),

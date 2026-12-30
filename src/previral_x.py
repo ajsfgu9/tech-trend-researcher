@@ -27,16 +27,17 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      suppressing PR/survey anisotropy leakage smoothly without downgrading verified lexical rigor.
    - Convex Upstream Domain-Bot Conviction (0-14): smooth convex curve `14 * ((rel - 6.5) / 3.5)^1.35`
      giving `7.0+` items a fair entry path while decisively separating `9.0+` breakthroughs.
-   - Dense Multi-Source / Cross-Bot Convergence (0-11) & Balanced Multi-Bot Corpus Novelty vs.
-     14-Day Archive (0-10).
+   - Calibrated Dense Multi-Source / Cross-Bot Convergence (0-11, floor `0.78` aligned with
+     Track 2C and rising with persisted Track 2A `mu + 3*sigma`) & Balanced Multi-Bot Corpus
+     Novelty vs. 14-Day Archive (0-10).
    - Host-Aware Primary Research & Specialist Source Asymmetry (0-9).
    - Substance-Gated & Context-Aware X Liquidity Bridge (0-9): unlocked smoothly via continuous
      `substance_confidence` (no binary cliff at `-0.06`), capped at `2.0` for corporate PR
      or clear routine surveys, and guarded against robotics "arm", electrical "18A",
      "meta-learning", satellite "constellation", clinical "wet AMD", and "Rubin Observatory"
      false positives.
-   - X-Aligned Freshness Decay (0-11, H = 24h) + Macro Wave Adjacency (+4 / -4) +
-     External-Saturation Disqualification (drops stories already viral in Output 1) +
+   - X-Aligned Freshness Decay (0-11, H = 24h) + External-Saturation Disqualification
+     (drops stories already viral in Output 1; no inverted `0.34-0.58` adjacent-wave bonus) +
      Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22) + Routine Academic/Survey
      Dampener (-12 unless converged or refuted by dense breakthrough margin).
 
@@ -59,6 +60,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -504,6 +506,7 @@ DEFAULT_SEMANTIC_MARGIN_SCALE = 0.15
 MIN_SEMANTIC_MARGIN_SCALE = 0.10
 MAX_SEMANTIC_MARGIN_SCALE = 0.22
 MAX_ARCHIVE_NOVELTY_ITEMS = 3000
+DEFAULT_DENSE_CONVERGENCE_THRESHOLD = 0.78
 
 
 @dataclass
@@ -708,6 +711,28 @@ def _select_balanced_archive_items(
     return selected
 
 
+def _resolve_dense_convergence_threshold(
+    base_threshold: float,
+    state_store: StateStore | None,
+    model_id: str,
+    dimensions: int,
+) -> float:
+    """Resolve Track 2B dense convergence threshold (default 0.78, aligned with Track 2C).
+
+    Automatically adapts upward toward `mu + 3 * sigma` (capped at 0.90) whenever Track 2A's
+    persisted `similarity_calibration` indicates a more anisotropic embedding model.
+    """
+    floor = max(0.50, min(0.92, float(base_threshold)))
+    if state_store is not None and model_id and dimensions > 0:
+        persisted = state_store.get_similarity_calibration(model_id, dimensions)
+        if persisted is not None:
+            mu = float(persisted["bg_median"])
+            sigma = max(0.03, float(persisted["bg_sigma"]))
+            cal_thresh = min(0.90, mu + 3.0 * sigma)
+            return round(max(floor, cal_thresh), 4)
+    return round(floor, 4)
+
+
 def _build_semantic_eval_text(item: BotDBItem) -> str:
     """Compact full-context technical representation for Stage 3 dense contrastive prototype scoring."""
     parts = [
@@ -814,8 +839,8 @@ def _compute_similarity_blocks(
     surfaced_texts: list[str],
     external_trends: list[ExternalTrendCluster] | None,
     embedding_engine: EmbeddingEngine | None,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, bool]:
-    """Compute (fresh_vs_fresh, fresh_vs_archive, fresh_vs_surfaced, fresh_vs_external, is_dense)."""
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, bool, str, int]:
+    """Compute (fresh_vs_fresh, fresh_vs_archive, fresh_vs_surfaced, fresh_vs_external, is_dense, model_id, dims)."""
     n_fresh = len(fresh_texts)
     n_arch = len(archive_texts)
     n_surf = len(surfaced_texts)
@@ -823,7 +848,7 @@ def _compute_similarity_blocks(
     n_ext = len(ext_list)
 
     if n_fresh == 0:
-        return np.zeros((0, 0), dtype=np.float32), None, None, None, False
+        return np.zeros((0, 0), dtype=np.float32), None, None, None, False, "", 0
 
     # Try dense embeddings if configured (typically 100% SQLite cache hits after Track 2A)
     if embedding_engine is not None and embedding_engine.enabled:
@@ -835,6 +860,7 @@ def _compute_similarity_blocks(
             and db_dense.shape[0] == len(db_texts)
             and db_dense.shape[1] > 0
         ):
+            dense_dims = int(db_dense.shape[1])
             fresh_dense = db_dense[:n_fresh]
             arch_dense = db_dense[n_fresh : n_fresh + n_arch] if n_arch > 0 else None
             surf_dense = db_dense[n_fresh + n_arch :] if n_surf > 0 else None
@@ -874,7 +900,7 @@ def _compute_similarity_blocks(
                     ):
                         fresh_vs_ext = np.clip(fresh_dense @ ext_dense_try.T, 0.0, 1.0)
 
-            return fresh_vs_fresh, fresh_vs_arch, fresh_vs_surf, fresh_vs_ext, True
+            return fresh_vs_fresh, fresh_vs_arch, fresh_vs_surf, fresh_vs_ext, True, db_backend, dense_dims
 
     # Low-memory sparse TF-IDF fallback (safe on 1 GB VPS droplets)
     ext_texts = [t.match_text() for t in ext_list]
@@ -896,7 +922,7 @@ def _compute_similarity_blocks(
     fresh_vs_ext = (
         sparse_cosine_similarity_matrix(fresh_sp, ext_sp) if n_ext > 0 else None
     )
-    return fresh_vs_fresh, fresh_vs_arch, fresh_vs_surf, fresh_vs_ext, False
+    return fresh_vs_fresh, fresh_vs_arch, fresh_vs_surf, fresh_vs_ext, False, "tfidf_bm25", 0
 
 
 def _score_candidate(
@@ -910,6 +936,7 @@ def _score_candidate(
     is_dense: bool,
     proto_scores: tuple[float, float, float, float] | None = None,
     margin_scale: float = DEFAULT_SEMANTIC_MARGIN_SCALE,
+    dense_conv_thresh: float = DEFAULT_DENSE_CONVERGENCE_THRESHOLD,
 ) -> None:
     item = cand.item
     text = f"{item.title} {item.specific_tech} {item.bottleneck_addressed} {item.why_it_matters or ''} {item.thesis or ''}"
@@ -917,7 +944,7 @@ def _score_candidate(
     drivers: list[str] = []
 
     # Precompute independent multi-source / cross-bot convergence so survey gating stays consistent
-    conv_thresh = 0.68 if is_dense else 0.30
+    conv_thresh = float(dense_conv_thresh) if is_dense else 0.30
     distinct_sources = {item.source.lower() or item.bot_name}
     distinct_bots = {item.bot_name}
     for j, other in enumerate(all_fresh):
@@ -1088,7 +1115,7 @@ def _score_candidate(
     elif cand.age_hours <= 24.0:
         drivers.append(f"Fresh ({int(round(cand.age_hours))}h old)")
 
-    # --- 9. Macro Wave Adjacency (+4 / -4) & Hard External Saturation Guard ---
+    # --- 9. Hard External Saturation Guard (inverted 0.34-0.58 adjacent-wave bonus removed) ---
     wave_pts = 0.0
     cand.is_externally_saturated = False
     if fresh_vs_ext is not None and external_trends and fresh_vs_ext.shape[1] > 0:
@@ -1103,22 +1130,12 @@ def _score_candidate(
                 wave_pts = -18.0
             elif best_ext_sim >= 0.80:
                 wave_pts = -4.0
-            elif 0.34 <= best_ext_sim <= 0.58:
-                trend_mult = max(0.4, min(1.0, best_trend.trend_score / 85.0))
-                wave_pts = round(4.0 * trend_mult, 2)
-                cand.adjacent_trend_label = best_trend.label[:90]
-                drivers.append("Adjacent to active external wave")
         else:
             if best_ext_sim >= 0.62 and best_trend.trend_score >= 45.0:
                 cand.is_externally_saturated = True
                 wave_pts = -18.0
             elif best_ext_sim >= 0.55:
                 wave_pts = -4.0
-            elif 0.07 <= best_ext_sim <= 0.25:
-                trend_mult = max(0.4, min(1.0, best_trend.trend_score / 85.0))
-                wave_pts = round(4.0 * trend_mult, 2)
-                cand.adjacent_trend_label = best_trend.label[:90]
-                drivers.append("Adjacent to active external wave")
 
     # --- 10. Smooth Hybrid Semantic + Lexical PR-Fluff Guard (up to -22) & Survey Dampener (-12) ---
     lex_fluff_pen = min(22.0, 14.0 * len(fluff_hits)) if fluff_hits else 0.0
@@ -1272,6 +1289,7 @@ def select_previral_standalone_picks(
     min_llm_score: float = 72.0,
     min_blended_score: float = 65.0,
     cohort_z_min: float = 1.0,
+    dense_convergence_threshold: float | None = None,
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Track 2B: Surface ONLY genuine outlier fresh (<=72h) tech breakthroughs primed for X.
@@ -1285,6 +1303,19 @@ def select_previral_standalone_picks(
     excluded = exclude_urls or set()
     excluded_keys = {_url_dedup_key(u) for u in excluded if u}
     cooldown_cutoff = now - timedelta(hours=max(0, int(cooldown_hours)))
+
+    if dense_convergence_threshold is None:
+        try:
+            base_dense_conv = float(
+                os.getenv(
+                    "PREVIRAL_DENSE_CONVERGENCE_THRESHOLD",
+                    str(DEFAULT_DENSE_CONVERGENCE_THRESHOLD),
+                )
+            )
+        except ValueError:
+            base_dense_conv = DEFAULT_DENSE_CONVERGENCE_THRESHOLD
+    else:
+        base_dense_conv = float(dense_convergence_threshold)
 
     history = (
         state_store.get_previral_history(
@@ -1419,12 +1450,31 @@ def select_previral_standalone_picks(
     fresh_texts = [c.item.match_text() or c.item.url or "untitled" for c in fresh_candidates]
     archive_texts = [it.match_text() or it.url or "untitled" for it in archive_items]
     surfaced_texts = [r["match_text"] for r in active_surfaced_records]
-    fresh_vs_fresh, fresh_vs_arch, fresh_vs_surf, fresh_vs_ext, is_dense = _compute_similarity_blocks(
+    (
+        fresh_vs_fresh,
+        fresh_vs_arch,
+        fresh_vs_surf,
+        fresh_vs_ext,
+        is_dense,
+        dense_backend,
+        dense_dims,
+    ) = _compute_similarity_blocks(
         fresh_texts=fresh_texts,
         archive_texts=archive_texts,
         surfaced_texts=surfaced_texts,
         external_trends=external_trends,
         embedding_engine=embedding_engine,
+    )
+
+    eff_dense_conv_thresh = (
+        _resolve_dense_convergence_threshold(
+            base_threshold=base_dense_conv,
+            state_store=state_store,
+            model_id=dense_backend,
+            dimensions=dense_dims,
+        )
+        if is_dense
+        else DEFAULT_DENSE_CONVERGENCE_THRESHOLD
     )
 
     # Dense contrastive semantic quality projection (breakthrough vs. PR fluff / routine surveys)
@@ -1447,6 +1497,7 @@ def select_previral_standalone_picks(
             is_dense=is_dense,
             proto_scores=proto_score_rows[idx] if proto_score_rows is not None else None,
             margin_scale=margin_scale,
+            dense_conv_thresh=eff_dense_conv_thresh,
         )
 
     # Topic-level cooldown suppression against recently surfaced picks (unless convergence grew)

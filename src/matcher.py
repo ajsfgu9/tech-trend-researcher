@@ -26,6 +26,11 @@ Discovery-first architectural guarantees (zero arbitrary caps/quotas, zero circu
   above the calibrated baseline, with short-title denominator smoothing (`+2.0` IDF prior)
   and a semantic floor (`>= max(baseline, entry - 0.5 * sigma)`) so background noise cannot
   bypass `entry` via a single shared token.
+- Hard Dense Match-Fit Gate (`MIN_DENSE_MATCH_FIT=0.25`, bypassed for exact URL/arXiv matches):
+  Separates gating from additive utility ranking by requiring a non-trivial rescaled dense
+  fit (`s_fit_eff >= 0.25`) before Match Utility is scored, so zero-fit/near-zero-fit pairs
+  can never clear `MIN_MATCH_UTILITY=32.0` on trend momentum + bot relevance alone without
+  distorting legitimate match rankings or sparse TF-IDF fallback.
 - Exact-Artifact-First & Match-Fit-Anchored Pairing + Rescaled Discovery Utility:
   Each DB item pairs with its true matching external cluster anchored on exact canonical
   URL/arXiv identity and pure match fit (`0.75 * s_fit_eff + 0.25 * t_norm`, BEFORE
@@ -100,6 +105,7 @@ CALIBRATION_ENTRY_MAX = 0.85
 CALIBRATION_EMA_ALPHA = 0.25
 RESIDUAL_LEXICAL_BONUS_WEIGHT = 0.15
 SPECIFIC_LEXICAL_DENOM_PRIOR = 2.0
+DEFAULT_MIN_DENSE_MATCH_FIT = 0.25
 DEFAULT_TRACK2A_VERDICT_CACHE_HOURS = 6.0
 
 # Generic domain-wide tokens that appear across unrelated AI/hardware/software records and
@@ -603,6 +609,7 @@ def match_db_items_to_external_trends(
     max_llm_verifications: int = 15,
     max_matches: int = 15,
     min_match_utility: float = 32.0,
+    min_dense_match_fit: float | None = None,
     mmr_lambda: float = 0.72,
     cluster_precision_prior: float = 3.0,
     verdict_cache_ttl_hours: float | None = None,
@@ -620,6 +627,8 @@ def match_db_items_to_external_trends(
             "has_viral_db_matches": "NO",
             "matched_count": 0,
             "similarity_backend": "none",
+            "filtered_low_fit_count": 0,
+            "filtered_low_utility_count": 0,
             "summary": f"NO — {reason}",
             "matched_database_items": [],
             "llm_verification_failures": [],
@@ -636,6 +645,17 @@ def match_db_items_to_external_trends(
             eff_cache_ttl = DEFAULT_TRACK2A_VERDICT_CACHE_HOURS
     else:
         eff_cache_ttl = float(verdict_cache_ttl_hours)
+
+    if min_dense_match_fit is None:
+        try:
+            eff_min_dense_fit = float(
+                os.getenv("MIN_DENSE_MATCH_FIT", str(DEFAULT_MIN_DENSE_MATCH_FIT))
+            )
+        except ValueError:
+            eff_min_dense_fit = DEFAULT_MIN_DENSE_MATCH_FIT
+    else:
+        eff_min_dense_fit = float(min_dense_match_fit)
+    eff_min_dense_fit = max(0.0, min(0.95, eff_min_dense_fit))
 
     eff_verify_retries: int | None = verify_max_retries
     if eff_verify_retries is None:
@@ -753,7 +773,7 @@ def match_db_items_to_external_trends(
         )
         log.info(
             "Track 2A dense calibration [%s @ %dd | %s]: mu=%.3f sigma=%.3f -> "
-            "baseline=%.3f entry=%.3f drift=%.3f (samples=%d).",
+            "baseline=%.3f entry=%.3f drift=%.3f min_fit=%.2f (samples=%d).",
             backend,
             dense_dims,
             dense_cal.source,
@@ -762,6 +782,7 @@ def match_db_items_to_external_trends(
             dense_baseline,
             eff_threshold,
             zero_overlap_dense_floor,
+            eff_min_dense_fit,
             dense_cal.sample_count,
         )
     else:
@@ -795,6 +816,7 @@ def match_db_items_to_external_trends(
     ]
 
     best_by_artifact: dict[str, _MatchCandidate] = {}
+    below_fit_floor = 0
     below_utility_floor = 0
 
     for db_idx, item in enumerate(db_items):
@@ -869,6 +891,19 @@ def match_db_items_to_external_trends(
             if combined < eff_threshold:
                 continue
 
+            # Hard dense match-fit gate (bouncer): blocks zero/near-zero rescaled fit pairs from
+            # clearing the additive utility floor (32.0) solely on trend score + DB relevance.
+            if is_dense and not is_exact_artifact and eff_min_dense_fit > 0.0:
+                s_fit_check = _effective_match_fit(
+                    combined,
+                    eff_threshold=eff_threshold,
+                    is_dense=True,
+                    dense_baseline=dense_baseline,
+                )
+                if s_fit_check < eff_min_dense_fit:
+                    below_fit_floor += 1
+                    continue
+
             any_above_sim = True
             info_gain, corr_type = _compute_information_gain(
                 db_origin=db_origin,
@@ -938,6 +973,13 @@ def match_db_items_to_external_trends(
                     best_by_artifact[dedup_key] = best_cand
             elif any_above_sim:
                 below_utility_floor += 1
+
+    if below_fit_floor:
+        log.info(
+            "Track 2A dense fit gate (min_fit=%.2f) filtered %d weak/zero-fit pair(s) before utility scoring.",
+            eff_min_dense_fit,
+            below_fit_floor,
+        )
 
     if below_utility_floor:
         log.info(
@@ -1232,6 +1274,7 @@ def match_db_items_to_external_trends(
             "baseline": round(dense_cal.baseline, 4),
             "entry_threshold": round(dense_cal.entry_threshold, 4),
             "drift_guard": round(dense_cal.drift_guard, 4),
+            "min_dense_fit": round(eff_min_dense_fit, 4),
             "source": dense_cal.source,
             "sample_count": dense_cal.sample_count,
         }
@@ -1242,6 +1285,7 @@ def match_db_items_to_external_trends(
             "has_viral_db_matches": "YES",
             "matched_count": len(verified_matches),
             "similarity_backend": backend,
+            "filtered_low_fit_count": below_fit_floor,
             "filtered_low_utility_count": below_utility_floor,
             "verdict_cache_hits": cache_hits,
             "llm_verification_failures": llm_verification_failures,
@@ -1265,6 +1309,7 @@ def match_db_items_to_external_trends(
         "has_viral_db_matches": "NO",
         "matched_count": 0,
         "similarity_backend": backend,
+        "filtered_low_fit_count": below_fit_floor,
         "filtered_low_utility_count": below_utility_floor,
         "verdict_cache_hits": cache_hits,
         "llm_verification_failures": llm_verification_failures,

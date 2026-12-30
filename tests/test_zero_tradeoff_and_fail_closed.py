@@ -1,5 +1,6 @@
 """Regression tests for zero-trade-off scoring fixes, fail-closed retry-then-Telegram LLM
-verification (Track 2A & Catalyst), and TTL-based Track 2A verdict caching."""
+verification (Track 2A & Catalyst), TTL-based Track 2A verdict caching, Track 2A hard dense
+fit gating, Output 1 HF model display diversity cap, and calibrated Track 2B convergence."""
 
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from src.previral_x import (
     _score_source_asymmetry,
     select_previral_standalone_picks,
 )
-from src.researcher import run_pipeline
+from src.researcher import _select_diverse_display_trends, run_pipeline
 from src.similarity import EmbeddingEngine, tokenize_technical
 from src.specialist_convergence import detect_specialist_convergence
 from src.state_store import StateStore
@@ -892,3 +893,230 @@ def test_telegram_displays_all_5_catalysts_and_5_convergences_matching_cooldown(
     html_msg = format_telegram_report_html(payload, trigger_reason="test")
     assert "Catalyst Story Number 5" in html_msg
     assert "Convergence Wave Number 5" in html_msg
+
+
+def test_track2a_hard_dense_fit_gate_blocks_near_zero_fit_but_keeps_strong_and_exact(tmp_path) -> None:
+    """Hard dense fit gate (`s_fit_eff >= 0.25`) must block barely-above-entry noise pairs that
+    would otherwise clear `MIN_MATCH_UTILITY=32.0` via high trend_score + relevance, while keeping
+    genuine matches and exact URL/arXiv links."""
+    store = StateStore(str(tmp_path / "fit_gate.db"))
+    model_id = "qwen/qwen3-embedding-8b"
+    # Persist calibration: mu=0.50, sigma=0.04 -> baseline=0.54, entry=0.58, drift=0.62
+    store.update_similarity_calibration(
+        model_id=model_id,
+        dimensions=4,
+        observed_median=0.50,
+        observed_sigma=0.04,
+        sample_count=500,
+    )
+
+    trend = _make_cluster(
+        cid="ext_hot_trend",
+        title="TSMC CoWoS-L interposer warpage yield study",
+        url="https://news.ycombinator.com/item?id=50100",
+        platforms=["hacker_news"],
+        trend_score=85.0,
+        centroid=[1.0, 0.0, 0.0, 0.0],
+        backend=model_id,
+    )
+    # 1. Barely-above-entry weak pair: sem_sim=0.58 -> combined=0.58 -> s_fit=(0.58-0.54)/0.46 = 0.087 (<0.25)
+    #    Without fit gate, utility = 100*(0.52*0.087 + 0.26*0.85 + 0.22*0.90) = 46.4 >= 32.0!
+    weak_noise = _make_item(
+        1,
+        url="https://example.com/weak-noise",
+        title="TSMC quarterly dividend update",
+        tech="TSMC",
+        bottleneck="Corporate finance",
+        rel=9.5,
+    )
+    # 2. Genuine strong match: sem_sim=0.74 -> s_fit=(0.74-0.54)/0.46 = 0.435 (>=0.25) -> MUST pass
+    strong_match = _make_item(
+        2,
+        url="https://semiengineering.com/cowos-l-strong",
+        title="TSMC CoWoS-L Interposer Warpage Yield Breakdown",
+        tech="TSMC CoWoS-L",
+        bottleneck="CoWoS-L interposer warpage",
+        rel=8.8,
+    )
+    # 3. Exact URL artifact with low dense cosine (0.20) -> exact link MUST bypass dense fit gate
+    exact_match = _make_item(
+        3,
+        url="https://news.ycombinator.com/item?id=50100",
+        title="Short paraphrased title",
+        source="Specialist RSS",
+        source_type="specialist_rss",
+        tech="Packaging",
+        bottleneck="Yield",
+        rel=8.5,
+    )
+
+    vec_map = {
+        weak_noise.match_text(): [0.58, float(np.sqrt(1.0 - 0.58**2)), 0.0, 0.0],
+        strong_match.match_text(): [0.74, 0.0, float(np.sqrt(1.0 - 0.74**2)), 0.0],
+        exact_match.match_text(): [0.20, 0.0, 0.0, float(np.sqrt(1.0 - 0.20**2))],
+    }
+
+    class FitGateEmbedder:
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            return np.asarray([vec_map[t] for t in texts], dtype=np.float32), model_id
+
+    res = match_db_items_to_external_trends(
+        external_trends=[trend],
+        db_items=[weak_noise, strong_match, exact_match],
+        embedding_engine=FitGateEmbedder(),  # type: ignore[arg-type]
+        llm_client=None,
+        state_store=store,
+        min_match_utility=32.0,
+        min_dense_match_fit=0.25,
+    )
+    matched_ids = {m["db_item_id"] for m in res["matched_database_items"]}
+    assert 1 not in matched_ids
+    assert 2 in matched_ids
+    assert 3 in matched_ids
+    assert res["filtered_low_fit_count"] == 1
+
+
+def test_output1_display_diversity_cap_limits_single_platform_hf_models_only() -> None:
+    """Output 1 display cap must limit single-platform `hf_trending_models` clusters to 2,
+    while allowing multi-platform viral HF models and non-HF verticals through."""
+    clusters = [
+        _make_cluster("hf_1", "HF Model org/ModelA", "https://huggingface.co/org/ModelA", platforms=["hf_trending_models"], trend_score=90.0),
+        _make_cluster("hf_2", "HF Model org/ModelB", "https://huggingface.co/org/ModelB", platforms=["hf_trending_models"], trend_score=88.0),
+        _make_cluster("hf_3", "HF Model org/ModelC", "https://huggingface.co/org/ModelC", platforms=["hf_trending_models"], trend_score=86.0),
+        _make_cluster("hf_4", "HF Model org/ModelD", "https://huggingface.co/org/ModelD", platforms=["hf_trending_models"], trend_score=84.0),
+        _make_cluster("hf_viral", "HF Model Qwen/Qwen3-Breakout", "https://huggingface.co/Qwen/Qwen3-Breakout", platforms=["hacker_news", "hf_trending_models"], trend_score=82.0),
+        _make_cluster("hn_semi", "TSMC CoWoS-L packaging limits", "https://news.ycombinator.com/item?id=1", platforms=["hacker_news"], trend_score=75.0),
+        _make_cluster("gh_quantum", "Fault-tolerant qLDPC decoder", "https://github.com/org/qldpc", platforms=["github"], trend_score=70.0),
+    ]
+
+    display = _select_diverse_display_trends(clusters, top_n=5, max_single_platform_hf_models=2)
+    ids = [c.cluster_id for c in display]
+    assert ids == ["hf_1", "hf_2", "hf_viral", "hn_semi", "gh_quantum"]
+    assert "hf_3" not in ids and "hf_4" not in ids
+
+
+def test_track2b_convergence_raised_to_078_and_inverted_wave_bonus_removed(tmp_path) -> None:
+    """Track 2B must reject false dense convergence at 0.72, count true convergence at 0.80,
+    adapt upward from persisted Track 2A calibration, and award 0 wave_adjacency at 0.45."""
+    now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+    fresh = (now - timedelta(hours=2)).isoformat()
+    model_id = "qwen/qwen3-embedding-8b"
+
+    item_a = _make_item(
+        1,
+        bot_name="ai_hardware",
+        url="https://arxiv.org/abs/2612.11111",
+        title="Monolithic Silicon Photonics Switch Cuts NVLink Energy 46% at 3.2 Tbps",
+        source="arXiv / physics.optics",
+        source_type="research",
+        published_at=fresh,
+        tech="Silicon photonics switch",
+        bottleneck="Optical interconnect power wall on NVIDIA clusters",
+        rel=9.5,
+        why="Measured 46% lower energy per bit (1.1 pJ/bit) in tape-out silicon.",
+    )
+    # Unrelated item at 0.72 cosine to item_a (above old 0.68, below new 0.78)
+    item_unrelated = _make_item(
+        2,
+        bot_name="frontier_deeptech",
+        url="https://www.nature.com/articles/s41586-026-99999-1",
+        title="CRISPR Prime Editing Restores Retinal Enzyme Activity 38% in Phase 2 Trial",
+        source="Nature",
+        source_type="research",
+        published_at=fresh,
+        tech="CRISPR prime editing",
+        bottleneck="In vivo retinal gene delivery efficacy",
+        rel=9.4,
+        why="Phase 2 clinical trial verified 38% enzyme restoration.",
+    )
+    # Genuine corroborating report at 0.80 cosine to item_a (above 0.78, below 0.78 dedup? Wait: dedup is 0.78; use 0.81 and check item_a keeps conv=2)
+    item_corrob = _make_item(
+        3,
+        bot_name="ai_software_stack",
+        url="https://semiengineering.com/silicon-photonics-nvlink-46pct",
+        title="Foundry Teardown Confirms 46% Lower NVLink Optical Power at 3.2 Tbps",
+        source="Semiconductor Engineering",
+        source_type="specialist_rss",
+        published_at=fresh,
+        tech="Silicon photonics switch",
+        bottleneck="Optical interconnect power wall on NVIDIA clusters",
+        rel=8.9,
+        why="Independent teardown confirms 1.1 pJ/bit at 3.2 Tbps.",
+    )
+
+    ext_llm_trend = _make_cluster(
+        cid="ext_llm_wave",
+        title="New open-weight LLM inference benchmark",
+        url="https://news.ycombinator.com/item?id=60001",
+        platforms=["hacker_news"],
+        trend_score=85.0,
+        # Unrelated external trend sitting at cosine 0.45 to item_unrelated (old 0.34-0.58 band)
+        centroid=[0.0, 0.45, float(np.sqrt(1.0 - 0.45**2)), 0.0],
+        backend=model_id,
+    )
+
+    v_a = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    # dot(v_a, v_unrel) = 0.72; dot(v_unrel, ext) = 0.72*0 + 0.6939*0.45 ≈ 0.312 -> let's set exact dot=0.45 with ext!
+    # Use 4D:
+    # ext   = [0.0, 0.0, 1.0, 0.0]
+    # v_a   = [1.0, 0.0, 0.0, 0.0]  (dot with ext = 0.0)
+    # v_unr = [0.72, 0.0, 0.45, sqrt(1 - 0.72^2 - 0.45^2)] -> dot(v_a, v_unr)=0.72, dot(v_unr, ext)=0.45!
+    # v_cor = [0.80, sqrt(1 - 0.80^2), 0.0, 0.0] -> dot(v_a, v_cor)=0.80!
+    ext_llm_trend.centroid_embedding = [0.0, 0.0, 1.0, 0.0]
+    v_unr = np.array([0.72, 0.0, 0.45, float(np.sqrt(1.0 - 0.72**2 - 0.45**2))], dtype=np.float32)
+    v_cor = np.array([0.80, float(np.sqrt(1.0 - 0.80**2)), 0.0, 0.0], dtype=np.float32)
+
+    class GeometryEmbedder:
+        enabled = True
+
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            out = []
+            for t in texts:
+                low = t.lower()
+                if "crispr" in low:
+                    out.append(v_unr)
+                elif "teardown" in low:
+                    out.append(v_cor)
+                elif "photonics" in low:
+                    out.append(v_a)
+                else:
+                    # Static prototype queries or external texts: orthogonal unit vector
+                    out.append(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
+            return np.asarray(out, dtype=np.float32), model_id
+
+    # 1. Default 0.78 threshold: item_a gets convergence=2 (with item_corrob at 0.80, NOT item_unrelated at 0.72),
+    #    item_unrelated gets convergence=1 and wave_adjacency=0.0 (no free +4 at 0.45 cosine!)
+    picks = select_previral_standalone_picks(
+        db_items=[item_a, item_unrelated, item_corrob],
+        external_trends=[ext_llm_trend],
+        embedding_engine=GeometryEmbedder(),  # type: ignore[arg-type]
+        llm_client=None,
+        min_quant_score=10.0,
+        now_utc=now,
+    )
+    by_id = {p["db_item_id"]: p for p in picks}
+    assert by_id[1]["convergence_count"] == 2
+    assert by_id[2]["convergence_count"] == 1
+    assert by_id[2]["x_signal_breakdown"]["wave_adjacency"] == 0.0
+    assert by_id[2]["adjacent_external_trend"] == ""
+
+    # 2. Persisted hyper-anisotropic calibration (mu=0.72, sigma=0.04 -> mu+3*sigma=0.84 > 0.78)
+    #    auto-raises convergence floor to 0.84 so 0.80 pair no longer counts as convergence.
+    cal_store = StateStore(str(tmp_path / "hyper_cal.db"))
+    cal_store.update_similarity_calibration(
+        model_id=model_id,
+        dimensions=4,
+        observed_median=0.72,
+        observed_sigma=0.04,
+        sample_count=500,
+    )
+    picks_cal = select_previral_standalone_picks(
+        db_items=[item_a, item_corrob],
+        external_trends=[ext_llm_trend],
+        embedding_engine=GeometryEmbedder(),  # type: ignore[arg-type]
+        state_store=cal_store,
+        llm_client=None,
+        min_quant_score=10.0,
+        now_utc=now,
+    )
+    assert picks_cal[0]["convergence_count"] == 1
