@@ -16,7 +16,7 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
 2. Primary-Fact-Grounded Dense-Semantic Breakthrough × X Phoenix Quantitative Score (0-100 pts):
    - Evaluates regex mechanisms, hard metrics, empirical rigor, PR fluff, and entity cashtags
      strictly on **primary factual fields** (`title`, `specific_tech`, `bottleneck_addressed`,
-     `raw_summary`) — never allowing upstream bots' subjective `why_it_matters`/`thesis`
+     HTML-stripped `raw_summary`) — never allowing upstream bots' subjective `why_it_matters`/`thesis`
      commentary to fabricate metrics or swing scores.
    - Semantic Breakthrough & Technical Depth (0-20): projects each fresh candidate (raw
      primary document text) onto cached, instruction-prefixed (`Instruct:/Query:`) dense
@@ -32,10 +32,10 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      `7.0 -> 0.0`, `8.0 -> 2.5`, `9.0 -> 9.5`, `10.0 -> 14.0` (piecewise-linear interpolation).
    - Model-Calibrated Dense Pairwise Thresholds: reuses Track 2A's persisted `similarity_calibration`
      (plus empirical off-diagonal `fresh_vs_fresh` MAD calibration on pools >= 15) across ALL
-     dense similarity gates — convergence, fresh-cluster dedup, topic cooldown, archive novelty,
-     and external saturation — so anisotropic embedding models never trigger false 11/11
-     convergence or over-dedup unrelated items. Dedup and cooldown share the convergence
-     cut-off, so a story confirmed by two outlets is sent once.
+     dense similarity gates — convergence (`>=0.78`), topic cooldown (`>=0.84`), fresh-cluster
+     dedup (`>=0.86`), archive novelty, and external saturation — keeping topic cooldown and
+     dedup strictly above convergence so distinct breakthroughs in narrow verticals are never
+     silenced while Stage 2 LLM avoids duplicate-story picks.
    - Host-Aware Primary Research & Specialist Source Asymmetry (0-9).
    - Substance-Gated & Context-Aware X Liquidity Bridge (0-9): unlocked smoothly via continuous
      `substance_confidence`, capped at `2.0` for corporate PR or routine surveys, and guarded
@@ -43,7 +43,8 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      clinical "wet AMD", and "Rubin Observatory" false positives.
    - X-Aligned Freshness Decay (0-11, H = 24h) + External-Saturation Disqualification
      (drops stories already viral in Output 1; no inverted `0.34-0.58` adjacent-wave bonus) +
-     Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22) + Routine Academic/Survey
+     Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22, scoped to headline + lead
+     sentence so RSS footers never penalize technical stories) + Routine Academic/Survey
      Dampener (-12 unless converged or refuted by dense breakthrough margin).
 
 3. Fixed-Reference 72h Statistical Outlier Gate + No-Backfill Cooldown & Rejection Memory:
@@ -519,10 +520,8 @@ MIN_SEMANTIC_MARGIN_SCALE = 0.10
 MAX_SEMANTIC_MARGIN_SCALE = 0.22
 MAX_ARCHIVE_NOVELTY_ITEMS = 3000
 DEFAULT_DENSE_CONVERGENCE_THRESHOLD = 0.78
-# "Same story" has one cut-off. If dedup or cooldown asked for more similarity than convergence, two
-# outlets could confirm each other and still go out as two picks (same-story pairs: 0.78-0.92 on Qwen3).
-DEFAULT_DENSE_DEDUP_THRESHOLD = DEFAULT_DENSE_CONVERGENCE_THRESHOLD
-DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD = DEFAULT_DENSE_CONVERGENCE_THRESHOLD
+DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD = 0.84
+DEFAULT_DENSE_DEDUP_THRESHOLD = 0.86
 DEFAULT_DENSE_NOVELTY_LOW = 0.55
 DEFAULT_DENSE_NOVELTY_HIGH = 0.92
 DEFAULT_DENSE_EXT_SAT_SOFT = 0.80
@@ -789,10 +788,13 @@ def _resolve_track2b_dense_thresholds(
     and (when `n_fresh >= 15`) the empirical off-diagonal `fresh_vs_fresh` background.
 
     Reuses Track 2A's `_calibration_from_stats` and `_estimate_dense_background` so every
-    Track 2B dense gate — convergence, fresh-cluster dedup, topic cooldown, archive novelty,
+    Track 2B dense gate — convergence, topic cooldown, fresh-cluster dedup, archive novelty,
     and external saturation — scales consistently with the active embedding model (e.g.
     `qwen/qwen3-embedding-8b`) and preserves strict ordering:
-        `novelty_low < convergence <= topic_cooldown <= dedup <= novelty_high`.
+        `novelty_low < convergence < topic_cooldown <= dedup <= novelty_high`
+    so distinct breakthroughs in narrow micro-niches are never silently suppressed by
+    72h topic cooldown or over-merged in Stage 1 dedup (while Stage 2 LLM avoids duplicate
+    story selection across the 12-item shortlist).
     """
     from src.matcher import _calibration_from_stats, _estimate_dense_background
 
@@ -828,7 +830,7 @@ def _resolve_track2b_dense_thresholds(
                 sample_count=n_pairs,
             )
 
-    # DB-vs-DB gates (convergence, dedup, topic cooldown, archive novelty) adopt the stricter
+    # DB-vs-DB gates (convergence, topic cooldown, dedup, archive novelty) adopt the stricter
     # of Track 2A's persisted calibration and the live fresh_vs_fresh off-diagonal distribution
     # so higher within-domain background similarity cannot trigger false convergence or over-dedup.
     cal_db = cal_2a
@@ -837,25 +839,32 @@ def _resolve_track2b_dense_thresholds(
 
     if cal_db is not None:
         convergence = min(0.90, max(conv_floor, cal_db.drift_guard))
-        novelty_high = min(
-            0.96,
+        topic_cooldown = min(
+            0.93,
             max(
-                DEFAULT_DENSE_NOVELTY_HIGH,
-                convergence + 0.12,
-                cal_db.drift_guard + cal_db.bg_sigma + 0.06,
+                DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD,
+                convergence + 0.04,
+                cal_db.drift_guard + 0.75 * cal_db.bg_sigma,
             ),
         )
+        dedup = min(
+            0.94,
+            max(
+                DEFAULT_DENSE_DEDUP_THRESHOLD,
+                convergence + 0.06,
+                cal_db.drift_guard + cal_db.bg_sigma,
+            ),
+        )
+        novelty_high = min(0.96, max(DEFAULT_DENSE_NOVELTY_HIGH, dedup + 0.06))
         novelty_low = min(novelty_high - 0.10, max(0.45, cal_db.entry_threshold))
         source = cal_db.source
     else:
         convergence = conv_floor
-        novelty_high = min(0.96, max(DEFAULT_DENSE_NOVELTY_HIGH, convergence + 0.12))
+        topic_cooldown = min(0.93, max(DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD, convergence + 0.04))
+        dedup = min(0.94, max(DEFAULT_DENSE_DEDUP_THRESHOLD, convergence + 0.06))
+        novelty_high = min(0.96, max(DEFAULT_DENSE_NOVELTY_HIGH, dedup + 0.06))
         novelty_low = min(novelty_high - 0.10, DEFAULT_DENSE_NOVELTY_LOW)
         source = "default"
-
-    # Follow convergence upward, but never drop below 0.78 when an operator lowers its floor.
-    dedup = max(DEFAULT_DENSE_DEDUP_THRESHOLD, convergence)
-    topic_cooldown = max(DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD, convergence)
 
     # External saturation compares DB items against external Output 1 centroids — the exact same
     # cross-distribution calibrated by Track 2A (`cal_2a`).
@@ -1134,7 +1143,7 @@ def _score_candidate(
 ) -> None:
     item = cand.item
     # Score strictly on primary factual fields (title, specific_tech, bottleneck_addressed,
-    # raw_summary) so upstream bot commentary (`why_it_matters`/`thesis`) cannot fabricate evidence.
+    # HTML-stripped raw_summary) so upstream bot commentary cannot fabricate evidence.
     text = _build_primary_evidence_text(item)
     low = text.lower()
     drivers: list[str] = []
