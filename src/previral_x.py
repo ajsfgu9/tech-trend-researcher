@@ -15,15 +15,14 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
 
 2. Primary-Fact-Grounded Dense-Semantic Breakthrough × X Phoenix Quantitative Score (0-100 pts):
    - Evaluates regex mechanisms, hard metrics, empirical rigor, PR fluff, and entity cashtags
-     strictly on **primary factual fields** (`title`, `specific_tech`, `bottleneck_addressed`,
-     HTML-stripped `raw_summary`) — never allowing upstream bots' subjective `why_it_matters`/`thesis`
-     commentary to fabricate metrics or swing scores.
+     strictly on **primary factual fields** (`title`, `specific_tech`, substantive
+     `bottleneck_addressed`, HTML-stripped `raw_summary`) — never allowing upstream bots'
+     subjective `why_it_matters`/`thesis` commentary or bare category enum labels to fabricate
+     metrics or swing scores.
    - Semantic Breakthrough & Technical Depth (0-20): projects each fresh candidate (raw
      primary document text) onto cached, instruction-prefixed (`Instruct:/Query:`) dense
      contrastive prototype banks (6 multi-vertical breakthrough anchors vs. PR-fluff and
-     routine-survey negative anchors) with symmetric hardware/systems bottleneck vocabulary
-     (e.g., `power`, `energy`, `cooling`, `voltage`, `memory`, `packaging` treated symmetrically
-     with `thermal`).
+     routine-survey negative anchors) with symmetric hardware/systems bottleneck vocabulary.
    - Empirical Proof & Copy-Link / DM-Share Density (0-16): hard numeric/unit step-change
      extraction (`>=20%`, `>=2x`, `TB/s`, `GW/MW`, `Phase 2/3`, `qubits`, `sub-2nm`) paired
      with contrastive dense semantic empirical/open-artifact proof scoring (`proof_sim - neg_sim`).
@@ -35,9 +34,8 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      dense similarity gates — convergence (`>=0.78`), topic cooldown (`>=0.84`), fresh-cluster
      dedup (`>=0.86`), archive novelty, and external saturation — keeping topic cooldown and
      dedup strictly above convergence so distinct breakthroughs in narrow verticals are never
-     silenced while Stage 2 LLM avoids duplicate-story picks (it sees which shortlisted items, and which
-     alert already sent, may be the same story). One publisher counts as one source, and a confirmation
-     between two outlets is paid once, to the stronger item.
+     silenced while Stage 2 LLM avoids duplicate-story picks. One publisher counts as one source,
+     and a confirmation between two outlets is paid once, to the stronger item.
    - Host-Aware Primary Research & Specialist Source Asymmetry (0-9).
    - Substance-Gated & Context-Aware X Liquidity Bridge (0-9): unlocked smoothly via continuous
      `substance_confidence`, capped at `2.0` for corporate PR or routine surveys, and guarded
@@ -47,8 +45,8 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      (drops stories already viral in Output 1; no inverted `0.34-0.58` adjacent-wave bonus) +
      Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22, scoped to the headline and to a
      partnership announced in the story's first sentence, so RSS footers and passing mentions of a
-     partner never penalize technical stories) + Routine Academic/Survey
-     Dampener (-12 unless converged or refuted by dense breakthrough margin).
+     partner never penalize technical stories) + Routine Academic/Survey Dampener (-12 unless
+     converged or refuted by dense breakthrough margin).
 
 3. Fixed-Reference 72h Statistical Outlier Gate + No-Backfill Cooldown & Rejection Memory:
    - Computes robust cohort median + MAD z-scores across the FULL deduplicated 72h pool
@@ -361,7 +359,7 @@ PARTNERSHIP_NEWS_RE = re.compile(rf"\b(?:{_PARTNERSHIP_NEWS})\b", re.IGNORECASE)
 # Corporate PR fluff patterns that trigger X's `not_interested` (-61.8) / `mute` (-58.8) suppression
 PR_FLUFF_RE = re.compile(
     rf"\b(?:{_PARTNERSHIP_NEWS}|"
-    r"partner(?:s|ed|ing)?\s+(?:with|to|on)|teams?\s+up\s+with|joins?\s+forces|collaborates?\s+with"
+    r"partners?\s+with|partnering\s+with|teams?\s+up\s+with|collaborates?\s+with"
     r"|signs\s+(?:mou|memorandum|agreement|deal)"
     r"|joins board|board of directors"
     r"|names new|appoints|appointed as|webinar|podcast|fireside chat|panel discussion"
@@ -406,6 +404,34 @@ _AUTO_GH_TAG_RE = re.compile(
 )
 
 _ALREADY_ON_X_HOSTS = frozenset({"x.com", "twitter.com", "mobile.twitter.com", "mobile.x.com"})
+
+# Bare upstream taxonomy enum labels stored in `bottleneck_addressed` (e.g. "compute", "power",
+# "memory bandwidth"). Excluding ONLY these bare enum labels prevents "memory bandwidth" from
+# outscoring "compute" on identical articles while preserving concise real bottlenecks such as
+# "CoWoS-L warpage" or "HBM4 yield cliff".
+_GENERIC_BOTTLENECK_ENUMS = frozenset(
+    {
+        "compute",
+        "memory",
+        "memory bandwidth",
+        "interconnect",
+        "power",
+        "thermal",
+        "cooling",
+        "energy",
+        "quantization",
+        "packaging",
+        "latency",
+        "throughput",
+        "scaling",
+        "networking",
+        "storage",
+        "software",
+        "hardware",
+        "general",
+        "other",
+    }
+)
 
 PRIMARY_HIGH_ASYMMETRY_SOURCES: tuple[str, ...] = (
     "arxiv",
@@ -948,7 +974,9 @@ def _resolve_dense_convergence_threshold(
 def _story_lead(raw_summary: str) -> str:
     """First sentence of the story itself, without the byline and tags stored in front of it."""
     text = strip_html(raw_summary).strip()
-    text = text[_FEED_PREFIX_RE.match(text).end() :]
+    m = _FEED_PREFIX_RE.match(text)
+    if m is not None:
+        text = text[m.end() :]
     # Anything shorter than 30 characters is a dateline or an abbreviation (`SAN JOSE, Calif. Acme ..`).
     end = next((m.end() for m in _SENTENCE_END_RE.finditer(text) if m.start() >= 30), len(text))
     return text[: min(end, 400)]
@@ -957,15 +985,18 @@ def _story_lead(raw_summary: str) -> str:
 def _build_primary_evidence_text(item: BotDBItem) -> str:
     """Build primary factual text strictly from source/structured fields (never upstream bot notes).
 
-    Excludes `why_it_matters` and `thesis` so rewording upstream bot commentary cannot fabricate
-    metrics, mechanism hits, or cashtags in Track 2B quantitative scoring.
+    Excludes `why_it_matters`, `thesis`, and bare upstream category enum labels (`compute`,
+    `power`, `memory bandwidth`, etc.) while keeping concise substantive bottlenecks
+    (e.g. `CoWoS-L warpage`, `HBM4 yield cliff`).
     """
     bottleneck = (item.bottleneck_addressed or "").strip()
+    substantive_bottleneck = (
+        bottleneck if bottleneck and bottleneck.lower() not in _GENERIC_BOTTLENECK_ENUMS else ""
+    )
     parts = [
         item.title,
         item.specific_tech,
-        # Short values are the bots' own category labels ("power", "compute"), not a finding.
-        bottleneck if len(bottleneck) >= MIN_BOTTLENECK_FINDING_CHARS else "",
+        substantive_bottleneck,
         strip_html(item.raw_summary),
     ]
     return " ".join(p.strip() for p in parts if p and p.strip())
@@ -1183,7 +1214,7 @@ def _score_candidate(
     credit_convergence: bool = True,
 ) -> None:
     item = cand.item
-    # Score strictly on primary factual fields (title, specific_tech, bottleneck_addressed,
+    # Score strictly on primary factual fields (title, specific_tech, substantive bottleneck,
     # HTML-stripped raw_summary) so upstream bot commentary cannot fabricate evidence.
     text = _build_primary_evidence_text(item)
     low = text.lower()
@@ -1892,22 +1923,6 @@ def select_previral_standalone_picks(
 
     shortlist = _build_merit_shortlist(qualifying_pool, limit=12)
     by_cid = {c.item.composite_id: c for c in shortlist}
-
-    def _look_alikes(cand: _FreshCandidate) -> tuple[list[str], str]:
-        """Shortlisted items, and the closest alert already sent, that may cover the same story."""
-        row = orig_indices[cand.item.composite_id]
-        twins = [
-            cid
-            for cid in by_cid
-            if cid != cand.item.composite_id and float(fresh_vs_fresh[row, orig_indices[cid]]) >= same_story_thresh
-        ]
-        if fresh_vs_surf is None or fresh_vs_surf.shape[1] == 0:
-            return twins, ""
-        best = int(np.argmax(fresh_vs_surf[row]))
-        is_near = float(fresh_vs_surf[row, best]) >= same_story_thresh
-        return twins, str(active_surfaced_records[best]["title"]) if is_near else ""
-
-    look_alikes = {cid: _look_alikes(c) for cid, c in by_cid.items()}
     shortlist_items = [c.item for c in shortlist]
     candidate_context: dict[str, dict[str, Any]] = {
         c.item.composite_id: {
@@ -1919,8 +1934,6 @@ def select_previral_standalone_picks(
             "corpus_novelty_pct": int(round(c.corpus_novelty * 100)),
             "target_cashtags": c.cashtags,
             "adjacent_external_trend": c.adjacent_trend_label,
-            "possible_same_story": look_alikes[c.item.composite_id][0],
-            "similar_alert_sent": look_alikes[c.item.composite_id][1],
         }
         for c in shortlist
     }

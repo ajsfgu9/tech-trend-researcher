@@ -285,12 +285,11 @@ _RUBIN_NVIDIA_CTX_RE = re.compile(
     re.IGNORECASE,
 )
 
-
 # Names only NVIDIA's Rubin products use; the observatory also has GPUs, racks and data centers.
 _RUBIN_PRODUCT_RE = re.compile(r"\b(?:nvidia|blackwell|nvl\s?\d+|cpx|vr200|rubin\s+ultra)\b", re.IGNORECASE)
 
 # Company names that are also ordinary words: `5 micron pitch`, `release cadence`, `threat intel`,
-# an NVIDIA `Tesla T4` card or a `3 tesla` magnet, `Blackwell dominance` in statistics.
+# an NVIDIA `Tesla T4`/`V100` card or a `3 tesla` magnet, `Blackwell dominance` in statistics.
 _AMBIGUOUS_NAME_RES: dict[str, re.Pattern[str]] = {
     "micron": re.compile(
         r"(?<![a-z0-9-])(?<!\d )(?<!sub )(?<!per )(?<!one )(?<!few )(?<!half )(?<!square )(?<!cubic )micron(?![a-z0-9-])"
@@ -302,7 +301,9 @@ _AMBIGUOUS_NAME_RES: dict[str, re.Pattern[str]] = {
     "intel": re.compile(
         r"(?<![a-z0-9-])(?<!threat )(?<!market )(?<!competitive )(?<!security )(?<!cyber )(?<!source )intel(?![a-z0-9-])"
     ),
-    "tesla": re.compile(r"(?<![a-z0-9-])(?<!\d )(?<!nvidia )tesla(?![a-z0-9-])(?!\s+(?:[tkpvm]\d+|mri|scanner|magnet)\b)"),
+    "tesla": re.compile(
+        r"(?<![a-z0-9-])(?<!\d )(?<!nvidia )tesla(?![a-z0-9-])(?!\s+(?:t4|k\d{2}|p(?:4|40|100)|v100|m\d{2}|mri|scanner|magnet)\b)"
+    ),
     "blackwell": re.compile(
         r"(?<![a-z0-9-])blackwell(?![a-z0-9-])(?!\s+(?:dominan|order|experiment|sufficien|theorem|optimal|approachab))"
     ),

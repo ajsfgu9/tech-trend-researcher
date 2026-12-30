@@ -28,7 +28,7 @@ from typing import Iterator
 from src.models import BotDBItem, SourceDBConfig
 from src.security_utils import restrict_file_permissions
 from src.state_store import StateStore
-from src.time_utils import FUTURE_TIMESTAMP_SKEW_HOURS, is_placeholder_timestamp, parse_timestamp_utc
+from src.time_utils import is_placeholder_timestamp, parse_timestamp_utc
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +39,11 @@ DEFAULT_SOURCE_DB_SPECS = (
 )
 
 _ALLOWED_WATERMARK_TS_COLS = frozenset({"created_at", "published_at", "id"})
+DEFAULT_MAX_ROWS_PER_BOT = 2000
+# Allow up to 48h future offset at global DB load so naive local UTC+8/+9 timestamps from Asian
+# tech feeds are never dropped across Track 2A/Catalyst/2C, while real future conference dates
+# (e.g. "March 2027") are still filtered out. Track 2B enforces its own strict 2h freshness guard.
+DB_FUTURE_TIMESTAMP_SKEW_HOURS = 48.0
 
 
 def parse_source_db_specs(
@@ -191,9 +196,6 @@ def open_readonly_sqlite(db_path: str, retries: int = 3) -> Iterator[sqlite3.Con
     )
 
 
-DEFAULT_MAX_ROWS_PER_BOT = 2000
-
-
 def load_bot_db_items(
     config: SourceDBConfig,
     lookback_hours: int = 336,
@@ -209,7 +211,7 @@ def load_bot_db_items(
 
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=lookback_hours)
-    future_cutoff = now + timedelta(hours=FUTURE_TIMESTAMP_SKEW_HOURS)
+    future_cutoff = now + timedelta(hours=DB_FUTURE_TIMESTAMP_SKEW_HOURS)
     items: list[BotDBItem] = []
 
     try:
