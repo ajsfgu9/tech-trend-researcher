@@ -919,8 +919,8 @@ def test_track2a_hard_dense_fit_gate_blocks_near_zero_fit_but_keeps_strong_and_e
         centroid=[1.0, 0.0, 0.0, 0.0],
         backend=model_id,
     )
-    # 1. Barely-above-entry weak pair: sem_sim=0.58 -> combined=0.58 -> s_fit=(0.58-0.54)/0.46 = 0.087 (<0.25)
-    #    Without fit gate, utility = 100*(0.52*0.087 + 0.26*0.85 + 0.22*0.90) = 46.4 >= 32.0!
+    # 1. Barely-above-entry weak pair: sem_sim=0.58 -> s_fit ~ 0.10 (< 0.25)
+    #    Without fit gate, utility ~ 46.4 >= 32.0; fit gate must block it.
     weak_noise = _make_item(
         1,
         url="https://example.com/weak-noise",
@@ -929,7 +929,7 @@ def test_track2a_hard_dense_fit_gate_blocks_near_zero_fit_but_keeps_strong_and_e
         bottleneck="Corporate finance",
         rel=9.5,
     )
-    # 2. Genuine strong match: sem_sim=0.74 -> s_fit=(0.74-0.54)/0.46 = 0.435 (>=0.25) -> MUST pass
+    # 2. Genuine strong match: sem_sim=0.74 -> s_fit >= 0.435 (>= 0.25) -> MUST pass
     strong_match = _make_item(
         2,
         url="https://semiengineering.com/cowos-l-strong",
@@ -1029,7 +1029,7 @@ def test_track2b_convergence_raised_to_078_and_inverted_wave_bonus_removed(tmp_p
         rel=9.4,
         why="Phase 2 clinical trial verified 38% enzyme restoration.",
     )
-    # Genuine corroborating report at 0.80 cosine to item_a (above 0.78, below 0.78 dedup? Wait: dedup is 0.78; use 0.81 and check item_a keeps conv=2)
+    # Genuine corroborating report at 0.80 cosine to item_a (above 0.78)
     item_corrob = _make_item(
         3,
         bot_name="ai_software_stack",
@@ -1050,19 +1050,13 @@ def test_track2b_convergence_raised_to_078_and_inverted_wave_bonus_removed(tmp_p
         url="https://news.ycombinator.com/item?id=60001",
         platforms=["hacker_news"],
         trend_score=85.0,
-        # Unrelated external trend sitting at cosine 0.45 to item_unrelated (old 0.34-0.58 band)
-        centroid=[0.0, 0.45, float(np.sqrt(1.0 - 0.45**2)), 0.0],
+        centroid=[0.0, 0.0, 1.0, 0.0],
         backend=model_id,
     )
 
+    # Exact unit vectors:
+    # dot(v_a, v_unr) = 0.72; dot(v_unr, ext) = 0.45 (old 0.34-0.58 band); dot(v_a, v_cor) = 0.80
     v_a = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
-    # dot(v_a, v_unrel) = 0.72; dot(v_unrel, ext) = 0.72*0 + 0.6939*0.45 ≈ 0.312 -> let's set exact dot=0.45 with ext!
-    # Use 4D:
-    # ext   = [0.0, 0.0, 1.0, 0.0]
-    # v_a   = [1.0, 0.0, 0.0, 0.0]  (dot with ext = 0.0)
-    # v_unr = [0.72, 0.0, 0.45, sqrt(1 - 0.72^2 - 0.45^2)] -> dot(v_a, v_unr)=0.72, dot(v_unr, ext)=0.45!
-    # v_cor = [0.80, sqrt(1 - 0.80^2), 0.0, 0.0] -> dot(v_a, v_cor)=0.80!
-    ext_llm_trend.centroid_embedding = [0.0, 0.0, 1.0, 0.0]
     v_unr = np.array([0.72, 0.0, 0.45, float(np.sqrt(1.0 - 0.72**2 - 0.45**2))], dtype=np.float32)
     v_cor = np.array([0.80, float(np.sqrt(1.0 - 0.80**2)), 0.0, 0.0], dtype=np.float32)
 
@@ -1073,14 +1067,16 @@ def test_track2b_convergence_raised_to_078_and_inverted_wave_bonus_removed(tmp_p
             out = []
             for t in texts:
                 low = t.lower()
-                if "crispr" in low:
+                if "instruct:" in low:
+                    # Static prototype queries stay orthogonal to article vectors
+                    out.append(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
+                elif "crispr" in low:
                     out.append(v_unr)
                 elif "teardown" in low:
                     out.append(v_cor)
                 elif "photonics" in low:
                     out.append(v_a)
                 else:
-                    # Static prototype queries or external texts: orthogonal unit vector
                     out.append(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
             return np.asarray(out, dtype=np.float32), model_id
 
