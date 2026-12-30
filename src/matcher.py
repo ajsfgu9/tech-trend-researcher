@@ -85,6 +85,7 @@ from src.security_utils import validate_mastodon_instance
 from src.similarity import (
     EmbeddingEngine,
     compute_tfidf_sparse,
+    find_shared_terms,
     sparse_cosine_similarity_matrix,
     weighted_lexical_overlap,
 )
@@ -280,7 +281,7 @@ def _compute_specific_lexical_overlap(
     """
     if not db_toks or not trend_toks:
         return 0.0, []
-    raw_shared = db_toks & trend_toks
+    raw_shared = find_shared_terms(db_toks, trend_toks)
     if not raw_shared:
         return 0.0, []
     specific = _filter_specific_shared_terms(list(raw_shared), idf, n_docs)
@@ -816,6 +817,7 @@ def match_db_items_to_external_trends(
     ]
 
     best_by_artifact: dict[str, _MatchCandidate] = {}
+    llm_configured = llm_client is not None and bool(llm_client.provider_chain())
     below_fit_floor = 0
     below_utility_floor = 0
 
@@ -831,6 +833,7 @@ def match_db_items_to_external_trends(
         dedup_key = db_artifact or canon_db_url
 
         best_cand: _MatchCandidate | None = None
+        best_cross: _MatchCandidate | None = None
         any_above_sim = False
 
         for t_idx, trend in enumerate(external_trends):
@@ -928,6 +931,20 @@ def match_db_items_to_external_trends(
                 dense_baseline=dense_baseline,
             )
 
+            pair = _MatchCandidate(
+                db_idx=db_idx,
+                utility=utility,
+                pair_quality=pair_quality,
+                combined=combined,
+                info_gain=info_gain,
+                corroboration_type=corr_type,
+                trend=trend,
+                item=item,
+                sem_sim=sem_sim,
+                lex_sim=specific_lex_sim if is_dense else lex_sim,
+                shared_terms=specific_shared or shared_terms,
+                is_exact_artifact=is_exact_artifact,
+            )
             # Anchor pairing on exact artifact identity and pure match fit before `info_gain`
             # so a self_echo exact link is never hijacked by an unrelated lookalike cluster.
             if best_cand is None or (
@@ -943,21 +960,27 @@ def match_db_items_to_external_trends(
                 best_cand.combined,
                 best_cand.trend.trend_score,
             ):
-                best_cand = _MatchCandidate(
-                    db_idx=db_idx,
-                    utility=utility,
-                    pair_quality=pair_quality,
-                    combined=combined,
-                    info_gain=info_gain,
-                    corroboration_type=corr_type,
-                    trend=trend,
-                    item=item,
-                    sem_sim=sem_sim,
-                    lex_sim=specific_lex_sim if is_dense else lex_sim,
-                    shared_terms=specific_shared or shared_terms,
-                    is_exact_artifact=is_exact_artifact,
-                )
+                best_cand = pair
+            if (
+                corr_type == "cross_source"
+                and not is_exact_artifact
+                and (best_cross is None or (pair_quality, utility) > (best_cross.pair_quality, best_cross.utility))
+            ):
+                best_cross = pair
 
+        # The item's own page (a self-echo) must not hide independent coverage of it elsewhere. With an LLM
+        # to settle it, offer that second pair too: a rejected look-alike falls back to the exact link.
+        if (
+            llm_configured
+            and best_cand is not None
+            and best_cand.is_exact_artifact
+            and best_cross is not None
+            and best_cross.utility >= float(min_match_utility)
+        ):
+            cross_key = f"{dedup_key}#cross_source"
+            prev_cross = best_by_artifact.get(cross_key)
+            if prev_cross is None or best_cross.utility > prev_cross.utility:
+                best_by_artifact[cross_key] = best_cross
         if best_cand is not None:
             if best_cand.utility >= float(min_match_utility):
                 prev = best_by_artifact.get(dedup_key)
@@ -1004,7 +1027,6 @@ def match_db_items_to_external_trends(
         )
 
     # Load unexpired Track 2A LLM verdicts (keyed by article + lead trend URL, never cluster_id)
-    llm_configured = llm_client is not None and bool(llm_client.provider_chain())
     verdict_cache: dict[str, dict[str, Any]] = (
         state_store.get_track2a_verdict_cache(ttl_hours=eff_cache_ttl, now_utc=now)
         if (llm_configured and state_store is not None and eff_cache_ttl > 0.0)
@@ -1051,6 +1073,7 @@ def match_db_items_to_external_trends(
 
     remaining_count = m
     verified_matches: list[DBViralMatch] = []
+    accepted_articles: set[str] = set()
     llm_checks = 0
     max_recorded_failures = max(1, max_llm_verifications if max_llm_verifications > 0 else max_matches)
 
@@ -1082,6 +1105,8 @@ def match_db_items_to_external_trends(
         item = cand.item
         cid = trend.cluster_id
         pair_key, article_key, trend_url = cand_pair_meta[ci]
+        if article_key in accepted_articles:
+            continue  # its other pair was already accepted
 
         llm_verified: bool | None = None
         match_type = "direct"
@@ -1195,6 +1220,7 @@ def match_db_items_to_external_trends(
                     _refresh_cluster_precision(cid)
                     continue
 
+        accepted_articles.add(article_key)
         cluster_accepts[cid] += 1
         if cluster_rejections[cid] > 0:
             _refresh_cluster_precision(cid)
@@ -1249,6 +1275,11 @@ def match_db_items_to_external_trends(
                 llm_verified=llm_verified,
             )
         )
+
+    # One held entry per article, and none for an article accepted through its other pair.
+    matched_urls = {m.url for m in verified_matches}
+    held_by_url = {f["url"]: f for f in reversed(llm_verification_failures) if f["url"] not in matched_urls}
+    llm_verification_failures = list(reversed(held_by_url.values()))
 
     if state_store is not None and new_verdict_records and eff_cache_ttl > 0.0:
         state_store.record_track2a_verdicts(

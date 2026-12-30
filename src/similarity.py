@@ -13,6 +13,7 @@ import os
 import re
 import time
 from collections import Counter
+from functools import lru_cache
 
 import numpy as np
 import requests
@@ -99,14 +100,14 @@ def tokenize_technical(text: str, split_hyphens: bool = True) -> list[str]:
 
 def compute_tfidf_sparse(
     texts: list[str],
-) -> tuple[list[dict[str, float]], dict[str, float], list[set[str]]]:
+) -> tuple[list[dict[str, float]], dict[str, float], list[frozenset[str]]]:
     """Build L2-normalized sparse corpus TF-IDF vectors (`dict[token, weight]`) and IDF dict.
 
     Avoids allocating a dense `(n_docs, vocab_size)` float32 NumPy array, which can exceed
     250-350 MB on multi-thousand-item DB corpora and trigger OOM kills on 1 GB droplets.
     """
     docs_tokens = [tokenize_technical(t, split_hyphens=False) for t in texts]
-    token_sets = [set(tokenize_technical(t)) for t in texts]
+    token_sets = [frozenset(toks) for toks in docs_tokens]
     n_docs = len(docs_tokens)
     if n_docs == 0:
         return [], {}, []
@@ -173,10 +174,10 @@ def sparse_cosine_similarity_matrix(
     return sim
 
 
-def compute_tfidf_matrix(texts: list[str]) -> tuple[np.ndarray, dict[str, float], list[set[str]]]:
+def compute_tfidf_matrix(texts: list[str]) -> tuple[np.ndarray, dict[str, float], list[frozenset[str]]]:
     """Build real L2-normalized dense corpus TF-IDF vectors and IDF dictionary."""
     docs_tokens = [tokenize_technical(t, split_hyphens=False) for t in texts]
-    token_sets = [set(tokenize_technical(t)) for t in texts]
+    token_sets = [frozenset(toks) for toks in docs_tokens]
     n_docs = len(docs_tokens)
     if n_docs == 0:
         return np.zeros((0, 0), dtype=np.float32), {}, []
@@ -208,6 +209,18 @@ def compute_tfidf_matrix(texts: list[str]) -> tuple[np.ndarray, dict[str, float]
     return mat, idf, token_sets
 
 
+@lru_cache(maxsize=8192)
+def _with_parts(tokens: frozenset[str]) -> frozenset[str]:
+    parts = {_normalize_single_token(p) for t in tokens if "-" in t for p in t.split("-")}
+    return tokens | (parts - {""})
+
+
+def find_shared_terms(tokens_a: set[str], tokens_b: set[str]) -> set[str]:
+    """Terms both texts use. Part of a compound matches a whole word (`CoWoS-L` ~ `CoWoS`), but never
+    part of another compound: `GPT-2` is not `GPT-6`, `self-driving` is not `self-attention`."""
+    return (tokens_a & _with_parts(frozenset(tokens_b))) | (_with_parts(frozenset(tokens_a)) & tokens_b)
+
+
 def weighted_lexical_overlap(
     tokens_a: set[str],
     tokens_b: set[str],
@@ -221,7 +234,7 @@ def weighted_lexical_overlap(
     """
     if not tokens_a or not tokens_b:
         return 0.0, []
-    shared = tokens_a & tokens_b
+    shared = find_shared_terms(tokens_a, tokens_b)
     if not shared:
         return 0.0, []
     w_a = sum(idf.get(t, 1.0) for t in tokens_a)

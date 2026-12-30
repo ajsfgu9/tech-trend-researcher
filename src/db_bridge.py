@@ -28,7 +28,7 @@ from typing import Iterator
 from src.models import BotDBItem, SourceDBConfig
 from src.security_utils import restrict_file_permissions
 from src.state_store import StateStore
-from src.time_utils import is_placeholder_timestamp, parse_timestamp_utc
+from src.time_utils import FUTURE_TIMESTAMP_SKEW_HOURS, is_placeholder_timestamp, parse_timestamp_utc
 
 log = logging.getLogger(__name__)
 
@@ -204,7 +204,9 @@ def load_bot_db_items(
         log.warning("Bot DB [%s] not found at %s; skipping.", config.name, config.db_path)
         return [], "missing"
 
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=lookback_hours)
+    future_cutoff = now + timedelta(hours=FUTURE_TIMESTAMP_SKEW_HOURS)
     items: list[BotDBItem] = []
 
     try:
@@ -231,7 +233,7 @@ def load_bot_db_items(
 
                 # Enforce lookback accurately across RFC 2822 RSS dates, ISO-8601, and scraped strings.
                 if pub_dt is not None:
-                    if pub_dt < cutoff:
+                    if pub_dt < cutoff or pub_dt > future_cutoff:
                         continue
                 elif created_dt is not None:
                     if created_dt < cutoff:
