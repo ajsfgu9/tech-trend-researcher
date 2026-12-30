@@ -15,10 +15,10 @@ import pytest
 import src.llm_client as llm_client_mod
 from src.llm_client import DualLLMClient
 from src.market_catalysts import _match_catalyst_entities_in_item, retrieve_catalyst_db_context
+from src.market_taxonomy import _is_amd_company_mention, _is_nvidia_rubin_mention
 from src.matcher import match_db_items_to_external_trends
 from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, MarketCatalyst, SourceDBConfig
 from src.previral_x import (
-    _extract_entities_and_cashtags,
     _score_source_asymmetry,
     select_previral_standalone_picks,
 )
@@ -154,7 +154,6 @@ def test_future_dates_rejected_by_freshness_gate_and_excluded_from_archive() -> 
     assert ok_fut_created is False
     assert reason_fc == "future_created_at"
 
-    # Mild clock skew (+30 minutes) remains accepted
     ok_skew, _, age_skew, reason_skew = resolve_item_freshness_utc(
         published_at=(now + timedelta(minutes=30)).isoformat(),
         created_at=now.isoformat(),
@@ -198,22 +197,16 @@ def test_source_asymmetry_matches_url_host_not_path_substrings() -> None:
 
 
 def test_amd_and_rubin_context_guards_block_eye_disease_and_observatory() -> None:
-    """Wet AMD (eye disease) must not map to $AMD, and Rubin Observatory must not map to $NVDA."""
-    _, tags_eye = _extract_entities_and_cashtags(
+    """Wet AMD (eye disease) must not map to AMD, and Rubin Observatory must not map to NVIDIA Rubin."""
+    assert not _is_amd_company_mention(
         "phase 3 clinical trial shows anti-vegf gene therapy slows wet amd macular degeneration progression 42%"
     )
-    assert "$AMD" not in tags_eye
-
-    _, tags_astro = _extract_entities_and_cashtags(
+    assert not _is_nvidia_rubin_mention(
         "vera c. rubin observatory telescope sky survey discovers 1,200 new asteroids and supernovae"
     )
-    assert "$NVDA" not in tags_astro
-
-    _, tags_real = _extract_entities_and_cashtags(
-        "amd instinct mi350x gpu and nvidia rubin nvlink rack architecture double inference throughput"
-    )
-    assert "$AMD" in tags_real
-    assert "$NVDA" in tags_real
+    real_text = "amd instinct mi350x gpu and nvidia rubin nvlink rack architecture double inference throughput"
+    assert _is_amd_company_mention(real_text)
+    assert _is_nvidia_rubin_mention(real_text)
 
     now_iso = datetime.now(timezone.utc).isoformat()
     amd_cat = MarketCatalyst(
@@ -354,7 +347,6 @@ def test_hf_trending_models_do_not_collapse_across_distinct_repos(tmp_path) -> N
             tags=["text-generation", "transformers"],
             age_hours=2.0,
         ),
-        # Cross-platform HN discussion pointing to Qwen's exact HF URL -> MUST merge with hf_qwen only
         ExternalSignal(
             signal_id="hn_qwen",
             platform="hacker_news",
@@ -372,7 +364,6 @@ def test_hf_trending_models_do_not_collapse_across_distinct_repos(tmp_path) -> N
 
     class IdenticalTemplateEmbedder:
         def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
-            # Extreme worst case: every HF model embeds to the exact same vector (cosine = 1.0)
             return np.asarray([[1.0, 0.0, 0.0, 0.0] for _ in texts], dtype=np.float32), "fake-qwen3"
 
     clusters = detect_external_trends(
@@ -381,7 +372,6 @@ def test_hf_trending_models_do_not_collapse_across_distinct_repos(tmp_path) -> N
         embedding_engine=IdenticalTemplateEmbedder(),  # type: ignore[arg-type]
         top_n=12,
     )
-    # Three distinct HF models must produce 3 separate clusters (with hn_qwen merged into Qwen's cluster)
     assert len(clusters) == 3
     qwen_cluster = next(c for c in clusters if "Qwen3-Coder" in c.label)
     assert set(qwen_cluster.platforms) == {"hacker_news", "hf_trending_models"}
@@ -395,7 +385,6 @@ def test_previral_archive_novelty_balances_across_bots_past_600_rows() -> None:
     fresh_ts = (now - timedelta(hours=3)).isoformat()
 
     db_items: list[BotDBItem] = []
-    # 700 unrelated historical items in bot #1
     for i in range(700):
         db_items.append(
             _make_item(
@@ -409,7 +398,6 @@ def test_previral_archive_novelty_balances_across_bots_past_600_rows() -> None:
                 rel=8.2,
             )
         )
-    # Historical item in bot #3
     db_items.append(
         _make_item(
             900,
@@ -422,7 +410,6 @@ def test_previral_archive_novelty_balances_across_bots_past_600_rows() -> None:
             rel=9.5,
         )
     )
-    # Fresh near-verbatim repeat in bot #3 (different URL so not URL-deduped)
     repeat_fresh = _make_item(
         901,
         bot_name="ai_software_stack",
@@ -442,7 +429,6 @@ def test_previral_archive_novelty_balances_across_bots_past_600_rows() -> None:
         now_utc=now,
     )
     assert len(picks) == 1
-    # Previously, 600-row truncation hid bot #3's archive and gave ~95% novelty; now it must detect the repeat.
     assert picks[0]["corpus_novelty"] < 0.25
 
 
@@ -451,7 +437,6 @@ def test_platform_rate_baseline_spans_full_14_days_without_1000_row_cap(tmp_path
     store = StateStore(str(tmp_path / "baseline.db"))
     now = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
 
-    # Insert 1,200 snapshots spanning 10 days (600 older at rate=10.0, 600 recent at rate=30.0)
     with store._connect() as conn:
         rows = []
         for i in range(600):
@@ -508,7 +493,6 @@ def test_track2c_suppresses_realert_when_same_publisher_posts_stronger_followup(
         bottleneck="HBM4 16-Hi hybrid bonding warpage",
         rel=8.8,
     )
-    # Cycle 1 surfaces the 2-venue convergence wave
     c1 = detect_specialist_convergence(
         db_items=[pub_a_v1, pub_b],
         external_trends=[],
@@ -517,7 +501,6 @@ def test_track2c_suppresses_realert_when_same_publisher_posts_stronger_followup(
     )
     assert len(c1) == 1
 
-    # Cycle 2: Publisher A posts a stronger follow-up (rel=9.7 > 9.0), rotating lead URL, still 2 venues
     pub_a_v2 = _make_item(
         3,
         bot_name="ai_hardware",
@@ -537,7 +520,6 @@ def test_track2c_suppresses_realert_when_same_publisher_posts_stronger_followup(
     )
     assert c2 == []
 
-    # Cycle 3: A genuinely new 3rd independent publisher joins -> MUST re-alert!
     pub_c = _make_item(
         4,
         bot_name="frontier_deeptech",
@@ -571,7 +553,6 @@ def test_track2a_verdict_cache_ttl_and_cluster_id_stability(tmp_path) -> None:
         title="TSMC CoWoS-L interposer warpage packaging limits",
         url=trend_url,
     )
-    # Same lead URL, different cluster_id (simulating cluster label/platform shift)
     trend_v2 = _make_cluster(
         cid="ext_rotated_cid",
         title="TSMC CoWoS-L interposer warpage packaging limits update",
@@ -617,7 +598,6 @@ def test_track2a_verdict_cache_ttl_and_cluster_id_stability(tmp_path) -> None:
         max_retries=1,
     )
 
-    # Cycle 1 (t=0): calls LLM twice (1 accept, 1 reject)
     r1 = match_db_items_to_external_trends(
         external_trends=[trend_v1],
         db_items=[good_item, bad_item],
@@ -629,7 +609,6 @@ def test_track2a_verdict_cache_ttl_and_cluster_id_stability(tmp_path) -> None:
     assert calls == 2
     assert [m["db_item_id"] for m in r1["matched_database_items"]] == [1]
 
-    # Cycle 2 (t=+1h, cluster_id rotated): 0 new LLM calls, cached verdicts reused!
     r2 = match_db_items_to_external_trends(
         external_trends=[trend_v2],
         db_items=[good_item, bad_item],
@@ -642,7 +621,6 @@ def test_track2a_verdict_cache_ttl_and_cluster_id_stability(tmp_path) -> None:
     assert r2["verdict_cache_hits"] == 2
     assert [m["db_item_id"] for m in r2["matched_database_items"]] == [1]
 
-    # Cycle 3 (t=+7h, past 6h TTL): cache expired -> both pairs re-evaluated!
     r3 = match_db_items_to_external_trends(
         external_trends=[trend_v2],
         db_items=[good_item, bad_item],
@@ -677,7 +655,6 @@ def test_track2a_retries_then_fails_closed_and_reports_via_telegram(monkeypatch,
         rel=9.4,
     )
 
-    # Case A: Fails twice with 503, succeeds on 3rd retry -> published cleanly
     flaky_calls = 0
 
     class FlakyThenOkSession:
@@ -709,7 +686,6 @@ def test_track2a_retries_then_fails_closed_and_reports_via_telegram(monkeypatch,
     assert res_ok["has_viral_db_matches"] == "YES"
     assert res_ok["llm_verification_failure_count"] == 0
 
-    # Case B: Fails all 3 retries -> held fail-closed, NOT cached, and rendered in Telegram HTML
     always_fail_calls = 0
 
     class Always503Session:
@@ -738,7 +714,6 @@ def test_track2a_retries_then_fails_closed_and_reports_via_telegram(monkeypatch,
     assert res_fail["llm_verification_failure_count"] == 1
     assert res_fail["llm_verification_failures"][0]["attempts"] == 3
     assert "HTTP 503" in res_fail["llm_verification_failures"][0]["error"]
-    # Failed LLM attempt must NOT be cached
     assert store.get_track2a_verdict_cache(ttl_hours=6.0, now_utc=now) == {}
 
     html_msg = format_telegram_report_html(
@@ -779,7 +754,6 @@ def test_catalyst_stops_on_budget_exhaustion_and_fails_closed_with_telegram_repo
         catalyst_strength=90.0,
         summary="ASML EUV shipments delayed — $ASML drops -7.2%.",
     )
-    # 15 candidates; max_total_matches=5 -> max_llm_checks=10
     db_items = [
         _make_item(
             i,
@@ -793,7 +767,6 @@ def test_catalyst_stops_on_budget_exhaustion_and_fails_closed_with_telegram_repo
         for i in range(1, 16)
     ]
 
-    # 1. LLM rejects every pair -> after 10 checks, remaining 5 MUST NOT pass unchecked
     reject_calls = 0
 
     class RejectAllSession:
@@ -822,7 +795,6 @@ def test_catalyst_stops_on_budget_exhaustion_and_fails_closed_with_telegram_repo
     assert reject_calls == 10
     assert rej_matches == []
 
-    # 2. Persistent LLM failure -> retries exhausted, 0 auto-published, failure reported for Telegram
     fail_calls = 0
 
     class AlwaysFailSession:
@@ -902,7 +874,6 @@ def test_track2a_hard_dense_fit_gate_blocks_near_zero_fit_but_keeps_strong_and_e
     genuine matches and exact URL/arXiv links."""
     store = StateStore(str(tmp_path / "fit_gate.db"))
     model_id = "qwen/qwen3-embedding-8b"
-    # Persist calibration: mu=0.50, sigma=0.04 -> baseline=0.54, entry=0.58, drift=0.62
     store.update_similarity_calibration(
         model_id=model_id,
         dimensions=4,
@@ -920,8 +891,6 @@ def test_track2a_hard_dense_fit_gate_blocks_near_zero_fit_but_keeps_strong_and_e
         centroid=[1.0, 0.0, 0.0, 0.0],
         backend=model_id,
     )
-    # 1. Barely-above-entry weak pair: sem_sim=0.58 -> s_fit ~ 0.10 (< 0.25)
-    #    Without fit gate, utility ~ 46.4 >= 32.0; fit gate must block it.
     weak_noise = _make_item(
         1,
         url="https://example.com/weak-noise",
@@ -930,7 +899,6 @@ def test_track2a_hard_dense_fit_gate_blocks_near_zero_fit_but_keeps_strong_and_e
         bottleneck="Corporate finance",
         rel=9.5,
     )
-    # 2. Genuine strong match: sem_sim=0.74 -> s_fit >= 0.435 (>= 0.25) -> MUST pass
     strong_match = _make_item(
         2,
         url="https://semiengineering.com/cowos-l-strong",
@@ -939,7 +907,6 @@ def test_track2a_hard_dense_fit_gate_blocks_near_zero_fit_but_keeps_strong_and_e
         bottleneck="CoWoS-L interposer warpage",
         rel=8.8,
     )
-    # 3. Exact URL artifact with low dense cosine (0.20) -> exact link MUST bypass dense fit gate
     exact_match = _make_item(
         3,
         url="https://news.ycombinator.com/item?id=50100",
@@ -1016,7 +983,6 @@ def test_track2b_convergence_raised_to_078_and_inverted_wave_bonus_removed(tmp_p
         rel=9.5,
         why="Measured 46% lower energy per bit (1.1 pJ/bit) in tape-out silicon.",
     )
-    # Unrelated item at 0.72 cosine to item_a (above old 0.68, below new 0.78)
     item_unrelated = _make_item(
         2,
         bot_name="frontier_deeptech",
@@ -1030,7 +996,6 @@ def test_track2b_convergence_raised_to_078_and_inverted_wave_bonus_removed(tmp_p
         rel=9.4,
         why="Phase 2 clinical trial verified 38% enzyme restoration.",
     )
-    # Genuine corroborating report at 0.80 cosine to item_a (above 0.78)
     item_corrob = _make_item(
         3,
         bot_name="ai_software_stack",
@@ -1055,8 +1020,6 @@ def test_track2b_convergence_raised_to_078_and_inverted_wave_bonus_removed(tmp_p
         backend=model_id,
     )
 
-    # Exact unit vectors:
-    # dot(v_a, v_unr) = 0.72; dot(v_unr, ext) = 0.45 (old 0.34-0.58 band); dot(v_a, v_cor) = 0.80
     v_a = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
     v_unr = np.array([0.72, 0.0, 0.45, float(np.sqrt(1.0 - 0.72**2 - 0.45**2))], dtype=np.float32)
     v_cor = np.array([0.80, float(np.sqrt(1.0 - 0.80**2)), 0.0, 0.0], dtype=np.float32)
@@ -1069,7 +1032,6 @@ def test_track2b_convergence_raised_to_078_and_inverted_wave_bonus_removed(tmp_p
             for t in texts:
                 low = t.lower()
                 if "instruct:" in low:
-                    # Static prototype queries stay orthogonal to article vectors
                     out.append(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
                 elif "crispr" in low:
                     out.append(v_unr)
@@ -1081,8 +1043,6 @@ def test_track2b_convergence_raised_to_078_and_inverted_wave_bonus_removed(tmp_p
                     out.append(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32))
             return np.asarray(out, dtype=np.float32), model_id
 
-    # 1. Default 0.78 threshold: item_a gets convergence=2 (with item_corrob at 0.80, NOT item_unrelated at 0.72),
-    #    item_unrelated gets convergence=1 and wave_adjacency=0.0 (no free +4 at 0.45 cosine!)
     picks = select_previral_standalone_picks(
         db_items=[item_a, item_unrelated, item_corrob],
         external_trends=[ext_llm_trend],
@@ -1097,8 +1057,6 @@ def test_track2b_convergence_raised_to_078_and_inverted_wave_bonus_removed(tmp_p
     assert by_id[2]["x_signal_breakdown"]["wave_adjacency"] == 0.0
     assert by_id[2]["adjacent_external_trend"] == ""
 
-    # 2. Persisted hyper-anisotropic calibration (mu=0.72, sigma=0.04 -> mu+3*sigma=0.84 > 0.78)
-    #    auto-raises convergence floor to 0.84 so 0.80 pair no longer counts as convergence.
     cal_store = StateStore(str(tmp_path / "hyper_cal.db"))
     cal_store.update_similarity_calibration(
         model_id=model_id,

@@ -205,20 +205,21 @@ def test_track2b_ignores_upstream_bot_commentary_rewording_and_fabricated_metric
     )[0]
 
     assert p_plain["quant_previral_score"] == p_hyped["quant_previral_score"]
-    assert p_plain["target_cashtags"] == p_hyped["target_cashtags"] == []
+    assert "target_cashtags" not in p_plain
+    assert "x_liquidity_bridge" not in p_plain["x_signal_breakdown"]
     assert _build_semantic_eval_text(plain_notes) == _build_semantic_eval_text(hyped_notes)
 
 
 def test_empirical_relevance_score_conviction_curve_separates_9_plus_from_routine_7_8() -> None:
-    """Empirical curve calibrated to live {7,8,9,10} DB distribution:
-    7.0 -> 0.0, 8.0 -> 2.5, 9.0 -> 9.5 (+7.0 pt jump for top-decile tier), 10.0 -> 14.0."""
+    """Empirical curve calibrated to live {7,8,9,10} DB distribution (0-16 pts):
+    7.0 -> 0.0, 8.0 -> 3.0, 9.0 -> 11.0 (+8.0 pt jump for top-decile tier), 10.0 -> 16.0."""
     assert _score_db_conviction(6.0) == 0.0
     assert _score_db_conviction(7.0) == 0.0
-    assert _score_db_conviction(8.0) == 2.5
-    assert _score_db_conviction(8.5) == 6.0
-    assert _score_db_conviction(9.0) == 9.5
-    assert _score_db_conviction(10.0) == 14.0
-    assert _score_db_conviction(11.0) == 14.0
+    assert _score_db_conviction(8.0) == 3.0
+    assert _score_db_conviction(8.5) == 7.0
+    assert _score_db_conviction(9.0) == 11.0
+    assert _score_db_conviction(10.0) == 16.0
+    assert _score_db_conviction(11.0) == 16.0
     assert (_score_db_conviction(9.0) - _score_db_conviction(8.0)) > (
         _score_db_conviction(8.0) - _score_db_conviction(7.0)
     )
@@ -248,13 +249,11 @@ def test_track2b_llm_led_085_blend_via_param_env_and_run_pipeline(monkeypatch, t
                     {
                         "composite_id": "ai_hardware:20",
                         "x_virality_score": 90,
-                        "target_cashtags": ["$NVDA"],
                         "virality_drivers": ["46% lower optical power"],
                     },
                     {
                         "composite_id": "ai_hardware:1",
                         "x_virality_score": 90,
-                        "target_cashtags": ["$NVDA"],
                         "virality_drivers": ["46% lower optical power"],
                     },
                 ]
@@ -329,7 +328,6 @@ def test_track2b_60_unrelated_items_at_072_077_background_do_not_converge_or_ove
     60 unrelated items sitting at 0.72-0.77 pairwise cosine must NOT score 11/11 convergence
     and must NOT be collapsed by dedup, while a genuinely corroborating pair at 0.92 still
     converges and deduplicates cleanly."""
-    # The engine shortlists 12 items per cycle. Lift that cap to inspect what dedup kept.
     build_shortlist = previral_x._build_merit_shortlist
     monkeypatch.setattr(
         previral_x, "_build_merit_shortlist", lambda candidates, limit: build_shortlist(candidates, len(candidates))
@@ -420,7 +418,6 @@ def test_track2b_60_unrelated_items_at_072_077_background_do_not_converge_or_ove
         now_utc=now,
     )
 
-    # All 60 unrelated stories survive dedup (only the genuine 0.92 duplicate collapses: 61 -> 60)
     assert len(picks) == n_unrelated
     by_id = {p["db_item_id"]: p for p in picks}
     assert by_id[100]["convergence_count"] == 2
@@ -461,7 +458,6 @@ def test_track2b_reuses_track2a_persisted_calibration_across_all_dense_cutoffs(t
     assert dt.novelty_low >= 0.80
     assert dt.ext_sat_hard > 0.84
 
-    # Seed a previously surfaced pick in cooldown so we verify calibrated topic cooldown
     surf_item = _make_item(999, title="Prior Surfaced Story SurfAnchor", published_at=fresh)
     store.record_previral_picks(
         [
@@ -610,17 +606,8 @@ def test_track2b_preserves_distinct_narrow_niche_items_at_081_while_deduping_089
         3, bot_name="ai_software_stack", title="NicheDup Glass Core CoWoS-L Substrate Cuts Warpage 35% Update", source="EE Times", published_at=fresh
     )
 
-    # Unit vectors:
-    # dot(first, second_distinct) = 0.81 (< 0.86 dedup -> both survive)
-    # dot(first, third_dup)       = 0.89 (>= 0.86 dedup -> third_dup collapses)
-    # dot(second_distinct, prior) = 0.81 (< 0.84 topic_cooldown -> survives 72h cooldown)
     v_first = np.array([1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
-    v_second = np.array([0.81, float(np.sqrt(1.0 - 0.81**2)), 0.0, 0.0, 0.0], dtype=np.float32)
     v_dup = np.array([0.89, 0.0, float(np.sqrt(1.0 - 0.89**2)), 0.0, 0.0], dtype=np.float32)
-    # Construct v_prior with dot(v_second, v_prior) = 0.81 and dot(v_first, v_prior) = 0.0
-    p_y = 0.81 / float(v_second[1])
-    # 0.81 / 0.5864 > 1, so put prior in a separate orthogonal basis against v_first:
-    # Instead, set v_second = [0.81, 0.0, 0.0, 0.5864, 0.0] and v_prior = [0.40, 0.0, 0.0, (0.81 - 0.81*0.40)/0.5864 = 0.8287, ...]
     p_w = (0.81 - 0.81 * 0.40) / float(np.sqrt(1.0 - 0.81**2))
     v_second = np.array([0.81, 0.0, 0.0, float(np.sqrt(1.0 - 0.81**2)), 0.0], dtype=np.float32)
     v_prior = np.array([0.40, 0.0, 0.0, p_w, float(np.sqrt(max(0.0, 1.0 - 0.40**2 - p_w**2)))], dtype=np.float32)
@@ -685,13 +672,11 @@ def test_alert_feedback_persistence_survives_prune_and_csv_roundtrip(tmp_path) -
     with pytest.raises(ValueError):
         store.record_alert_feedback(url="https://example.com/bad", label="invalid_label")
 
-    # Pruning old snapshots must NOT delete permanent alert_feedback
     store.prune_old_snapshots(retain_days=30)
     all_fb = store.get_alert_feedback()
     assert len(all_fb) == 2
     assert all_fb["arxiv:2612.00101"]["label"] == "gold"
 
-    # CSV round-trip into a fresh StateStore
     csv_path = str(tmp_path / "feedback.csv")
     assert export_feedback_csv(store, csv_path) == 2
     store2 = StateStore(str(tmp_path / "fb2.db"))
@@ -716,7 +701,6 @@ def test_offline_scoring_backtest_joins_signal_snapshots_and_human_feedback(tmp_
     _create_bot_db(
         db_file,
         [
-            # 1. Strong breakthrough arXiv paper -> later picked up on HF Daily Papers
             (
                 strong_hit_url,
                 "Co-Packaged Silicon Photonics Switch Cuts NVLink Power 46% at 3.2 Tbps",
@@ -733,7 +717,6 @@ def test_offline_scoring_backtest_joins_signal_snapshots_and_human_feedback(tmp_
                 "Tape-out silicon confirms 46% lower energy (1.1 pJ/bit) at 3.2 Tbps on NVIDIA.",
                 t_5d_ago,
             ),
-            # 2. Low-scoring terse blog post -> later surged on Hacker News (missed breakout!)
             (
                 missed_hit_url,
                 "Short note on wafer logistics",
@@ -750,7 +733,6 @@ def test_offline_scoring_backtest_joins_signal_snapshots_and_human_feedback(tmp_
                 "Brief personal logistics note.",
                 t_5d_ago,
             ),
-            # 3. Mainstream PR/newsletter fluff -> never broke out externally
             (
                 quiet_miss_url,
                 "Quarterly newsletter and strategic partnership webinar recap",
@@ -860,9 +842,9 @@ def test_track2b_score_ignores_feed_leftovers_in_raw_summary(summary_with_leftov
     assert score(summary_with_leftovers.format(summary)) == score(summary)
 
 
-def test_track2b_llm_prompt_preserves_long_abstract_tail_and_softens_bot_note_rule() -> None:
-    """Long 2,000-char arXiv abstracts must keep BOTH head and tail results in `Source summary`
-    (not chop at 400 chars), stay single-line injection-safe, and avoid hard-banning `Bot note`."""
+def test_track2b_llm_prompt_preserves_long_abstract_tail_and_omits_cashtags() -> None:
+    """Long 2,000-char arXiv abstracts must keep BOTH head and tail results in `Source summary`,
+    stay single-line injection-safe, soften `Bot note`, and omit cashtags completely."""
     prompts: list[dict[str, str]] = []
 
     class CapturingSession:
@@ -870,7 +852,6 @@ def test_track2b_llm_prompt_preserves_long_abstract_tail_and_softens_bot_note_ru
             prompts.append({m["role"]: m["content"] for m in json["messages"]})
             return _DummyResponse(200, {"choices": [{"message": {"content": '{"picks": []}'}}]})
 
-    # 1,900+ char arXiv abstract whose real proof sits at the very end
     long_abstract = (
         "<p>Background framing: "
         + ("scaling interconnect density in AI clusters faces severe challenges. " * 25)
@@ -895,6 +876,8 @@ def test_track2b_llm_prompt_preserves_long_abstract_tail_and_softens_bot_note_ru
     assert "cuts NVLink energy 46% at 3.2 Tbps." in summary_line
     assert "  Bot note (context): Upstream bot extracted 46% lower NVLink energy from the full paper." in lines
     assert sum(line.startswith("- ID:") for line in lines) == 1
+    assert "Cashtags:" not in user_prompt
+    assert "target_cashtags" not in user_prompt
     assert "Prefer proof grounded in the Title or Source summary" in sys_prompt
     assert "do not penalize a substantive technical item solely because an RSS feed provided a short or empty Source summary" in sys_prompt
     assert "Never select two candidates covering the exact same underlying story" in sys_prompt

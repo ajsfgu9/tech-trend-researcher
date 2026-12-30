@@ -20,13 +20,18 @@ import requests
 from src.db_bridge import load_bot_db_items
 from src.external_collectors import canonicalize_url, collect_hacker_news
 from src.llm_client import DualLLMClient
+from src.market_taxonomy import (
+    _is_amd_company_mention,
+    _is_cadence_company_mention,
+    _is_nvidia_rubin_mention,
+    _mentions_name,
+)
 from src.matcher import match_db_items_to_external_trends
 from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, SourceDBConfig
 from src.previral_x import (
     PARTNERSHIP_NEWS_RE,
     PR_FLUFF_RE,
     QUANT_BENCHMARK_RE,
-    _extract_entities_and_cashtags,
     _score_source_asymmetry,
     _story_lead,
     select_previral_standalone_picks,
@@ -176,7 +181,7 @@ def test_rejected_or_failed_look_alike_falls_back_to_the_exact_link() -> None:
     for answer_for_thread in ('{"is_true_match": false}', '{"oops": 1}'):
         out = _pair_case(lambda trend: '{"is_true_match": true}' if "acme/fastspec" in trend else answer_for_thread)
         assert [m["matched_cluster_id"] for m in out["matched_database_items"]] == ["own_page"]
-        assert out["llm_verification_failures"] == []  # accepted, so it is not listed as held as well
+        assert out["llm_verification_failures"] == []
 
 
 def test_compound_stem_matching_blocks_generic_collisions_but_links_technical_siblings() -> None:
@@ -199,7 +204,6 @@ def test_compound_stem_matching_blocks_generic_collisions_but_links_technical_si
 
 def test_future_dated_rows_reject_conferences_but_allow_asian_timezone_offsets(tmp_path) -> None:
     conference = (NOW + timedelta(days=70)).strftime("%B %Y")
-    # Naive local UTC+8 Asian feed timestamp appears ~8h ahead of UTC; must NOT be dropped globally
     asia_naive = (NOW + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
     cfg = _bot_db(
         tmp_path / "b.db",
@@ -313,32 +317,48 @@ def test_2c_stays_quiet_when_follow_ups_outlive_the_originals(tmp_path) -> None:
     assert _alerts(store, items, 10) == 0
 
 
-# --- Tickers, metrics and sources ---------------------------------------------------------------
+# --- Catalyst entity guards (market_taxonomy), metrics, and sources -----------------------------
 
 
 @pytest.mark.parametrize(
-    ("text", "expected"),
+    ("entity", "text", "expected"),
     [
-        ("Deep learning model detects wet AMD from OCT retina scans after training on 120,000 images", []),
-        ("AMD EPYC servers speed up retinal image analysis for macular degeneration", ["$AMD"]),
-        ("Vera C. Rubin Observatory alert pipeline runs AI inference on 10 million events a night", []),
-        ("Vera Rubin NVL144 enters full production", ["$NVDA"]),
-        ("Rubin CPX targets million-token context", ["$NVDA"]),
-        ("Hybrid bonding reaches a 5 micron pitch", []),
-        ("Micron ships HBM4E samples", ["$MU"]),
-        ("Rust moves to a faster release cadence", []),
-        ("Synopsys and Cadence lose EDA licenses", ["$SNPS", "$CDNS"]),
-        ("Open model for threat intel teams", []),
-        ("Intel 18A yields pass 70%", ["$INTC"]),
-        ("32B model fine-tuned on a single Tesla T4", []),
-        ("NVIDIA Tesla V100 benchmark comparison", ["$NVDA"]),
-        ("Tesla V4 Supercharger cabinet reaches 500 kW", ["$TSLA"]),
-        ("Tesla opens Optimus orders", ["$TSLA"]),
-        ("Second-order Blackwell dominance of experiments", []),
+        ("amd", "Deep learning model detects wet AMD from OCT retina scans after training on 120,000 images", False),
+        ("amd", "AMD EPYC servers speed up retinal image analysis for macular degeneration", True),
+        ("rubin", "Vera C. Rubin Observatory alert pipeline runs AI inference on 10 million events a night", False),
+        ("rubin", "Vera Rubin NVL144 enters full production", True),
+        ("rubin", "Rubin CPX targets million-token context", True),
+        ("micron", "Hybrid bonding reaches a 5 micron pitch", False),
+        ("micron", "Micron ships HBM4E samples", True),
+        ("cadence", "Rust moves to a faster release cadence", False),
+        ("cadence", "NVIDIA accelerates its chip release cadence to annual", False),
+        ("cadence", "Wide-field astronomy cadence improves supernova detection", False),
+        ("cadence", "Synopsys and Cadence lose EDA licenses", True),
+        ("cadence", "Cadence certifies 1.6nm foundry flow with TSMC", True),
+        ("cadence", "Cadence raises AI chip-design revenue forecast after Q4 beat", True),
+        ("intel", "Open model for threat intel teams", False),
+        ("intel", "Intel 18A yields pass 70%", True),
+        ("tesla", "32B model fine-tuned on a single Tesla T4", False),
+        ("tesla", "NVIDIA Tesla V100 benchmark comparison", False),
+        ("tesla", "Tesla V4 Supercharger cabinet reaches 500 kW", True),
+        ("tesla", "Tesla opens Optimus orders", True),
+        ("blackwell", "Second-order Blackwell dominance of experiments", False),
+        ("blackwell", "NVIDIA Blackwell NVLink rack enters production", True),
     ],
 )
-def test_company_names_that_are_also_ordinary_words(text: str, expected: list[str]) -> None:
-    assert _extract_entities_and_cashtags(text.lower())[1] == expected
+def test_catalyst_company_entity_guards_block_ordinary_words_and_keep_real_companies(
+    entity: str, text: str, expected: bool
+) -> None:
+    low = text.lower()
+    if entity == "amd":
+        assert _is_amd_company_mention(low) is expected
+    elif entity == "rubin":
+        assert _is_nvidia_rubin_mention(low) is expected
+    elif entity == "cadence":
+        assert _is_cadence_company_mention(low) is expected
+        assert _mentions_name("cadence", low) is expected
+    else:
+        assert _mentions_name(entity, low) is expected
 
 
 def test_a_year_before_us_is_not_a_metric() -> None:
@@ -424,7 +444,6 @@ def test_category_labels_score_nothing_while_concise_real_bottlenecks_score() ->
 def test_a_confirmation_between_two_outlets_is_paid_once() -> None:
     first = _item(1, "One HBM4 stack runs 41% cooler", relevance_score=9.5)
     second = _item(2, "Two labs report a cooler HBM4 stack", bot_name="frontier_deeptech")
-    # Below the 0.86 dedup cut-off both stay in the pool, because they may still be two distinct stories.
     assert _convergence(_quant(first, second, cosine=0.81)) == {1: (2, 11.0), 2: (2, 0.0)}
 
 
@@ -497,7 +516,7 @@ def test_digest_says_when_no_llm_checked_a_pick(tmp_path) -> None:
     assert "Held out of this track only" in digest
     assert "LLM down, not checked" in digest
 
-    payload["llm_chain"] = "none (deterministic)"  # nobody expects a check when no LLM is configured
+    payload["llm_chain"] = "none (deterministic)"
     assert "not checked" not in format_telegram_report_html(payload)
 
 
@@ -532,7 +551,6 @@ def test_alerts_survive_a_failed_delivery(tmp_path) -> None:
 
     assert [received("down"), received("up"), received("up")] == [False, True, False]
     StateStore(str(tmp_path / "s.db")).forget_alerts_since("")
-    # Rejected formatting is sent as plain text. Otherwise the same digest would fail in every cycle.
     assert [received("rejects html"), received("up")] == [True, False]
 
 
@@ -582,7 +600,6 @@ def test_dual_cadence_10m_delta_updates_and_periodic_full_ranked_digest(tmp_path
         )
         return payload, tg
 
-    # 1. t=0: Initial run sends the FULL RANKED DIGEST in pure rank order
     p1, tg1 = scan(t0, base_threads)
     assert p1["telegram_notification_mode"] == "full_digest"
     assert len(tg1.messages) == 1
@@ -590,12 +607,10 @@ def test_dual_cadence_10m_delta_updates_and_periodic_full_ranked_digest(tmp_path
     assert "HBM4 hybrid bonding stack" in tg1.received
     assert "Silicon photonics transceiver" in tg1.received
 
-    # 2. t=+10m: Nothing changed -> ZERO Telegram notifications (silent)
     p2, tg2 = scan(t0 + timedelta(minutes=10), base_threads)
     assert p2["telegram_notification_mode"] == "silent_no_change"
     assert tg2.messages == []
 
-    # 3. t=+20m: New DB row + new external trend arrives -> clean DELTA update with ONLY the new item!
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             """
@@ -626,13 +641,10 @@ def test_dual_cadence_10m_delta_updates_and_periodic_full_ranked_digest(tmp_path
         _signal(3, "hacker_news", "Glass interposer warpage explained", "https://n.example/glass", score=90.0),
     ]
 
-    # First simulate Telegram outage on delta -> must NOT mark the new item as reported
     p3_down, tg3_down = scan(t0 + timedelta(minutes=20), threads_with_new, state="down")
     assert p3_down["telegram_notification_mode"] == "delta_update"
     assert tg3_down.messages == []
 
-    # Next 10-min tick recovers -> clean DELTA update delivers ONLY the newly added trend & match,
-    # while payload["output_2_database_viral_matches"]["matched_database_items"] preserves pure utility rank order!
     p3, tg3 = scan(t0 + timedelta(minutes=30), threads_with_new, state="up")
     assert p3["telegram_notification_mode"] == "delta_update"
     assert len(tg3.messages) == 1
@@ -640,16 +652,13 @@ def test_dual_cadence_10m_delta_updates_and_periodic_full_ranked_digest(tmp_path
     assert "Glass interposer warpage" in tg3.received
     assert "HBM4 hybrid bonding stack" not in tg3.received
     assert "Silicon photonics transceiver" not in tg3.received
-    # Pure utility ranking preserved in JSON (top utility HBM4 stays #1, NOT pushed down by unseen-first!)
     ranked_urls = [m["url"] for m in p3["output_2_database_viral_matches"]["matched_database_items"]]
     assert ranked_urls[0] == "https://lab1.example/hbm4"
 
-    # 4. t=+40m: No further changes -> silent again
     p4, tg4 = scan(t0 + timedelta(minutes=40), threads_with_new)
     assert p4["telegram_notification_mode"] == "silent_no_change"
     assert tg4.messages == []
 
-    # 5. t=+3h10m: Full digest cadence reached -> sends complete FULL RANKED DIGEST with all 3 ranked items
     p5, tg5 = scan(t0 + timedelta(hours=3, minutes=10), threads_with_new)
     assert p5["telegram_notification_mode"] == "full_digest"
     assert len(tg5.messages) == 1
@@ -712,7 +721,7 @@ def _backtest_row(url: str, source: str, days_ago: float = 5.0, title: str = "st
 
 def test_backtest_counts_only_engagement_won_after_the_bot_found_the_story(tmp_path) -> None:
     store = StateStore(str(tmp_path / "s.db"))
-    cases = {  # url: (source, platform, engagement over time, expected win)
+    cases = {
         "https://a.example/already-big-on-hn": ("Hacker News / top+best", "hacker_news", (880, 900), None),
         "https://a.example/found-early-on-hn": ("Hacker News / newest", "hacker_news", (25, 900), 875.0),
         "https://github.com/o/famous-repo": ("RSS / Blog", "github", (5000, 5400), None),
@@ -748,7 +757,6 @@ def test_backtest_uses_stored_embeddings_and_the_live_thresholds(tmp_path, monke
         lift = result["component_lift"]["convergence"]
         return lift["hit_mean"] + lift["miss_mean"]
 
-    # The four outlets agree at cosine 0.80: one story on a quiet model, plain background on a crowded one.
     assert convergence_points(0.43, 0.10) > 0.0
     assert convergence_points(0.80, 0.03) == 0.0
 
