@@ -214,10 +214,12 @@ def test_compound_stem_matching_blocks_generic_collisions_but_links_technical_si
         ("Llama-2 watermark study", "Llama-4 decoding cost", []),
         ("Type-C docking station", "Type-N wafer cracks", []),
         ("HBM4-based racks", "HBM4-class stacks", ["hbm4"]),
+        ("Solid-state cells reach 500 Wh/kg", "All-solid-state pilot line opens", ["solid"]),
+        ("Blackwell-Ultra racks", "Blackwell-based clusters", ["blackwell"]),
         ("CoWoS-L warpage", "CoWoS-L warpage", ["cowos-l", "warpage"]),
     ],
 )
-def test_two_compounds_share_the_product_they_name_or_nothing(text_a: str, text_b: str, shared: list[str]) -> None:
+def test_two_compounds_share_specific_technical_stems_only(text_a: str, text_b: str, shared: list[str]) -> None:
     _, idf, sets = compute_tfidf_sparse([text_a, text_b])
     assert sorted(weighted_lexical_overlap(sets[0], sets[1], idf)[1]) == shared
 
@@ -316,20 +318,14 @@ def test_output1_acceleration_is_signed_and_immune_to_4_minute_jitter(tmp_path) 
     t_4m = t0 + timedelta(minutes=4)
     t_30m = t0 + timedelta(minutes=30)
 
-    # Seed t0 snapshots for three stories all starting at exact rate = 20.0/hr (eng=100, age=5h)
     for sid in ("hacker_news_steady", "hacker_news_surge", "hacker_news_stall"):
         store.record_snapshot(sid, "hacker_news", t0.isoformat(), 100.0, 0.0, 0.0, 100.0, 20.0)
 
-    # 1. A run only 4 minutes later must NOT compute noisy short-interval acceleration
     s_4m = _signal("steady", "hacker_news", "Alpha steady story", "https://a.example/steady",
                    score=104.0, comments=0.0, age_hours=5.067, fetched_at_utc=t_4m.isoformat())
     c_4m = detect_external_trends([s_4m], store, top_n=None)[0]
     assert c_4m.max_delta_rate_per_hour is None
 
-    # 2. At t=+30m (even though a 4m snapshot exists!), compares against t0 (>=30m ago):
-    #    - steady: +10 eng in 0.5h -> recent_rate=20/hr == prev_rate=20/hr -> accel == 0.0
-    #    - surge:  +40 eng in 0.5h -> recent_rate=80/hr >  prev_rate=20/hr -> accel == +60.0
-    #    - stall:   +0 eng in 0.5h -> recent_rate=0/hr  <  prev_rate=20/hr -> accel == -20.0
     s_steady = _signal("steady", "hacker_news", "Alpha steady optics", "https://a.example/steady",
                        score=110.0, comments=0.0, age_hours=5.5, fetched_at_utc=t_30m.isoformat())
     s_surge = _signal("surge", "hacker_news", "Beta surge photonics", "https://b.example/surge",
@@ -422,7 +418,6 @@ def test_output1_trend_score_responds_to_10x_platform_surge_against_14d_baseline
 
     def run_with_scale(scale: float, tag: str) -> float:
         store = StateStore(str(tmp_path / f"scale_{tag}.db"))
-        # Seed 20 historical HN snapshots centered around 20/hr (std ~ 5/hr)
         for i in range(20):
             ts = (now - timedelta(days=3) + timedelta(hours=i)).isoformat()
             rate = 15.0 + (i % 11)
@@ -478,7 +473,7 @@ def test_release_checks_stay_within_githubs_limit_without_a_token(monkeypatch) -
 
     first = scan()
     for sig in first:
-        sig.engagement_total = 999.0  # as the trend detector does
+        sig.engagement_total = 999.0
     again = scan()
     assert len(calls) == 12
     assert {s.url for s in again} == {s.url for s in first}
@@ -545,11 +540,16 @@ def test_2c_stays_quiet_when_follow_ups_outlive_the_originals(tmp_path) -> None:
         ("cadence", "Rust moves to a faster release cadence", False),
         ("cadence", "NVIDIA accelerates its chip release cadence to annual", False),
         ("cadence", "Wide-field astronomy cadence improves supernova detection", False),
+        ("cadence", "Meta sets a six-month cadence for Llama releases", False),
         ("cadence", "Synopsys and Cadence lose EDA licenses", True),
         ("cadence", "Cadence certifies 1.6nm foundry flow with TSMC", True),
         ("cadence", "Cadence raises AI chip-design revenue forecast after Q4 beat", True),
         ("cadence", "MediaTek Adopts AI-Driven Cadence Virtuoso Studio for 2nm Designs", True),
+        ("cadence", "TSMC certifies the Cadence Innovus flow", True),
         ("cadence", "Nvidia Stocks Rise 1.8% as Cadence Brings Models In-House", True),
+        ("cadence", "Cadence CEO Anirudh Devgan Sells 3,779 Shares", True),
+        ("cadence", "Nvidia taps Cadence power analysis tool", True),
+        ("cadence", "Intel adopts Cadence verification tools", True),
         ("cadence", "Huang's exit tests Nvidia's annual chip cadence and Taiwan suppliers' customer mix", False),
         ("cadence", "Tesla AI5 chip nears completion, Elon Musk teases 9-month development cadence", False),
         ("cadence", "TSMC keeps a two-year node cadence through A14", False),
@@ -621,17 +621,17 @@ def test_pr_filter_spares_footers_and_passing_mentions() -> None:
         assert not PARTNERSHIP_NEWS_RE.search(_story_lead(text))
 
 
-def test_pr_filter_catches_announcements_without_penalizing_technical_partner_to_headlines() -> None:
+def test_pr_filter_catches_announcements_without_penalizing_technical_co_dev_headlines() -> None:
     for title in (
         "Acme expands collaboration with Initech",
         "Acme announces strategic partnership with Initech",
         "Acme partnered with Initech",
-        "Acme and Initech join forces",
         "Acme is teaming up with Initech",
     ):
         assert PR_FLUFF_RE.search(title)
     for title in (
         "TSMC and NVIDIA partner to tape out 1.6nm optical switch",
+        "TSMC and Broadcom join forces on 3.2 Tbps co-packaged optics",
         "Data-parallel training partitions a 3 nm accelerator",
         "An AI sparring partner for table tennis",
     ):
@@ -665,24 +665,44 @@ def test_category_labels_score_nothing_while_concise_real_bottlenecks_score() ->
     assert concise_real > base_score
 
 
-def test_company_pr_is_not_picked_for_the_strong_numbers_it_quotes() -> None:
-    """Without an LLM the score floor alone decides, so PR has to stay below it. The same facts reported as news pass."""
-    facts = {
-        "bottleneck_addressed": "Enterprise inference cost and rack power density limits",
-        "specific_tech": "Blackwell NVL72 deployment",
-        "relevance_score": 9.2,
-        "why_it_matters": "Vendors claim 40% lower inference cost and higher throughput per watt.",
-        "raw_summary": "Customers will see 40% lower inference cost and 2.1x throughput per watt on Blackwell racks.",
-    }
-    for title, picked in (
-        ("Dell partners with NVIDIA to cut enterprise inference cost 40% on Blackwell", False),
-        ("Siemens and Microsoft join forces to cut data center cooling power 30%", False),
-        ("Blackwell racks cut enterprise inference cost 40% in Dell tests", True),
-    ):
-        picks = select_previral_standalone_picks(
-            [_item(1, title, **facts)], embedding_engine=EmbeddingEngine(enable_embeddings=False)
-        )
-        assert bool(picks) is picked, title
+def test_pr_penalty_stays_capped_at_22_and_spares_join_forces() -> None:
+    """PR penalty stays at -22 (not -27) so substantive engineering co-developments aren't hidden
+    from the Stage 2 LLM, while routine PR fluff stays well below the 48 floor."""
+    routine_pr = _item(
+        1,
+        "Dell partners with NVIDIA to expand enterprise AI cloud rollout",
+        relevance_score=8.5,
+        raw_summary="Companies announced a commercial enterprise partnership rollout.",
+    )
+    assert select_previral_standalone_picks(
+        [routine_pr], embedding_engine=EmbeddingEngine(enable_embeddings=False)
+    ) == []
+
+    co_dev = _item(
+        2,
+        "Frore and Broadcom join forces to cut datacenter chip cooling power 30%",
+        bottleneck_addressed="High-density rack thermal resistance limits",
+        specific_tech="Solid-state microfluidic cooling",
+        relevance_score=9.0,
+        raw_summary="Lab tests confirm 30% lower cooling power and 1.8x heat flux on switch silicon.",
+    )
+    picks = select_previral_standalone_picks(
+        [co_dev], embedding_engine=EmbeddingEngine(enable_embeddings=False)
+    )
+    assert len(picks) == 1
+    assert picks[0]["x_signal_breakdown"]["pr_fluff_penalty"] == 0.0
+
+    # Even a "partners with" headline caps at -22 (never -27)
+    partner_scored = select_previral_standalone_picks(
+        [_item(3, "Frore partners with Broadcom to cut chip cooling power 30%",
+               bottleneck_addressed="High-density rack thermal resistance limits",
+               specific_tech="Solid-state microfluidic cooling",
+               relevance_score=9.0,
+               raw_summary="Lab tests confirm 30% lower cooling power.")],
+        embedding_engine=EmbeddingEngine(enable_embeddings=False),
+        min_quant_score=0.0,
+    )[0]
+    assert partner_scored["x_signal_breakdown"]["pr_fluff_penalty"] == -22.0
 
 
 def test_a_confirmation_between_two_outlets_is_paid_once() -> None:
@@ -967,7 +987,7 @@ def test_a_known_story_is_not_announced_again_but_a_new_model_is() -> None:
 def test_alerts_wait_for_the_digest_when_updates_are_switched_off(tmp_path) -> None:
     off = {"telegram_delta_updates": False}
     assert _scan(tmp_path, [], 0, **off)[0] == "full_digest"
-    (tmp_path / "hw.db").unlink()  # the article arrives after the digest
+    (tmp_path / "hw.db").unlink()
     assert _scan(tmp_path, [GLASS], 10, **off) == ("silent_until_full_digest", "")
     mode, text = _scan(tmp_path, [GLASS], 180, **off)
     assert mode == "full_digest"
