@@ -1,4 +1,4 @@
-"""Unit tests for Track 2B strict fail-closed 72h freshness and Silence-by-Default Dense-Semantic Tech Breakthrough × X Phoenix engine."""
+"""Unit tests for Track 2B strict fail-closed 72h freshness and Silence-by-Default Pure-Merit Dense-Semantic Breakthrough engine."""
 
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from src.previral_x import (
     SEMANTIC_PROTOTYPE_INSTRUCT,
     _build_semantic_eval_text,
     _compute_semantic_margin_scale,
-    _extract_entities_and_cashtags,
     _is_already_on_x_url,
     _is_automated_release_tag_url,
     _score_source_asymmetry,
@@ -339,7 +338,7 @@ def test_db_bridge_filters_old_rfc2822_rows_and_preserves_created_at(tmp_path) -
 
 
 def test_previral_x_ranks_high_polarity_metrics_and_convergence_over_pr_fluff() -> None:
-    """Tech × X Phoenix scorer promotes primary technical bottlenecks with convergence and rejects PR fluff."""
+    """Pure-merit scorer promotes primary technical bottlenecks with convergence and rejects PR fluff."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_4h = (now - timedelta(hours=4)).isoformat()
     fresh_6h = (now - timedelta(hours=6)).isoformat()
@@ -420,19 +419,17 @@ def test_previral_x_ranks_high_polarity_metrics_and_convergence_over_pr_fluff() 
     assert len(picks) == 1
     top = picks[0]
     assert top["convergence_count"] == 2
-    assert "$TSM" in top["target_cashtags"]
-    assert "$NVDA" in top["target_cashtags"]
+    assert "target_cashtags" not in top
+    assert "x_liquidity_bridge" not in top["x_signal_breakdown"]
     assert top["published_age_hours"] == 4.0
     assert top["quant_previral_score"] >= 65.0
     assert top["x_signal_breakdown"]["convergence"] >= 5.0
-    assert top["x_signal_breakdown"]["x_liquidity_bridge"] >= 7.0
     assert "Interposer warpage caps" in top["why_it_matters"]
 
 
 def test_substance_gated_bridge_ranks_lab_breakthrough_above_ticker_corporate_fluff() -> None:
     """A foundational lab breakthrough with zero stock tickers must decisively outrank
-    ticker-stuffed corporate commentary without hard technical evidence, while substantive
-    tech tied to major X entities gets full X liquidity credit."""
+    ticker-stuffed corporate commentary without hard technical evidence."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_24h = (now - timedelta(hours=24)).isoformat()
     fresh_3h = (now - timedelta(hours=3)).isoformat()
@@ -487,8 +484,8 @@ def test_substance_gated_bridge_ranks_lab_breakthrough_above_ticker_corporate_fl
 
 def test_previral_substance_gate_blocks_pr_fluff_dollars_and_allows_non_numeric_tech_releases() -> None:
     """PR fluff using generic verbs or dollar deals ('$50M strategic partnership', '$2B bond offering')
-    must stay capped, while non-numeric technical releases with concrete empirical artifacts unlock
-    full X bridge credit, and Track 2A exclusions match across arXiv URL variants."""
+    must stay blocked, while non-numeric technical releases with concrete empirical artifacts qualify
+    cleanly, and Track 2A exclusions match across arXiv URL variants."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_3h = (now - timedelta(hours=3)).isoformat()
 
@@ -565,9 +562,8 @@ def test_previral_substance_gate_blocks_pr_fluff_dollars_and_allows_non_numeric_
     assert len(picks) == 1
     p = picks[0]
     assert p["url"] == non_numeric_release.url
-    assert p["x_signal_breakdown"]["x_liquidity_bridge"] >= 7.0
     assert p["x_signal_breakdown"]["pr_fluff_penalty"] == 0.0
-    assert p["quant_previral_score"] >= 55.0
+    assert p["quant_previral_score"] >= 50.0
 
 
 def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_and_partners_pr() -> None:
@@ -672,34 +668,49 @@ def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_an
     assert [p["url"] for p in picks] == [real_milestone.url]
 
 
-def test_entity_cashtags_avoid_robotics_arm_amperage_and_meta_learning_false_positives() -> None:
-    """Robotics 'arm', electrical '18A', 'meta-learning', and satellite 'constellation' must NOT
-    emit false $ARM/$INTC/$META/$CEG cashtags, while true semiconductor/company mentions still match."""
-    _, tags_humanoid = _extract_entities_and_cashtags(
-        "learning natural humanoid locomotion and bimanual robotic arm manipulation with 18a peak actuator current"
-    )
-    assert "$ARM" not in tags_humanoid
-    assert "$INTC" not in tags_humanoid
+def test_track2b_has_no_cashtag_system_or_ticker_bias() -> None:
+    """Track 2B must rank purely on technological merit with zero public-stock cashtag bias:
+    identical technical breakthroughs with vs. without ticker names score identically."""
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    fresh_3h = (now - timedelta(hours=3)).isoformat()
 
-    _, tags_meta_sci = _extract_entities_and_cashtags(
-        "meta-learning meta-analysis of optical metasurface satellite constellation routing"
+    with_tickers = _make_item(
+        1,
+        url="https://arxiv.org/abs/2612.01111",
+        title="New Interposer Coating Cuts Thermal Resistance 32% for NVIDIA and TSMC",
+        source="arXiv / cs.AR",
+        source_type="research",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        bottleneck="Thermomechanical warpage ceiling in wafer-scale panels",
+        tech="Ceramic interposer coating",
+        rel=9.0,
+        why="Measured 32% lower thermal resistance in lab test vehicles.",
     )
-    assert "$META" not in tags_meta_sci
-    assert "$CEG" not in tags_meta_sci
+    without_tickers = _make_item(
+        2,
+        url="https://arxiv.org/abs/2612.01112",
+        title="New Interposer Coating Cuts Thermal Resistance 32% for Research Labs",
+        source="arXiv / cs.AR",
+        source_type="research",
+        published_at=fresh_3h,
+        created_at=fresh_3h,
+        bottleneck="Thermomechanical warpage ceiling in wafer-scale panels",
+        tech="Ceramic interposer coating",
+        rel=9.0,
+        why="Measured 32% lower thermal resistance in lab test vehicles.",
+    )
 
-    _, tags_real_silicon = _extract_entities_and_cashtags(
-        "arm neoverse server cpu cores challenge intel 18a and tsmc a16 nodes while meta trains llama on nvidia"
-    )
-    assert "$ARM" in tags_real_silicon
-    assert "$INTC" in tags_real_silicon
-    assert "$TSM" in tags_real_silicon
-    assert "$META" in tags_real_silicon
-    assert "$NVDA" in tags_real_silicon
+    p_with = select_previral_standalone_picks(
+        db_items=[with_tickers], llm_client=None, min_quant_score=0.0, now_utc=now
+    )[0]
+    p_without = select_previral_standalone_picks(
+        db_items=[without_tickers], llm_client=None, min_quant_score=0.0, now_utc=now
+    )[0]
 
-    _, tags_arm_ctx = _extract_entities_and_cashtags(
-        "custom arm-based cpu architecture cuts hyperscaler server power by 28%"
-    )
-    assert "$ARM" in tags_arm_ctx
+    assert p_with["quant_previral_score"] == p_without["quant_previral_score"]
+    assert "target_cashtags" not in p_with
+    assert "x_liquidity_bridge" not in p_with["x_signal_breakdown"]
 
 
 def test_previral_cooldown_rotates_to_unseen_fresh_items_across_runs(tmp_path) -> None:
@@ -757,7 +768,7 @@ def test_previral_cooldown_rotates_to_unseen_fresh_items_across_runs(tmp_path) -
 
 
 def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
-    """LLM Track 2B prompt receives full context + Tech × X Phoenix rubric, blends 60/40, and omits tweet copy."""
+    """LLM Track 2B prompt receives full context + Tech × X Phoenix rubric (zero cashtags), blends 60/40, and omits tweet copy."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_5h = (now - timedelta(hours=5)).isoformat()
     captured_prompts: list[str] = []
@@ -774,7 +785,7 @@ def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
         bottleneck="High-NA EUV stochastic defect ceiling at 1.4nm pitch",
         tech="ASML EXE:5000 High-NA EUV",
         rel=9.3,
-        why="Mask pellicle transmission drops 14% under 0.55 NA optics, forcing $ASML/$TSM capex trade-offs.",
+        why="Mask pellicle transmission drops 14% under 0.55 NA optics, forcing capex trade-offs.",
     )
 
     ext_cluster = ExternalTrendCluster(
@@ -813,7 +824,6 @@ def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
                     {
                         "composite_id": "ai_hardware:10",
                         "x_virality_score": 90,
-                        "target_cashtags": ["$ASML", "$TSM"],
                         "virality_drivers": ["22% 1.4nm yield hit", "High-NA pellicle limit"],
                     }
                 ]
@@ -840,14 +850,22 @@ def test_previral_llm_receives_quant_telemetry_and_blends_score() -> None:
     assert len(picks) == 1
     p = picks[0]
     assert p["scoring_mode"] == "llm"
-    assert "$ASML" in p["target_cashtags"]
+    assert "target_cashtags" not in p
     assert "Mask pellicle transmission drops 14%" in p["why_it_matters"]
     assert p["blended_previral_score"] == round(0.60 * 90.0 + 0.40 * p["quant_previral_score"], 1)
-    assert captured_prompts and "Age: 5.0h" in captured_prompts[0] and "$ASML" in captured_prompts[0]
+    assert captured_prompts and "Age: 5.0h" in captured_prompts[0]
     assert "Domain:" in captured_prompts[0] and "Thesis:" in captured_prompts[0]
     assert "Technological Breakthrough & Physical Impact" in captured_prompts[0]
     assert "Phoenix" in captured_prompts[0]
-    for removed in ("x_hook", "sniper_reply_angle", "visual_idea", "first_30m_playbook", "x_archetype", "recommended_format"):
+    for removed in (
+        "x_hook",
+        "sniper_reply_angle",
+        "visual_idea",
+        "first_30m_playbook",
+        "x_archetype",
+        "recommended_format",
+        "target_cashtags",
+    ):
         assert removed not in captured_prompts[0]
         assert removed not in p
 
@@ -972,7 +990,7 @@ def test_evaluated_rejected_items_not_resubmitted_until_convergence_increases(tm
         bottleneck="Glass core substrate micro-via thermomechanical cracking ceiling",
         tech="TGV glass-core substrate",
         rel=9.2,
-        why="Experimental silicon test vehicles show 28% lower signal loss on NVIDIA/TSMC substrates.",
+        why="Experimental silicon test vehicles show 28% lower signal loss on glass substrates.",
     )
 
     llm_calls = 0
@@ -988,7 +1006,6 @@ def test_evaluated_rejected_items_not_resubmitted_until_convergence_increases(tm
                     {
                         "composite_id": "ai_hardware:41",
                         "x_virality_score": 88,
-                        "target_cashtags": ["$TSM", "$NVDA"],
                         "virality_drivers": ["2-source convergence", "28% lower glass-core loss"],
                     }
                 ]
@@ -1098,7 +1115,7 @@ def test_cohort_outlier_gate_and_routine_survey_dampener_stop_queue_draining() -
         bottleneck="Copper SerDes reach and AI cluster optical interconnect power wall",
         tech="Monolithic silicon photonics co-packaged optics switch",
         rel=9.6,
-        why="Tape-out silicon measurements verify 46% lower energy (1.1 pJ/bit) at 3.2 Tbps for $NVDA/$TSM.",
+        why="Tape-out silicon measurements verify 46% lower energy (1.1 pJ/bit) at 3.2 Tbps.",
         thesis="Co-packaged optics breaks the multi-rack bandwidth and thermal wall.",
     )
 
@@ -1168,7 +1185,7 @@ def test_no_daily_pacing_inflation_merit_only_qualification(tmp_path) -> None:
         bottleneck="3.5x reticle CoWoS-L thermomechanical warpage packaging yield cliff",
         tech="TSMC CoWoS-L 3.5x reticle silicon interposer",
         rel=9.8,
-        why="Finite-element and wafer-lot ablation show a 50% yield cliff capping $NVDA/$TSM shipments.",
+        why="Finite-element and wafer-lot ablation show a 50% yield cliff capping shipments.",
     )
 
     class MeritSession:
@@ -1178,13 +1195,11 @@ def test_no_daily_pacing_inflation_merit_only_qualification(tmp_path) -> None:
                     {
                         "composite_id": "ai_software_stack:51",
                         "x_virality_score": 76,
-                        "target_cashtags": ["$NVDA"],
                         "virality_drivers": ["24% latency cut"],
                     },
                     {
                         "composite_id": "ai_hardware:52",
                         "x_virality_score": 94,
-                        "target_cashtags": ["$TSM", "$NVDA"],
                         "virality_drivers": ["50% Rubin packaging yield cliff"],
                     },
                 ]
@@ -1302,7 +1317,6 @@ def test_dense_semantic_scoring_promotes_paraphrased_breakthrough_and_suppresses
         n = float(np.linalg.norm(v))
         return v / n if n > 0 else v
 
-    # 6D orthogonal prototype axes: [bt_physics, bt_ai, proof_1, proof_2, pr_fluff, survey]
     class FakeContrastiveEmbedder:
         enabled = True
 
@@ -1367,12 +1381,11 @@ def test_dense_semantic_scoring_promotes_paraphrased_breakthrough_and_suppresses
 
 
 def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_guards_empty_or_degenerate_embeddings() -> None:
-    """Regression checks for Fixes 1, 3, 4, and 5:
+    """Regression checks for contrastive proof and degenerate embeddings:
     1) High raw `proof_sim` due to anisotropy on a PR or survey item must NOT award semantic proof points.
     2) Verified lexical proof on a non-PR/non-survey item must NEVER be downgraded by moderate `proof_sim`.
     3) Negative-margin PR/survey items get 0.0 breakthrough depth (no free `abs_norm` or depth padding).
-    4) Routine surveys mentioning `$NVDA` + trivial metrics (e.g. `2%`) keep X liquidity bridge capped at 2.0.
-    5) Blank/None metadata fields never raise TypeError or emit empty strings to `embed_texts()`,
+    4) Blank/None metadata fields never raise TypeError or emit empty strings to `embed_texts()`,
        and degenerate `(N, 0)` matrices safely fall back to sparse/lexical scoring."""
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_2h = (now - timedelta(hours=2)).isoformat()
@@ -1437,8 +1450,6 @@ def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_gu
         n = float(np.linalg.norm(v))
         return v / n if n > 0 else v
 
-    # 7D basis: [pos, proof, pr, survey, id_blank, id_survey, id_release]
-    # Orthogonal item axes keep pairwise item dot products < 0.78 while testing exact prototype scores.
     class AnisotropyEmbedder:
         enabled = True
 
@@ -1483,15 +1494,12 @@ def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_gu
     )
     assert all(bool(t and t.strip()) for t in seen_embed_inputs)
     by_url = {p["url"]: p for p in picks}
-    # Fix 1, 3, 4 on anisotropic_survey: 0 breakthrough depth, no semantic proof bonus, capped $NVDA bridge
     survey_bd = by_url[anisotropic_survey.url]["x_signal_breakdown"]
     assert survey_bd["semantic_breakthrough_depth"] == 0.0
-    assert survey_bd["copy_link_empirical_density"] == 5.5  # Only bare `2%` metric; 0 semantic proof leakage
-    assert survey_bd["x_liquidity_bridge"] == 2.0  # Capped despite NVIDIA + 2% mention
-    # Fix 1 & Qwen-scale margin on lexical_proof_release: full proof + full X liquidity bridge
+    assert survey_bd["copy_link_empirical_density"] == 6.5  # Only bare `2%` metric; 0 semantic proof leakage
+    assert "x_liquidity_bridge" not in survey_bd
     release_bd = by_url[lexical_proof_release.url]["x_signal_breakdown"]
-    assert release_bd["copy_link_empirical_density"] >= 8.0
-    assert release_bd["x_liquidity_bridge"] >= 7.0
+    assert release_bd["copy_link_empirical_density"] >= 8.5
 
     class ZeroColEmbedder:
         enabled = True
@@ -1509,7 +1517,7 @@ def test_contrastive_proof_blocks_anisotropy_leak_preserves_lexical_rigor_and_gu
     )
     assert len(fallback_picks) == 1
     assert fallback_picks[0]["semantic_breakthrough_margin"] is None
-    assert fallback_picks[0]["x_signal_breakdown"]["copy_link_empirical_density"] >= 8.0
+    assert fallback_picks[0]["x_signal_breakdown"]["copy_link_empirical_density"] >= 8.5
 
 
 def test_already_saturated_external_trend_excluded_from_track2b() -> None:
@@ -1573,26 +1581,21 @@ def test_smooth_semantic_transitions_instruct_prefix_and_adaptive_margin_scale()
     2) Crossing `margin = 0.00` (+0.01 -> -0.01) tapers smoothly instead of zeroing verified lexical depth.
     3) Crossing `margin = -0.06` (-0.059 -> -0.060) changes smoothly (< 1.5 pts, no -13 pt cliff).
     4) Cohort-adaptive `_compute_semantic_margin_scale` stays bounded in [0.10, 0.22] and defaults to 0.15."""
-    # 1. Adaptive margin scale bounds
     assert _compute_semantic_margin_scale(None) == 0.15
     assert _compute_semantic_margin_scale([(0.55, 0.50, 0.40, 0.45)] * 4) == 0.15
-    # Flat noise pool (>= 8 items with MAD = 0) floors at 0.10
     assert _compute_semantic_margin_scale([(0.55, 0.50, 0.50, 0.50)] * 10) == 0.10
-    # Tight realistic Qwen pool (margins spread across [-0.06 .. +0.10], MAD ~ 0.04) adapts cleanly inside (0.10, 0.15)
     tight_rows = [
         (0.55, 0.50, 0.20, 0.55 - m)
         for m in (-0.06, -0.04, -0.02, 0.0, 0.02, 0.04, 0.06, 0.08, 0.10)
     ]
     tight_scale = _compute_semantic_margin_scale(tight_rows)
     assert 0.10 <= tight_scale <= 0.15
-    # Wide spread pool caps at 0.22
     wide_rows = [
         (0.55, 0.50, 0.10, max(0.0, 0.55 - m))
         for m in (-0.40, -0.30, -0.20, -0.10, 0.0, 0.10, 0.20, 0.30, 0.40)
     ]
     assert _compute_semantic_margin_scale(wide_rows) == 0.22
 
-    # 2. Smooth transitions + asymmetric Instruct prefix check
     now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
     fresh_3h = (now - timedelta(hours=3)).isoformat()
 
@@ -1620,8 +1623,6 @@ def test_smooth_semantic_transitions_instruct_prefix_and_adaptive_margin_scale()
             def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
                 captured_inputs.extend(texts)
                 rows: list[np.ndarray] = []
-                # 5D basis: [pos, proof, pr, survey, residual]
-                # Construct exact dot products: pos_sim=0.55, proof_sim=0.45, pr_sim=0.20, survey_sim=survey_sim
                 rem_sq = max(0.0, 1.0 - (0.55 ** 2 + 0.45 ** 2 + 0.20 ** 2 + survey_sim ** 2))
                 item_vec = np.asarray(
                     [0.55, 0.45, 0.20, survey_sim, float(np.sqrt(rem_sq))],
@@ -1659,16 +1660,13 @@ def test_smooth_semantic_transitions_instruct_prefix_and_adaptive_margin_scale()
     p_neg059, _ = _run_with_survey_sim(0.609)           # margin = -0.059
     p_neg060, _ = _run_with_survey_sim(0.610)           # margin = -0.060
 
-    # Verify asymmetric Instruct prefix: 13 prototypes prefixed, candidate articles raw
     prefixed = [t for t in seen_inputs if t.startswith(SEMANTIC_PROTOTYPE_INSTRUCT)]
     raw_articles = [t for t in seen_inputs if "cowos-l interposer warpage" in t.lower()]
     assert len(prefixed) == 13
     assert raw_articles and all(not t.startswith(SEMANTIC_PROTOTYPE_INSTRUCT) for t in raw_articles)
 
-    # Crossing margin = 0.00 (+0.01 -> -0.01): dry breakthrough retains lexical/depth credit smoothly
     assert p_neg01["x_signal_breakdown"]["semantic_breakthrough_depth"] > 3.0
     assert abs(p_pos01["quant_previral_score"] - p_neg01["quant_previral_score"]) < 3.0
 
-    # Crossing margin = -0.06 (-0.059 -> -0.060): smooth delta (< 1.5 pts), NOT the old -13.1 pt cliff
     assert abs(p_neg059["quant_previral_score"] - p_neg060["quant_previral_score"]) < 1.5
     assert p_pos01["quant_previral_score"] > p_neg01["quant_previral_score"] > p_neg059["quant_previral_score"] >= p_neg060["quant_previral_score"]

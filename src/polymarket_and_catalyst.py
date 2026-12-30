@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 import numpy as np
 import requests
 
+from src.db_bridge import DB_FUTURE_TIMESTAMP_SKEW_HOURS
 from src.external_collectors import _AUTO_RELEASE_TAG_RE, canonicalize_url
 from src.market_taxonomy import (
     TICKER_ENTITY_PROFILES,
@@ -24,6 +25,7 @@ from src.market_taxonomy import (
     _SAFE_SHORT_TECH_ALIASES,
     _is_amd_company_mention,
     _is_nvidia_rubin_mention,
+    _mentions_name,
     _make_catalyst_id,
 )
 from src.models import (
@@ -118,7 +120,7 @@ def _extract_polymarket_entities(question: str) -> tuple[list[str], list[str]]:
             elif alias == "rubin":
                 ok = _is_nvidia_rubin_mention(low)
             else:
-                ok = bool(re.search(rf"(?<![a-z0-9-]){re.escape(alias)}(?![a-z0-9-])", low))
+                ok = _mentions_name(alias, low)
             if ok:
                 if alias not in seen_ent:
                     seen_ent.add(alias)
@@ -533,9 +535,8 @@ def _match_catalyst_entities_in_item(
                 or a in _AMBIGUOUS_SINGLE_WORD_ALIASES
             ):
                 continue
-            pat = rf"(?<![a-z0-9-]){re.escape(a)}(?![a-z0-9-])"
-            ok_full = bool(re.search(pat, full_low))
-            ok_prim = bool(re.search(pat, primary_low))
+            ok_full = _mentions_name(a, full_low)
+            ok_prim = _mentions_name(a, primary_low)
         if ok_full:
             seen.add(a)
             matched.append(alias)
@@ -841,6 +842,7 @@ def retrieve_catalyst_db_context(
             source_type=item.source_type,
             now_utc=now,
             lookback_hours=eff_load_lookback,
+            max_future_skew_hours=DB_FUTURE_TIMESTAMP_SKEW_HOURS,
         )
         if not is_fresh or age_h is None:
             continue

@@ -339,7 +339,7 @@ class DBViralMatch:
 
 @dataclass
 class PreViralPick:
-    """Track 2B: Fresh high-conviction bot DB item scored for X/Twitter pre-viral breakout potential."""
+    """Track 2B: Fresh high-conviction bot DB item scored strictly on technological breakthrough merit."""
 
     bot_name: str
     db_item_id: int
@@ -359,7 +359,6 @@ class PreViralPick:
     published_age_hours: float | None = None
     quant_previral_score: float = 0.0
     blended_previral_score: float = 0.0
-    target_cashtags: list[str] = field(default_factory=list)
     convergence_count: int = 1
     corpus_novelty: float = 1.0
     adjacent_external_trend: str = ""

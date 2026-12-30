@@ -272,6 +272,7 @@ def resolve_item_freshness_utc(
     - Rejects future-dated timestamps beyond `max_future_skew_hours` (default 2h)
       so conference announcements or misdated pages (e.g. "March 2027") never
       clamp to `0.0h` old and pass the freshness gate indefinitely.
+    - Ages an accepted future stamp (a local time zone read as UTC) from the time the bot stored the item.
     - Fails CLOSED when `published_at` is non-empty and unparseable, or when both
       `published_at` and `created_at` are missing/unparseable.
     - Rejects old scraped web pages or re-dated feed items when the URL itself encodes
@@ -296,7 +297,7 @@ def resolve_item_freshness_utc(
         if pub_dt < cutoff:
             age_h = (now - pub_dt).total_seconds() / 3600.0
             return False, pub_dt, round(age_h, 2), "published_older_than_window"
-        effective_dt = pub_dt
+        effective_dt = min(pub_dt, created_dt) if created_dt and pub_dt > now else pub_dt
     else:
         # published_at was blank/placeholder: allow fallback ONLY to a valid fresh created_at
         if created_dt is None:

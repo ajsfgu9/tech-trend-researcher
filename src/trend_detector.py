@@ -1,14 +1,14 @@
 """External trend detection using dependence-discounted Empirical-Bayes Noisy-OR confidence,
 3-layer causal propagation scoring (L1 Artifact -> L2 Builder/Social -> L3 Media/Market Consensus),
-platform-normalized velocity, exact artifact linking (canonical URL / arXiv ID), and
-Average-Linkage Agglomerative Clustering (UPGMA).
+historically anchored platform-normalized velocity, true signed acceleration over >=30m windows,
+exact artifact linking (canonical URL / arXiv ID), and Average-Linkage Agglomerative Clustering (UPGMA).
 
 Key guarantees:
 - Operates STRICTLY on external signals (never on upstream bot DB rows).
-- Computes real age-normalized engagement rates, within-platform percentile ranks,
-  median-normalized intensity and acceleration (so lower-volume specialist platforms
-  like HF Daily Papers, HF Trending Models, Mastodon, and Lobste.rs compete fairly
-  against HN/GitHub), and real snapshot-to-snapshot engagement deltas from `StateStore`.
+- Computes real age-normalized engagement rates, mid-rank tie-fair within-platform percentiles,
+  14-day historically anchored velocity intensity (so platform-wide surges/slumps move `trend_score`
+  while keeping cross-platform fairness), and true signed acceleration (`recent_rate - prev_rate`)
+  strictly over `>= 30 min` snapshot windows so 4–10 minute scans never suffer short-interval noise.
 - Collapses same-platform duplicate artifacts/titles before computing platform sample
   sizes, medians, and Empirical-Bayes priors so reposts cannot skew platform baselines.
 - Links external signals that reference the exact same canonical URL or arXiv paper ID
@@ -16,28 +16,17 @@ Key guarantees:
   / `huggingface.co`) at similarity `1.0` before UPGMA clustering so cross-platform
   corroboration is never missed due to paraphrased titles.
 - Isolates distinct `hf_trending_models` repositories structurally so unrelated open-weight
-  releases sharing template/tag formatting never collapse into a single mega-cluster unless
-  they share an exact arXiv ID.
+  releases sharing template/tag formatting never collapse into a single mega-cluster while
+  repackaged/resized variants of one release still merge cleanly.
 - Applies dependence-discounted Empirical-Bayes Noisy-OR evidence confidence:
       C = 1 - prod((1 - c_i) ** w_i),   N_eff = sum(w_i),
       P_eff = sum_p max_{i in p} w_i,   L_eff = sum_L max_{i in L} w_i
-  where `w_i` accounts for correlated/non-independent evidence BEFORE aggregation:
-  - Same-platform duplicate URLs, arXiv variants (`/abs/` vs `/pdf/`), identical titles,
-    or near-verbatim syndicated reposts collapse at `w_i = 0.0` (only strongest copy counts).
-  - Same underlying paper/URL appearing on a DIFFERENT platform receives discounted
-    cross-community corroboration (`w_i = 0.45 / k`) rather than full independence.
-  - Syndicated / near-verbatim copies across different hosts/platforms receive a firmer
-    discount (`w_i = 0.35 / k`).
-  - Distinct stories from the same single-publisher domain receive `w_i = 0.50 / k`.
-  - Genuinely independent reports retain full `w_i = 1.0`.
-- Rewards cross-layer causal propagation (`L1` Artifact Ignition -> `L2` Builder/Social
-  -> `L3` Media/Market Consensus) smoothly via `L_eff` and tags each cluster with `causal_layers`
-  and `propagation_stage`.
+- Rewards forward causal cross-layer propagation (`L1` -> `L2` -> `L3` within a 2h simultaneous-launch
+  cushion) at full `1.0x`, while discounting reverse-order cross-layer reactions (`0.4x`).
 - Computes z-scores ONLY when `StateStore` has >= 10 real historical snapshots
-  for that platform (no fabricated history arrays).
+  for that platform (read BEFORE storing current-run snapshots).
 - Clusters related signals via order-independent Average-Linkage Agglomerative
-  Clustering (UPGMA) with a minimum pairwise cohesion guard (`min_link_threshold`) so
-  anisotropic dense embeddings cannot snowball unrelated AI/LLM items into one mega-cluster.
+  Clustering (UPGMA) with a minimum pairwise cohesion guard (`min_link_threshold`).
 - Attaches L2-normalized cluster centroids from Call #1 dense embeddings so Track 2A
   can reuse them directly without re-embedding external clusters.
 """
@@ -48,8 +37,9 @@ import hashlib
 import math
 import os
 import re
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -65,6 +55,11 @@ from src.similarity import (
 from src.state_store import StateStore
 
 _SMALL_PLATFORM_ENGAGEMENT_PRIOR = 25.0
+MIN_ACCEL_WINDOW_HOURS = 0.5   # >= 30 minutes between baseline and current snapshot (eliminates 4-10m Poisson noise)
+MAX_ACCEL_WINDOW_HOURS = 24.0
+CAUSAL_ORDER_GRACE_HOURS = 2.0  # Simultaneous launches / minor README edits within 2h still count as forward causal
+_LAYER_RANK: dict[str, int] = {"L1": 1, "L2": 2, "L3": 3}
+
 _ARXIV_ID_RE = re.compile(
     r"(?:arxiv\.org/(?:abs|pdf|html)|huggingface\.co/papers)/(\d{4}\.\d{4,5})(?:v\d+)?",
     re.IGNORECASE,
@@ -104,6 +99,9 @@ _MULTI_TENANT_HOSTS = frozenset(
 )
 
 _EVENT_SHOCK_PLATFORMS = frozenset({"market_anomaly", "polymarket"})
+# Their score says how strong something is right now (trending score, 24h move, links in a cluster). It does not
+# count votes since publication, so an unchanged score means steady, not fading.
+_LEVEL_SCORE_PLATFORMS = _EVENT_SHOCK_PLATFORMS | {"hf_trending_models", "hf_trending_spaces", "techmeme"}
 _CASE_INSENSITIVE_PATH_HOSTS = frozenset({"github.com", "huggingface.co"})
 
 
@@ -113,6 +111,17 @@ def _parse_iso(ts: str) -> datetime:
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except ValueError:
         return datetime.now(timezone.utc)
+
+
+def _try_parse_iso(ts: str | None) -> datetime | None:
+    raw = (ts or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 def _median(values: list[float]) -> float:
@@ -166,10 +175,41 @@ def _extract_signal_arxiv_ids(sig: ExternalSignal) -> set[str]:
     return ids
 
 
-def _hf_model_family(repo_id: str) -> str:
-    """`qwen/qwen3-8b` and `qwen/qwen3-32b` -> `qwen/qwen` (publisher + leading name)."""
-    org, _, name = repo_id.partition("/")
-    return f"{org}/{re.split(r'[^a-z]', name, maxsplit=1)[0]}"
+# Packaging and tuning suffixes that do not make a new model
+_HF_VARIANT_TOKENS = frozenset(
+    {
+        "instruct", "chat", "base", "it", "hf", "gguf", "mlx", "awq", "gptq", "exl2", "exl3",
+        "bnb", "dynamic", "i1", "quantized", "fp8", "fp16", "bf16", "int4", "int8", "nvfp4",
+        "4bit", "8bit",
+    }
+)
+_HF_SIZE_TOKEN_RE = re.compile(r"a?\d+(?:\.\d+)?[bme]")
+
+
+def _is_same_hf_release(sig_a: ExternalSignal, sig_b: ExternalSignal) -> bool:
+    """`unsloth/Qwen4-32B-Instruct-GGUF` repackages `Qwen/Qwen4-32B`, and `Qwen/Qwen4-8B` is another size of it.
+
+    Across publishers the name must carry a version number (`qwen4`), or match in full: `voice-1b` and `voice-7b`
+    may have nothing in common. Other models of one publisher count only when they cite the same paper and share
+    the leading name. The paper alone proves nothing: default model cards and benchmark lists cite the same ones.
+    """
+    org_a, _, name_a = _extract_hf_model_repo_id(sig_a.url).partition("/")
+    org_b, _, name_b = _extract_hf_model_repo_id(sig_b.url).partition("/")
+    if not name_a or not name_b:
+        return False
+    parts_a, parts_b = (
+        [t for t in re.split(r"[-_]", name) if t and t not in _HF_VARIANT_TOKENS] for name in (name_a, name_b)
+    )
+    if parts_a and parts_a == parts_b:
+        return True
+    model_a, model_b = ([t for t in parts if not _HF_SIZE_TOKEN_RE.fullmatch(t)] for parts in (parts_a, parts_b))
+    if model_a == model_b and (org_a == org_b or re.search(r"\d", "".join(model_a))):
+        return True
+    if org_a != org_b:
+        return False
+    leading = [re.split(r"[^a-z]", name, maxsplit=1)[0] for name in (name_a, name_b)]
+    shared_papers = _extract_signal_arxiv_ids(sig_a) & _extract_signal_arxiv_ids(sig_b)
+    return bool(shared_papers) and leading[0] == leading[1]
 
 
 def _artifact_key(url: str) -> str:
@@ -231,6 +271,43 @@ def _classify_propagation_stage(layers: list[str]) -> str:
     if "L3" in lset:
         return "media_consensus"
     return "builder_debate"
+
+
+def _causal_layer_order_factor(member_sigs: list[ExternalSignal]) -> float:
+    """Check whether multi-layer clusters actually propagated forward (`L1 -> L2 -> L3`).
+
+    - Forward or simultaneous transitions (`earliest(lower_layer) <= earliest(higher_layer) + 2h`,
+      which also tolerates minor README/`lastModified` bumps) earn full `1.0` credit.
+    - Clearly reverse-order transitions (downstream media/social broke >2h *before* an upstream
+      artifact/builder reaction) are discounted to `0.4` so forward causal waves strictly outrank
+      reverse reactions without zeroing genuine multi-layer stories.
+    - A stamp of exactly midnight only names the day (Mastodon cards without a time), so it is no proof
+      that the higher layer came first on that day.
+    """
+    layer_earliest: dict[str, datetime] = {}
+    layer_latest_start: dict[str, datetime] = {}
+    for sig in member_sigs:
+        layer = get_platform_causal_layer(sig.platform)
+        dt = _try_parse_iso(sig.published_at_utc)
+        if dt is None:
+            continue
+        day_only = dt.astimezone(timezone.utc).time() == time.min
+        latest = dt + timedelta(days=1) if day_only else dt
+        layer_earliest[layer] = min(dt, layer_earliest.get(layer, dt))
+        layer_latest_start[layer] = min(latest, layer_latest_start.get(layer, latest))
+
+    ordered_layers = sorted(layer_earliest.keys(), key=lambda lyr: _LAYER_RANK.get(lyr, 99))
+    if len(ordered_layers) < 2:
+        return 1.0
+
+    grace = timedelta(hours=CAUSAL_ORDER_GRACE_HOURS)
+    weights: list[float] = []
+    for lyr_a, lyr_b in zip(ordered_layers, ordered_layers[1:]):
+        if layer_earliest[lyr_a] <= layer_latest_start[lyr_b] + grace:
+            weights.append(1.0)
+        else:
+            weights.append(0.4)
+    return sum(weights) / float(len(weights))
 
 
 def _deduplicate_platform_signals(
@@ -319,28 +396,23 @@ def _apply_hf_model_isolation(
     repo IDs stops false mega-clusters while still letting each model merge freely with
     HN/GitHub/Bluesky/HF Papers discussing it.
 
-    Only sizes of one release (same publisher, name family, and arXiv ID) may still merge. The
-    arXiv ID alone proves nothing: default model cards and benchmark lists cite the same papers.
+    Only repos of one release (`_is_same_hf_release`) may still merge.
     """
-    hf_entries: list[tuple[int, str, set[str]]] = []
-    for idx, sig in enumerate(signals):
-        if (sig.platform or "").strip().lower() != "hf_trending_models":
-            continue
-        repo_id = _extract_hf_model_repo_id(sig.url)
-        if repo_id:
-            hf_entries.append((idx, repo_id, _extract_signal_arxiv_ids(sig)))
+    hf_entries = [
+        idx
+        for idx, sig in enumerate(signals)
+        if (sig.platform or "").strip().lower() == "hf_trending_models" and _extract_hf_model_repo_id(sig.url)
+    ]
 
     if len(hf_entries) < 2:
         return sim_matrix
 
     modified = False
     for pos_a in range(len(hf_entries)):
-        idx_a, repo_a, arxiv_a = hf_entries[pos_a]
+        idx_a = hf_entries[pos_a]
         for pos_b in range(pos_a + 1, len(hf_entries)):
-            idx_b, repo_b, arxiv_b = hf_entries[pos_b]
-            if repo_a == repo_b:
-                continue
-            if arxiv_a & arxiv_b and _hf_model_family(repo_a) == _hf_model_family(repo_b):
+            idx_b = hf_entries[pos_b]
+            if _is_same_hf_release(signals[idx_a], signals[idx_b]):
                 continue
             if not modified:
                 sim_matrix = sim_matrix.copy()
@@ -358,22 +430,7 @@ def _compute_cluster_evidence_confidence(
     is_dense: bool,
 ) -> tuple[float, float, float, float]:
     """Compute dependence-discounted Noisy-OR confidence C, effective sample size N_eff,
-    effective cross-platform count P_eff, and effective causal layer count L_eff.
-
-    Formulation:
-        C = 1 - prod((1 - c_i) ** w_i),   N_eff = sum(w_i),
-        P_eff = sum_p max_{i in p} w_i,   L_eff = sum_L max_{i in L} w_i
-    Signals are ordered descending by credibility `c_i` so the strongest observation of any
-    duplicated, syndicated, or cross-posted artifact anchors at `w = 1.0`:
-    - Same-platform exact artifact, identical normalized title, or near-verbatim text duplicate
-      (`raw_sim >= 0.92` dense / `>= 0.82` sparse): `w_i = 0.0` (collapsed; zero inflation).
-    - Same underlying artifact/paper on a DIFFERENT platform (e.g., `arxiv.org/abs/<id>` on HN
-      + `huggingface.co/papers/<id>` on HF Daily Papers): `w_i = 0.45 / k` (discounted cross-
-      community validation of 1 shared paper/URL).
-    - Syndicated article / near-verbatim copy on a DIFFERENT platform: `w_i = 0.35 / k`.
-    - Distinct article from the same single-publisher domain: `w_i = 0.50 / k`.
-    - Truly independent evidence: `w_i = 1.0`.
-    """
+    effective cross-platform count P_eff, and effective causal layer count L_eff."""
     if not member_indices:
         return 0.0, 0.0, 0.0, 0.0
 
@@ -411,7 +468,10 @@ def _compute_cluster_evidence_confidence(
 
         same_plat_near_dup = any(
             (signals[j].platform or "").strip().lower() == plat
-            and float(raw_sim_matrix[idx, j]) >= syndication_sim_thresh
+            and (
+                float(raw_sim_matrix[idx, j]) >= syndication_sim_thresh
+                or _is_same_hf_release(sig, signals[j])
+            )
             for j in counted_indices
         )
         near_dup_count = sum(
@@ -468,14 +528,7 @@ def _agglomerative_average_linkage(
     min_link_threshold: float | None = None,
 ) -> list[list[int]]:
     """Order-independent Average-Linkage Agglomerative Clustering (UPGMA) with optional
-    complete-linkage cohesion guard (`min_link_threshold`).
-
-    Repeatedly merges the globally closest pair of active clusters using the exact
-    Lance-Williams UPGMA average-linkage update rule until no remaining pair meets
-    `threshold` (and, when `min_link_threshold` is set, every pairwise link across
-    the merged cluster satisfies `>= min_link_threshold`, preventing unrelated items
-    from snowballing into mega-clusters via anisotropic dense embeddings).
-    """
+    complete-linkage cohesion guard (`min_link_threshold`)."""
     n = int(sim_matrix.shape[0])
     if n == 0:
         return []
@@ -541,25 +594,40 @@ def _agglomerative_average_linkage(
 def enrich_signal_velocities(
     signals: list[ExternalSignal],
     state_store: StateStore,
+    baselines: dict[str, tuple[float, float, int] | None] | None = None,
 ) -> list[ExternalSignal]:
-    """Compute real engagement rates, observed snapshot deltas, and baseline z-scores."""
+    """Compute real engagement rates, true signed acceleration over >=30m windows, and baseline z-scores."""
+    # Read baselines before storing this run's snapshots so a signal is never compared with itself.
+    if baselines is None:
+        baselines = {p: state_store.get_platform_rate_baseline(p) for p in {s.platform for s in signals}}
+
     for sig in signals:
         eng_total = sig.score + 2.0 * sig.comments + 1.5 * sig.shares
         eng_rate = eng_total / max(1.0, sig.age_hours)
         sig.engagement_total = round(eng_total, 2)
         sig.engagement_rate_per_hour = round(eng_rate, 3)
 
-        prev = state_store.get_previous_snapshot(sig.signal_id)
+        dt_now = _parse_iso(sig.fetched_at_utc)
+        # Require >=30 minutes between baseline and current observation so fast 4-10 minute scans
+        # never amplify discrete Poisson upvote/comment jitter, and compute signed acceleration
+        # (`recent_rate - prev_rate`) instead of mistaking steady speed for acceleration. A level score has no
+        # running count to take a recent rate from: its change counts at the same age as the score itself.
+        cutoff_iso = (dt_now - timedelta(hours=MIN_ACCEL_WINDOW_HOURS) + timedelta(seconds=1)).isoformat()
+        prev = state_store.get_previous_snapshot(sig.signal_id, before_utc=cutoff_iso)
         if prev is not None:
             dt_prev = _parse_iso(str(prev["observed_at_utc"]))
-            dt_now = _parse_iso(sig.fetched_at_utc)
             elapsed_h = (dt_now - dt_prev).total_seconds() / 3600.0
-            if elapsed_h >= 0.05:  # >= 3 minutes between observations
-                delta_eng = max(0.0, eng_total - float(prev["engagement_total"]))
-                sig.delta_engagement = round(delta_eng, 2)
-                sig.delta_rate_per_hour = round(delta_eng / elapsed_h, 3)
+            if (MIN_ACCEL_WINDOW_HOURS - 1e-6) <= elapsed_h <= MAX_ACCEL_WINDOW_HOURS:
+                delta_eng = eng_total - float(prev["engagement_total"])
+                if sig.platform in _LEVEL_SCORE_PLATFORMS:
+                    acceleration = delta_eng / max(1.0, sig.age_hours)
+                else:
+                    recent_rate = max(0.0, delta_eng) / elapsed_h
+                    acceleration = recent_rate - float(prev["engagement_rate_per_hour"])
+                sig.delta_engagement = round(max(0.0, delta_eng), 2)
+                sig.delta_rate_per_hour = round(acceleration, 3)
 
-        baseline = state_store.get_platform_rate_baseline(sig.platform)
+        baseline = baselines.get(sig.platform)
         if baseline is not None:
             mean, std, _ = baseline
             sig.velocity_z_score = round((eng_rate - mean) / std, 3)
@@ -590,17 +658,18 @@ def detect_external_trends(
     dense_cluster_threshold: float | None = None,
     top_n: int | None = 12,
 ) -> list[ExternalTrendCluster]:
-    """Enrich external signals with platform-normalized velocity & dependence-discounted
+    """Enrich external signals with historically anchored velocity & dependence-discounted
     Empirical-Bayes confidence, link exact artifacts, cluster via cohesion-guarded UPGMA,
-    score cross-layer causal propagation (L1/L2/L3), and rank."""
+    score forward cross-layer causal propagation (L1->L2->L3), and rank."""
     if not signals:
         return []
 
-    enrich_signal_velocities(signals, state_store)
+    # Read historical 14-day baselines ONCE before storing this run's snapshots.
+    hist_baselines = {p: state_store.get_platform_rate_baseline(p) for p in {s.platform for s in signals}}
+    enrich_signal_velocities(signals, state_store, baselines=hist_baselines)
 
-    # Compute within-platform percentile ranks (0.0 -> 1.0), median engagement rates,
-    # and median total engagement on deduplicated unique stories so both velocity AND
-    # Empirical-Bayes priors stay scale-invariant and immune to same-platform duplicate inflation.
+    # Compute within-platform mid-rank percentiles (0.0 -> 1.0), batch medians, and historically
+    # anchored reference rates on deduplicated unique stories.
     by_platform: dict[str, list[ExternalSignal]] = defaultdict(list)
     for sig in signals:
         by_platform[sig.platform].append(sig)
@@ -608,6 +677,7 @@ def detect_external_trends(
     platform_pct: dict[str, float] = {}
     platform_sizes: dict[str, int] = {}
     platform_median_rate: dict[str, float] = {}
+    platform_ref_rate: dict[str, float] = {}
     platform_median_eng: dict[str, float] = {}
     for plat, plat_sigs in by_platform.items():
         unique_sigs, rep_map = _deduplicate_platform_signals(plat_sigs)
@@ -615,22 +685,27 @@ def detect_external_trends(
         n = len(ordered)
         platform_sizes[plat] = n
         denom = max(1, n - 1)
+        rates = [s.engagement_rate_per_hour for s in ordered]
         unique_pct: dict[str, float] = {}
-        for rank, s in enumerate(ordered):
-            unique_pct[s.signal_id] = (rank / denom) if n > 1 else 0.5
+        for s in ordered:
+            # Equal engagement gets equal standing: the middle of the ranks the tied stories occupy.
+            first, last = bisect_left(rates, s.engagement_rate_per_hour), bisect_right(rates, s.engagement_rate_per_hour) - 1
+            unique_pct[s.signal_id] = (0.5 * (first + last) / denom) if n > 1 else 0.5
         for s in plat_sigs:
             rep_id = rep_map.get(s.signal_id, s.signal_id)
             platform_pct[s.signal_id] = unique_pct.get(rep_id, 0.5)
-        platform_median_rate[plat] = max(
-            1.0, _median([s.engagement_rate_per_hour for s in ordered])
-        )
+        batch_med_rate = max(1.0, _median(rates))
+        platform_median_rate[plat] = batch_med_rate
+        # Anchor intensity & acceleration scaling on the 14-day historical mean when available so a
+        # platform-wide 10x surge or 10x slump moves `trend_score` instead of cancelling out completely,
+        # while falling back to the batch median on cold start to preserve cross-platform fairness.
+        hist_bl = hist_baselines.get(plat)
+        platform_ref_rate[plat] = max(1.0, float(hist_bl[0])) if hist_bl is not None else batch_med_rate
         platform_median_eng[plat] = max(
             1.0, _median([s.engagement_total for s in ordered])
         )
 
     # Per-signal Empirical-Bayes credibility c(s) = E / (E + prior).
-    # Shrinks low-traction flukes (e.g., 5-pt domain-query noise against a 100-pt HN median)
-    # while preserving full credibility for genuine breakouts on any platform.
     signal_credibility: dict[str, float] = {}
     for sig in signals:
         if platform_sizes.get(sig.platform, 0) >= 3:
@@ -650,8 +725,6 @@ def detect_external_trends(
     if embedding_engine is not None:
         dense_mat, backend = embedding_engine.embed_texts(texts)
 
-    # Dense embeddings (e.g. qwen3-embedding-8b) place unrelated AI/LLM items around 0.72-0.77 cosine.
-    # Calibrate dense UPGMA at >= 0.80 with a 0.72 complete-linkage floor to prevent mega-cluster snowballing.
     dense_floor = (
         float(dense_cluster_threshold)
         if dense_cluster_threshold is not None
@@ -673,7 +746,6 @@ def detect_external_trends(
     sim_matrix = _apply_exact_artifact_links(raw_sim_matrix, signals)
     sim_matrix = _apply_hf_model_isolation(sim_matrix, signals)
 
-    # Order-independent Average-Linkage Agglomerative Clustering (UPGMA) + pairwise cohesion guard
     cluster_indices = _agglomerative_average_linkage(
         sim_matrix,
         eff_threshold,
@@ -683,12 +755,10 @@ def detect_external_trends(
     clusters: list[ExternalTrendCluster] = []
     for members in cluster_indices:
         member_sigs = [signals[i] for i in members]
-        # Rank cluster members by platform-normalized standing so a #1 HF model/paper or Lobste.rs
-        # thread leads the cluster rather than being overwritten by a mediocre HN thread.
         member_sigs.sort(
             key=lambda s: (
                 platform_pct.get(s.signal_id, 0.5),
-                s.engagement_rate_per_hour / platform_median_rate.get(s.platform, 1.0),
+                s.engagement_rate_per_hour / platform_ref_rate.get(s.platform, 1.0),
                 s.velocity_z_score if s.velocity_z_score is not None else -1e9,
                 s.engagement_rate_per_hour,
             ),
@@ -706,8 +776,6 @@ def detect_external_trends(
         z_scores = [s.velocity_z_score for s in member_sigs if s.velocity_z_score is not None]
         avg_z = (sum(z_scores) / len(z_scores)) if z_scores else None
 
-        # Dependence-discounted Noisy-OR evidence confidence, effective sample size (N_eff),
-        # effective independent platform breadth (P_eff), and causal layer breadth (L_eff).
         (
             evidence_conf,
             eff_evidence_count,
@@ -721,7 +789,6 @@ def detect_external_trends(
             is_dense=is_dense,
         )
 
-        # Top distinctive corpus-weighted terms across cluster
         term_counts: Counter[str] = Counter()
         for s in member_sigs:
             for tok in set(tokenize_technical(f"{s.title} {' '.join(s.tags)}")):
@@ -732,22 +799,15 @@ def detect_external_trends(
             reverse=True,
         )[:8]
 
-        # Transparent, scale-invariant, dependence- & propagation-calibrated 0-100 ranking score:
-        # 1. Platform-normalized engagement velocity (percentile rank + median-normalized intensity)
-        # 2. Dependence-discounted cross-platform + cross-layer propagation bonus (P_eff + L_eff)
-        # 3. Effective independent evidence volume bonus (uses N_eff, not raw duplicate count)
-        # 4. Median-normalized snapshot acceleration + historical baseline z-score bonus
-        # 5. Dependence-discounted Empirical-Bayes shrinkage: raw_score * (0.25 + 0.75 * C)
+        # 1. Platform-normalized engagement velocity (mid-rank percentile + historically anchored intensity)
         best_vel_pts = 0.0
         for s in member_sigs:
             if platform_sizes.get(s.platform, 0) >= 3:
-                rel_rate = s.engagement_rate_per_hour / platform_median_rate.get(s.platform, 1.0)
+                rel_rate = s.engagement_rate_per_hour / platform_ref_rate.get(s.platform, 1.0)
                 pts = 32.0 * platform_pct.get(s.signal_id, 0.5) + min(
                     13.0, 6.5 * math.log1p(rel_rate)
                 )
             elif s.platform in _EVENT_SHOCK_PLATFORMS:
-                # Sparse real-money shock platforms emit only a few anomalies per cycle; cap raw
-                # small-platform velocity so a single modest shock cannot auto-cap at 45/45.
                 pts = min(30.0, 7.5 * math.log1p(s.engagement_rate_per_hour))
             else:
                 pts = min(45.0, 12.0 * math.log1p(s.engagement_rate_per_hour))
@@ -755,29 +815,40 @@ def detect_external_trends(
                 best_vel_pts = pts
         velocity_pts = min(45.0, best_vel_pts)
 
+        # 2. Dependence-discounted cross-platform + temporally ordered cross-layer propagation bonus
+        causal_order_mult = _causal_layer_order_factor(member_sigs)
         platform_pts = min(
             25.0,
             10.0 * max(0.0, eff_platform_count - 1.0)
-            + 6.0 * max(0.0, eff_layer_count - 1.0),
+            + 6.0 * max(0.0, eff_layer_count - 1.0) * causal_order_mult,
         )
+
+        # 3. Effective independent evidence volume bonus
         volume_pts = min(15.0, 5.0 * math.log1p(max(1.0, eff_evidence_count)))
 
+        # 4. Signed true acceleration (>=30m window) + signed 14-day historical baseline z-score
         accel_pts = 0.0
-        rel_deltas = [
-            s.delta_rate_per_hour / platform_median_rate.get(s.platform, 1.0)
+        rel_accels = [
+            s.delta_rate_per_hour / platform_ref_rate.get(s.platform, 1.0)
             for s in member_sigs
-            if s.delta_rate_per_hour is not None and s.delta_rate_per_hour > 0
+            if s.delta_rate_per_hour is not None
         ]
-        if rel_deltas:
-            accel_pts += min(10.0, 5.0 * math.log1p(max(rel_deltas)))
-        if avg_z is not None and avg_z > 0:
-            accel_pts += min(10.0, 4.0 * avg_z)
+        if rel_accels:
+            best_rel_accel = max(rel_accels)
+            if best_rel_accel > 0.0:
+                accel_pts += min(10.0, 5.0 * math.log1p(best_rel_accel))
+            elif best_rel_accel < 0.0:
+                accel_pts -= min(5.0, 2.5 * math.log1p(-best_rel_accel))
+        if avg_z is not None:
+            if avg_z > 0.0:
+                accel_pts += min(10.0, 4.0 * avg_z)
+            elif avg_z < 0.0:
+                accel_pts -= min(4.0, 2.0 * abs(avg_z))
 
-        raw_score = min(100.0, velocity_pts + platform_pts + volume_pts + accel_pts)
+        raw_score = max(0.0, min(100.0, velocity_pts + platform_pts + volume_pts + accel_pts))
         credibility_mult = 0.25 + 0.75 * evidence_conf
-        trend_score = round(min(100.0, raw_score * credibility_mult), 2)
+        trend_score = round(max(0.0, min(100.0, raw_score * credibility_mult)), 2)
 
-        # Compute L2-normalized centroid from member dense vectors for zero-cost Track 2A reuse
         centroid_vec: list[float] | None = None
         centroid_backend = ""
         if is_dense and dense_mat is not None:

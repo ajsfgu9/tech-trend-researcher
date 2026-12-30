@@ -13,45 +13,48 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      `trunk/*`, `b130xx`, `-rc2`) and already-live `x.com`/`twitter.com` status links.
    - Admits upstream items with `relevance_score >= 7.0` (`PREVIRAL_MIN_RELEVANCE=7.0`).
 
-2. Dense-Semantic-First Breakthrough × Dec 2026 X Phoenix Quantitative Score (0-100 pts):
-   - Semantic Breakthrough & Technical Depth (0-20): projects each fresh candidate (raw
-     document text) onto cached, instruction-prefixed (`Instruct:/Query:`) dense contrastive
-     prototype banks (6 multi-vertical breakthrough anchors vs. PR-fluff and routine-survey
-     negative anchors). Uses a bounded cohort-adaptive margin scale (`[0.10, 0.22]`) and
-     continuous smooth ramps across the uncertainty zone around `margin = 0`—awarding zero
-     free semantic bonus on negative margins while letting verified lexical/bottleneck depth
-     taper smoothly instead of dropping off a cliff, with graceful sparse/lexical fallback.
-   - Empirical Proof & Copy-Link / DM-Share Density (0-16): hard numeric/unit step-change
+2. Pure-Merit Primary-Fact Dense-Semantic Breakthrough × X Phoenix Quantitative Score (0-100 pts, zero cashtag/ticker bias):
+   - Evaluates regex mechanisms, hard metrics, empirical rigor, and PR fluff strictly on
+     **primary factual fields** (`title`, `specific_tech`, substantive `bottleneck_addressed`,
+     HTML-stripped `raw_summary`) — never allowing upstream bots' subjective `why_it_matters`/`thesis`
+     commentary, bare category enum labels, or public stock tickers to fabricate evidence or swing scores.
+   - Semantic Breakthrough & Technical Depth (0-24): projects each fresh candidate (raw
+     primary document text) onto cached, instruction-prefixed (`Instruct:/Query:`) dense
+     contrastive prototype banks (6 multi-vertical breakthrough anchors vs. PR-fluff and
+     routine-survey negative anchors) with symmetric hardware/systems bottleneck vocabulary.
+   - Empirical Proof & Copy-Link / DM-Share Density (0-19): hard numeric/unit step-change
      extraction (`>=20%`, `>=2x`, `TB/s`, `GW/MW`, `Phase 2/3`, `qubits`, `sub-2nm`) paired
-     with contrastive dense semantic empirical/open-artifact proof scoring (`proof_sim - neg_sim`),
-     suppressing PR/survey anisotropy leakage smoothly without downgrading verified lexical rigor.
-   - Convex Upstream Domain-Bot Conviction (0-14): smooth convex curve `14 * ((rel - 6.5) / 3.5)^1.35`
-     giving `7.0+` items a fair entry path while decisively separating `9.0+` breakthroughs.
-   - Calibrated Dense Multi-Source / Cross-Bot Convergence (0-11, floor `0.78` aligned with
-     Track 2C and rising with persisted Track 2A `mu + 3*sigma`) & Balanced Multi-Bot Corpus
-     Novelty vs. 14-Day Archive (0-10).
+     with contrastive dense semantic empirical/open-artifact proof scoring (`proof_sim - neg_sim`).
+   - Empirically Calibrated Upstream Domain-Bot Conviction (0-16): calibrated to the observed
+     4-tier upstream integer distribution (`7.0`: ~47%, `8.0`: ~45%, `9.0`: ~9.4%, `10.0`: ~0.2%):
+     `7.0 -> 0.0`, `8.0 -> 3.0`, `9.0 -> 11.0`, `10.0 -> 16.0` (piecewise-linear interpolation).
+   - Model-Calibrated Dense Pairwise Thresholds: reuses Track 2A's persisted `similarity_calibration`
+     (plus empirical off-diagonal `fresh_vs_fresh` MAD calibration on pools >= 15) across ALL
+     dense similarity gates — convergence (`>=0.78`), topic cooldown (`>=0.84`), fresh-cluster
+     dedup (`>=0.86`), archive novelty, and external saturation — keeping topic cooldown and
+     dedup strictly above convergence so distinct breakthroughs in narrow verticals are never
+     silenced while Stage 2 LLM avoids duplicate-story picks. One publisher counts as one source,
+     and a confirmation between two outlets is paid once, to the stronger item.
    - Host-Aware Primary Research & Specialist Source Asymmetry (0-9).
-   - Substance-Gated & Context-Aware X Liquidity Bridge (0-9): unlocked smoothly via continuous
-     `substance_confidence` (no binary cliff at `-0.06`), capped at `2.0` for corporate PR
-     or clear routine surveys, and guarded against robotics "arm", electrical "18A",
-     "meta-learning", satellite "constellation", clinical "wet AMD", and "Rubin Observatory"
-     false positives.
    - X-Aligned Freshness Decay (0-11, H = 24h) + External-Saturation Disqualification
      (drops stories already viral in Output 1; no inverted `0.34-0.58` adjacent-wave bonus) +
-     Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22) + Routine Academic/Survey
-     Dampener (-12 unless converged or refuted by dense breakthrough margin).
+     Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22, scoped to the headline and to a
+     partnership announced in the story's first sentence, so RSS footers and passing mentions of a
+     partner never penalize technical stories) + Routine Academic/Survey Dampener (-12 unless
+     converged or refuted by dense breakthrough margin).
 
 3. Fixed-Reference 72h Statistical Outlier Gate + No-Backfill Cooldown & Rejection Memory:
    - Computes robust cohort median + MAD z-scores across the FULL deduplicated 72h pool
-     before removing surfaced/rejected items so the statistical baseline never drifts down
-     (`PREVIRAL_MIN_QUANT_SCORE=48.0`, `PREVIRAL_COHORT_Z_MIN=1.0`, cap `68.0`).
-   - Never backfills from already-surfaced cooldown items; enforces topic-level cooldown
-     dedup and `previral_evaluations` rejection memory so recurring 30-minute daemon cycles
-     cannot drain the 72h backlog 3 mediocre items at a time unless new convergence arrives.
+     before removing surfaced/rejected items (`PREVIRAL_MIN_QUANT_SCORE=48.0`,
+     `PREVIRAL_COHORT_Z_MIN=1.0`, cap `68.0`).
+   - Never backfills from already-surfaced cooldown items; enforces calibrated topic-level
+     cooldown dedup and `previral_evaluations` rejection memory.
 
-4. Pure Merit Qualification + Silence-by-Default LLM Qualification (Zero Daily Pacing Distortion):
-   - Evaluates qualifying candidates strictly on merit against `PREVIRAL_MIN_LLM_SCORE=72.0`
-     and `PREVIRAL_MIN_BLENDED_SCORE=65.0` without rolling 24h daily-count inflation.
+4. LLM-Led Stage 2 Qualification + Silence-by-Default:
+   - Stage 1 quant acts as a fast objective shortlist/outlier filter (top 12); Stage 2 LLM
+     evaluates the shortlist and leads the post-blend conviction score (`PREVIRAL_LLM_BLEND_WEIGHT=0.85`
+     in pipeline runs, `0.85 * LLM + 0.15 * Quant`) so brittle regex fluctuations cannot override
+     editorial LLM judgment.
    - Respects intentional LLM silence (`{"picks": []}`) — deterministic fallback runs ONLY
      when the LLM is disabled, unavailable, or errors, never to override an editorial reject.
 """
@@ -72,8 +75,8 @@ import numpy as np
 
 from src.external_collectors import canonicalize_url
 from src.llm_client import DualLLMClient
-from src.market_taxonomy import _is_amd_company_mention, _is_nvidia_rubin_mention
 from src.models import BotDBItem, ExternalTrendCluster, PreViralPick
+from src.security_utils import strip_html
 from src.similarity import (
     EmbeddingEngine,
     compute_tfidf_sparse,
@@ -81,115 +84,9 @@ from src.similarity import (
 )
 from src.state_store import StateStore
 from src.time_utils import parse_timestamp_utc, resolve_item_freshness_utc
-from src.trend_detector import _artifact_key
+from src.trend_detector import _artifact_key, _publisher_origin_key
 
 log = logging.getLogger(__name__)
-
-# High-liquidity X entities mapped to ticker labels for out-of-network X reach.
-# Ambiguous bare words (`arm`, `18a`, `a16`, `constellation`, `amd`, `rubin`, `meta`) use
-# explicit silicon/company forms or contextual regexes so robotics arms, electrical currents,
-# satellite constellations, macular degeneration, and Rubin Observatory never false-trigger.
-ENTITY_TO_CASHTAG: dict[str, str] = {
-    "nvidia": "$NVDA",
-    "blackwell": "$NVDA",
-    "rubin": "$NVDA",
-    "cuda": "$NVDA",
-    "nvlink": "$NVDA",
-    "tsmc": "$TSM",
-    "tsmc a16": "$TSM",
-    "cowos": "$TSM",
-    "cowos-l": "$TSM",
-    "cowos-s": "$TSM",
-    "asml": "$ASML",
-    "high-na": "$ASML",
-    "euv": "$ASML",
-    "amd": "$AMD",
-    "mi350": "$AMD",
-    "mi400": "$AMD",
-    "broadcom": "$AVGO",
-    "micron": "$MU",
-    "hbm4": "$MU",
-    "hbm3e": "$MU",
-    "intel": "$INTC",
-    "intel 18a": "$INTC",
-    "google": "$GOOG",
-    "deepmind": "$GOOG",
-    "tpu": "$GOOG",
-    "meta": "$META",
-    "microsoft": "$MSFT",
-    "amazon": "$AMZN",
-    "aws": "$AMZN",
-    "trainium": "$AMZN",
-    "apple": "$AAPL",
-    "tesla": "$TSLA",
-    "optimus": "$TSLA",
-    "arm holdings": "$ARM",
-    "arm cortex": "$ARM",
-    "arm neoverse": "$ARM",
-    "arm64": "$ARM",
-    "aarch64": "$ARM",
-    "armv9": "$ARM",
-    "armv8": "$ARM",
-    "qualcomm": "$QCOM",
-    "marvell": "$MRVL",
-    "astera": "$ALAB",
-    "synopsys": "$SNPS",
-    "cadence": "$CDNS",
-    "applied materials": "$AMAT",
-    "lam research": "$LRCX",
-    "ionq": "$IONQ",
-    "rigetti": "$RGTI",
-    "oklo": "$OKLO",
-    "constellation energy": "$CEG",
-    "bloom energy": "$BE",
-    "nebius": "$NBIS",
-}
-
-# Contextual Arm Holdings silicon/ISA matcher (avoids humanoid/robotic/clinical "arm")
-_ARM_SILICON_RE = re.compile(
-    r"(?:(?<![a-z0-9-])arm(?:'s|-based)?\s+(?:cpu|cpus|core|cores|soc|socs|chip|chips|isa|"
-    r"architecture|processor|processors|server|servers|silicon|foundry|license|licensing|ipo)\b"
-    r"|\b(?:cpu|soc|isa|neoverse|cortex|graviton|grace)\s+arm(?![a-z0-9-]))",
-    re.IGNORECASE,
-)
-
-# Blocks scientific/ML compound uses of "meta" (`meta-learning`, `meta analysis`, `meta-material`, etc.)
-_META_COMPANY_RE = re.compile(
-    r"(?<![a-z0-9-])meta(?:'s)?(?![a-z0-9-])(?!\s+(?:learning|analysis|analyses|heuristic|heuristics|"
-    r"model|models|surface|surfaces|material|materials|atom|atoms|data|stable|stability|"
-    r"bolic|bolism|static|stasis|cognitive|programming|language|study|studies|review|reviews)\b)",
-    re.IGNORECASE,
-)
-
-# Major private labs, foundries, and open-source frontier ecosystems with high X reach
-FLAGSHIP_PRIVATE_ENTITIES: tuple[str, ...] = (
-    "openai",
-    "anthropic",
-    "claude",
-    "deepseek",
-    "xai",
-    "grok",
-    "spacex",
-    "sk hynix",
-    "samsung",
-    "huawei",
-    "ascend",
-    "smic",
-    "cerebras",
-    "groq",
-    "tenstorrent",
-    "sglang",
-    "vllm",
-    "triton",
-    "pytorch",
-    "quantinuum",
-    "psiquantum",
-    "helion",
-    "commonwealth fusion",
-    "figure ai",
-    "unitree",
-    "crispr",
-)
 
 # Qwen3-Embedding asymmetric query instruction applied strictly to the 13 static prototypes
 # (candidate DB articles remain raw documents, matching Qwen3-Embedding's official format with
@@ -280,7 +177,7 @@ QUANT_BENCHMARK_RE = re.compile(
     r"\$\d+(?:\.\d+)?\s*(?:[bmk]\b|billion\b|million\b|trillion\b|/[a-z]+)"
     r"|\b\d+(?:\.\d+)?\s*(?:%"
     r"|x\b|nm\b|um\b|mm\b|gb\b|tb\b|pb\b|gb/s\b|tb/s\b|gbps\b|tbps\b"
-    r"|mw\b|gw\b|kw\b|w\b|kv\b|pj/bit\b|ms\b|us\b|ns\b|kelvin\b|mk\b|ghz\b|mhz\b"
+    r"|mw\b|gw\b|kw\b|w\b|kv\b|pj/bit\b|(?-i:ms|us|µs|μs|ns)\b|kelvin\b|mk\b|ghz\b|mhz\b"
     r"|tflops\b|pflops\b|tops\b|tok/s\b|tokens/s\b|fps\b"
     r"|qubits?\b|reticles?\b|layers?\b|billion\b|million\b)"
     r"|\b\d+(?:\.\d+)?(?-i:\s+K\b)"
@@ -308,13 +205,16 @@ OPEN_ARTIFACT_PROOF_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Technical bottlenecks, capability leaps & substantive trade-offs (sparse fallback & X debate polarity)
+# Technical bottlenecks, capability leaps & substantive trade-offs (symmetric across hardware/software enums)
 TECH_MECHANISM_RE = re.compile(
     r"\b(?:"
-    r"bottleneck|warpage|yield|cliff|shortage|ceiling|limit|limits|defect|stochastic"
+    r"bottlenecks?|warpage|yields?|cliff|shortage|ceiling|limit|limits|defect|stochastic"
     r"|vs\.?|versus|replaces?|obsoletes?|beats?|outperforms?|surpass(?:es)?"
     r"|cheaper|faster|cuts?|halves?|doubles?|triples?|slashe?s"
-    r"|latency|thermal|power wall|memory wall|bandwidth|interconnect|disaggregated|margin|capex|squeeze"
+    r"|latency|thermal|cooling|power(?:\s+wall)?|energy|voltage|wattage|efficiency"
+    r"|memory(?:\s+wall)?|bandwidth|throughput|interconnect|disaggregated|packaging|lithography"
+    r"|scaling|reliability|degradation|capacit(?:y|ance)|density|utilization|overhead|congestion|fragmentation"
+    r"|cost|margin|capex|squeeze"
     r"|fault-?tolerant|error correction|logical qubit|surface code|coherence"
     r"|co-?packaged optics|silicon photonics|glass core|hybrid bonding|backside power"
     r"|solid-?state|superconduct(?:ing|or)|fusion|plasma|cryogenic|tape-?out"
@@ -336,11 +236,18 @@ EMPIRICAL_RIGOR_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Corporate PR fluff patterns that trigger X's `not_interested` (-55.72) / `mute` (-58.8) suppression
+# A sentence that announces a partnership outright
+_PARTNERSHIP_NEWS = (
+    r"strategic partnership"
+    r"|(?:announc|expand|extend|deepen|form|strengthen)\w*\s+(?:(?:an?|its|our|their|the|new|strategic|global)\s+){0,3}"
+    r"(?:partnership|collaboration|alliance)"
+)
+PARTNERSHIP_NEWS_RE = re.compile(rf"\b(?:{_PARTNERSHIP_NEWS})\b", re.IGNORECASE)
+
+# Corporate PR fluff patterns that trigger X's `not_interested` (-61.8) / `mute` (-58.8) suppression
 PR_FLUFF_RE = re.compile(
-    r"\b(?:"
-    r"announces partnership|strategic partnership|partners?\s+with|partnering\s+with"
-    r"|teams?\s+up\s+with|collaborates?\s+with|announces\s+collaboration"
+    rf"\b(?:{_PARTNERSHIP_NEWS}|"
+    r"partner(?:s|ed|ing)?\s+with|team(?:s|ed|ing)?\s+up\s+with|collaborates?\s+with"
     r"|signs\s+(?:mou|memorandum|agreement|deal)"
     r"|joins board|board of directors"
     r"|names new|appoints|appointed as|webinar|podcast|fireside chat|panel discussion"
@@ -350,6 +257,16 @@ PR_FLUFF_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+
+# What the upstream bots store in front of the article text: `Tags: .. | Author: .. | Summary: ..`,
+# `Author: J. Smith. Tags: a, b. ..` or `Newest Hacker News story. Points: 5. Comments: 2. Text: ..`.
+_FEED_PREFIX_RE = re.compile(
+    r"(?:Tags:[^|]*\|\s*)?(?:Author:[^|]*\|\s*)?Summary:\s*"
+    r"|\w+ Hacker News story\. Points: \d+\. Comments: \d+\. Text:\s*"
+    r"|(?:Author:(?:[^.]|(?<=\b[A-Z])\.)*\.\s+)?(?:Tags:(?:[^.]|(?<=\b[A-Z])\.|\.(?=\w))*\.\s+)?"
+)
+# A capital must follow, so `Inc. today` and `Dec. 30` do not end a sentence.
+_SENTENCE_END_RE = re.compile(r"[.!?][\"')\]”’]*\s+(?=[\"'“(\[]?[A-Z])|\n")
 
 # Routine academic surveys, literature reviews, and incremental empirical studies (dampened unless converged)
 ROUTINE_ACADEMIC_NOISE_RE = re.compile(
@@ -375,6 +292,34 @@ _AUTO_GH_TAG_RE = re.compile(
 )
 
 _ALREADY_ON_X_HOSTS = frozenset({"x.com", "twitter.com", "mobile.twitter.com", "mobile.x.com"})
+
+# Bare upstream taxonomy enum labels stored in `bottleneck_addressed` (e.g. "compute", "power",
+# "memory bandwidth"). Excluding ONLY these bare enum labels prevents "memory bandwidth" from
+# outscoring "compute" on identical articles while preserving concise real bottlenecks such as
+# "CoWoS-L warpage" or "HBM4 yield cliff".
+_GENERIC_BOTTLENECK_ENUMS = frozenset(
+    {
+        "compute",
+        "memory",
+        "memory bandwidth",
+        "interconnect",
+        "power",
+        "thermal",
+        "cooling",
+        "energy",
+        "quantization",
+        "packaging",
+        "latency",
+        "throughput",
+        "scaling",
+        "networking",
+        "storage",
+        "software",
+        "hardware",
+        "general",
+        "other",
+    }
+)
 
 PRIMARY_HIGH_ASYMMETRY_SOURCES: tuple[str, ...] = (
     "arxiv",
@@ -499,6 +444,7 @@ AGGREGATOR_PUBLIC_DOMAINS: frozenset[str] = frozenset(
 _HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\b", re.IGNORECASE)
 
 FRESHNESS_HALF_LIFE_HOURS = 24.0
+MIN_BOTTLENECK_FINDING_CHARS = 24
 COHORT_OUTLIER_MIN_POOL = 8
 COHORT_FLOOR_CAP = 68.0
 REEVAL_QUANT_JUMP_DELTA = 8.0
@@ -507,6 +453,38 @@ MIN_SEMANTIC_MARGIN_SCALE = 0.10
 MAX_SEMANTIC_MARGIN_SCALE = 0.22
 MAX_ARCHIVE_NOVELTY_ITEMS = 3000
 DEFAULT_DENSE_CONVERGENCE_THRESHOLD = 0.78
+SPARSE_CONVERGENCE_THRESHOLD = 0.30
+DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD = 0.84
+DEFAULT_DENSE_DEDUP_THRESHOLD = 0.86
+DEFAULT_DENSE_NOVELTY_LOW = 0.55
+DEFAULT_DENSE_NOVELTY_HIGH = 0.92
+DEFAULT_DENSE_EXT_SAT_SOFT = 0.80
+DEFAULT_DENSE_EXT_SAT_HARD = 0.84
+TRACK2B_BATCH_CALIBRATION_MIN_ITEMS = 15
+DEFAULT_LLM_BLEND_WEIGHT = 0.60  # Legacy direct-call fallback; `run_pipeline()` and `.env.example` default to 0.85
+
+# Empirically calibrated Track 2B upstream conviction curve (0-16 pts) anchored on the live
+# 17.5k-row multi-bot distribution (7.0: 47.2%, 8.0: 45.5%, 9.0: 9.4%, 10.0: 0.17%).
+_RELEVANCE_CONVICTION_ANCHORS: tuple[tuple[float, float], ...] = (
+    (7.0, 0.0),
+    (8.0, 3.0),
+    (9.0, 11.0),
+    (10.0, 16.0),
+)
+
+
+@dataclass(frozen=True)
+class _Track2BDenseThresholds:
+    """Unified dense cosine thresholds for Track 2B calibrated against Track 2A & batch MAD."""
+
+    convergence: float
+    dedup: float
+    topic_cooldown: float
+    novelty_low: float
+    novelty_high: float
+    ext_sat_soft: float
+    ext_sat_hard: float
+    source: str = "default"
 
 
 @dataclass
@@ -519,8 +497,6 @@ class _FreshCandidate:
     cohort_z_score: float | None = None
     semantic_breakthrough_margin: float | None = None
     drivers: list[str] = field(default_factory=list)
-    cashtags: list[str] = field(default_factory=list)
-    entities: list[str] = field(default_factory=list)
     metrics: list[str] = field(default_factory=list)
     mechanism_hits: list[str] = field(default_factory=list)
     convergence_count: int = 1
@@ -551,6 +527,28 @@ def _ramp(val: float, lo: float, hi: float) -> float:
     if hi <= lo:
         return 1.0 if val >= hi else 0.0
     return max(0.0, min(1.0, (val - lo) / (hi - lo)))
+
+
+def _score_db_conviction(relevance_score: float) -> float:
+    """Map upstream bot `relevance_score` onto 0-16 pts calibrated to empirical rarity.
+
+    Live multi-bot distributions contain exclusively integer scores >= 7.0 where ~92.7%
+    sit at 7.0 or 8.0 and only ~9.6% reach 9.0+. Piecewise-linear interpolation across
+    `(7.0 -> 0.0, 8.0 -> 3.0, 9.0 -> 11.0, 10.0 -> 16.0)` gives 7.0 baseline admission
+    with zero free points while cleanly separating true top-decile 9.0+ items (+8.0 pts
+    above 8.0) and preserving strict monotonicity for fractional scores.
+    """
+    rel = float(relevance_score)
+    if rel <= _RELEVANCE_CONVICTION_ANCHORS[0][0]:
+        return _RELEVANCE_CONVICTION_ANCHORS[0][1]
+    for (x0, y0), (x1, y1) in zip(
+        _RELEVANCE_CONVICTION_ANCHORS,
+        _RELEVANCE_CONVICTION_ANCHORS[1:],
+    ):
+        if rel <= x1:
+            t = (rel - x0) / (x1 - x0)
+            return round(y0 + t * (y1 - y0), 2)
+    return _RELEVANCE_CONVICTION_ANCHORS[-1][1]
 
 
 def _url_dedup_key(url: str) -> str:
@@ -584,44 +582,11 @@ def _is_already_on_x_url(url: str) -> bool:
     return host in _ALREADY_ON_X_HOSTS
 
 
-def _extract_entities_and_cashtags(low_text: str) -> tuple[list[str], list[str]]:
-    entities: list[str] = []
-    cashtags: list[str] = []
-    seen_ent: set[str] = set()
-    seen_tag: set[str] = set()
-
-    for ent, tag in ENTITY_TO_CASHTAG.items():
-        if ent == "meta":
-            matched = bool(_META_COMPANY_RE.search(low_text))
-        elif ent == "amd":
-            matched = _is_amd_company_mention(low_text)
-        elif ent == "rubin":
-            matched = _is_nvidia_rubin_mention(low_text)
-        else:
-            matched = bool(re.search(rf"(?<![a-z0-9-]){re.escape(ent)}(?![a-z0-9-])", low_text))
-        if matched:
-            if ent not in seen_ent:
-                seen_ent.add(ent)
-                entities.append(ent)
-            if tag not in seen_tag:
-                seen_tag.add(tag)
-                cashtags.append(tag)
-
-    if "$ARM" not in seen_tag and _ARM_SILICON_RE.search(low_text):
-        seen_ent.add("arm")
-        entities.append("arm")
-        seen_tag.add("$ARM")
-        cashtags.append("$ARM")
-
-    for ent in FLAGSHIP_PRIVATE_ENTITIES:
-        if (
-            re.search(rf"(?<![a-z0-9-]){re.escape(ent)}(?![a-z0-9-])", low_text)
-            and ent not in seen_ent
-        ):
-            seen_ent.add(ent)
-            entities.append(ent)
-
-    return entities, cashtags
+def _publisher_key(item: BotDBItem) -> str:
+    """One key per publisher: its website, or the feed name on shared hosts (`arXiv / cs.AR` -> `arxiv`)."""
+    kind, _, label = (item.source or "").strip().lower().partition(" / ")
+    feed = (label if label and kind in {"rss", "web"} else kind) or item.bot_name
+    return _publisher_origin_key(item.url) or feed
 
 
 def _host_matches_domains(host: str, domains: frozenset[str]) -> bool:
@@ -634,7 +599,9 @@ def _text_matches_source_names(src_meta: str, names: tuple[str, ...]) -> bool:
     if not src_meta:
         return False
     for name in names:
-        if re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", src_meta):
+        # Journal names double as common words: `Science Robotics` counts, `Ars Technica Science` does not.
+        start = r"(?:^|/ )" if name in {"nature", "science"} else r"(?<![a-z0-9])"
+        if re.search(rf"{start}{re.escape(name)}(?![a-z0-9])", src_meta):
             return True
     return False
 
@@ -711,6 +678,126 @@ def _select_balanced_archive_items(
     return selected
 
 
+def _resolve_track2b_dense_thresholds(
+    base_conv_threshold: float,
+    state_store: StateStore | None,
+    model_id: str,
+    dimensions: int,
+    fresh_vs_fresh: np.ndarray | None = None,
+) -> _Track2BDenseThresholds:
+    """Resolve all Track 2B dense similarity cut-offs from Track 2A's persisted calibration
+    and (when `n_fresh >= 15`) the empirical off-diagonal `fresh_vs_fresh` background.
+
+    Reuses Track 2A's `_calibration_from_stats` and `_estimate_dense_background` so every
+    Track 2B dense gate — convergence, topic cooldown, fresh-cluster dedup, archive novelty,
+    and external saturation — scales consistently with the active embedding model (e.g.
+    `qwen/qwen3-embedding-8b`) and preserves strict ordering:
+        `novelty_low < convergence < topic_cooldown <= dedup <= novelty_high`
+    so distinct breakthroughs in narrow micro-niches are never silently suppressed by
+    72h topic cooldown or over-merged in Stage 1 dedup (while Stage 2 LLM avoids duplicate
+    story selection across the 12-item shortlist).
+    """
+    from src.matcher import _calibration_from_stats, _estimate_dense_background
+
+    conv_floor = max(0.50, min(0.90, float(base_conv_threshold)))
+
+    cal_2a = None
+    if state_store is not None and model_id and dimensions > 0:
+        persisted = state_store.get_similarity_calibration(model_id, dimensions)
+        if persisted is not None:
+            cal_2a = _calibration_from_stats(
+                bg_median=persisted["bg_median"],
+                bg_sigma=persisted["bg_sigma"],
+                source="persisted_2a",
+                sample_count=persisted["sample_count"],
+            )
+
+    cal_ff = None
+    if (
+        fresh_vs_fresh is not None
+        and fresh_vs_fresh.ndim == 2
+        and fresh_vs_fresh.shape[0] >= TRACK2B_BATCH_CALIBRATION_MIN_ITEMS
+        and fresh_vs_fresh.shape[0] == fresh_vs_fresh.shape[1]
+    ):
+        n_f = int(fresh_vs_fresh.shape[0])
+        tri_i, tri_j = np.triu_indices(n_f, k=1)
+        off_diag = fresh_vs_fresh[tri_i, tri_j]
+        if off_diag.size > 0:
+            obs_med, obs_sig, n_pairs = _estimate_dense_background(off_diag)
+            cal_ff = _calibration_from_stats(
+                bg_median=obs_med,
+                bg_sigma=obs_sig,
+                source="batch_fresh_mad",
+                sample_count=n_pairs,
+            )
+
+    # DB-vs-DB gates (convergence, topic cooldown, dedup, archive novelty) adopt the stricter
+    # of Track 2A's persisted calibration and the live fresh_vs_fresh off-diagonal distribution
+    # so higher within-domain background similarity cannot trigger false convergence or over-dedup.
+    cal_db = cal_2a
+    if cal_ff is not None and (cal_db is None or cal_ff.drift_guard > cal_db.drift_guard):
+        cal_db = cal_ff
+
+    if cal_db is not None:
+        convergence = min(0.90, max(conv_floor, cal_db.drift_guard))
+        topic_cooldown = min(
+            0.93,
+            max(
+                DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD,
+                convergence + 0.04,
+                cal_db.drift_guard + 0.75 * cal_db.bg_sigma,
+            ),
+        )
+        dedup = min(
+            0.94,
+            max(
+                DEFAULT_DENSE_DEDUP_THRESHOLD,
+                convergence + 0.06,
+                cal_db.drift_guard + cal_db.bg_sigma,
+            ),
+        )
+        novelty_high = min(0.96, max(DEFAULT_DENSE_NOVELTY_HIGH, dedup + 0.06))
+        novelty_low = min(novelty_high - 0.10, max(0.45, cal_db.entry_threshold))
+        source = cal_db.source
+    else:
+        convergence = conv_floor
+        topic_cooldown = min(0.93, max(DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD, convergence + 0.04))
+        dedup = min(0.94, max(DEFAULT_DENSE_DEDUP_THRESHOLD, convergence + 0.06))
+        novelty_high = min(0.96, max(DEFAULT_DENSE_NOVELTY_HIGH, dedup + 0.06))
+        novelty_low = min(novelty_high - 0.10, DEFAULT_DENSE_NOVELTY_LOW)
+        source = "default"
+
+    # External saturation compares DB items against external Output 1 centroids — the exact same
+    # cross-distribution calibrated by Track 2A (`cal_2a`).
+    if cal_2a is not None:
+        ext_sat_soft = min(
+            0.92,
+            max(DEFAULT_DENSE_EXT_SAT_SOFT, cal_2a.drift_guard + 0.5 * cal_2a.bg_sigma),
+        )
+        ext_sat_hard = min(
+            0.95,
+            max(
+                DEFAULT_DENSE_EXT_SAT_HARD,
+                ext_sat_soft + 0.04,
+                cal_2a.drift_guard + cal_2a.bg_sigma,
+            ),
+        )
+    else:
+        ext_sat_soft = DEFAULT_DENSE_EXT_SAT_SOFT
+        ext_sat_hard = DEFAULT_DENSE_EXT_SAT_HARD
+
+    return _Track2BDenseThresholds(
+        convergence=round(convergence, 4),
+        dedup=round(dedup, 4),
+        topic_cooldown=round(topic_cooldown, 4),
+        novelty_low=round(novelty_low, 4),
+        novelty_high=round(novelty_high, 4),
+        ext_sat_soft=round(ext_sat_soft, 4),
+        ext_sat_hard=round(ext_sat_hard, 4),
+        source=source,
+    )
+
+
 def _resolve_dense_convergence_threshold(
     base_threshold: float,
     state_store: StateStore | None,
@@ -719,29 +806,61 @@ def _resolve_dense_convergence_threshold(
 ) -> float:
     """Resolve Track 2B dense convergence threshold (default 0.78, aligned with Track 2C).
 
-    Automatically adapts upward toward `mu + 3 * sigma` (capped at 0.90) whenever Track 2A's
-    persisted `similarity_calibration` indicates a more anisotropic embedding model.
+    Delegates to `_resolve_track2b_dense_thresholds()` so convergence stays synchronized
+    with Track 2A's persisted `similarity_calibration`.
     """
-    floor = max(0.50, min(0.92, float(base_threshold)))
-    if state_store is not None and model_id and dimensions > 0:
-        persisted = state_store.get_similarity_calibration(model_id, dimensions)
-        if persisted is not None:
-            mu = float(persisted["bg_median"])
-            sigma = max(0.03, float(persisted["bg_sigma"]))
-            cal_thresh = min(0.90, mu + 3.0 * sigma)
-            return round(max(floor, cal_thresh), 4)
-    return round(floor, 4)
+    return _resolve_track2b_dense_thresholds(
+        base_conv_threshold=base_threshold,
+        state_store=state_store,
+        model_id=model_id,
+        dimensions=dimensions,
+    ).convergence
+
+
+def _story_lead(raw_summary: str) -> str:
+    """First sentence of the story itself, without the byline and tags stored in front of it."""
+    text = strip_html(raw_summary).strip()
+    m = _FEED_PREFIX_RE.match(text)
+    if m is not None:
+        text = text[m.end() :]
+    # Anything shorter than 30 characters is a dateline or an abbreviation (`SAN JOSE, Calif. Acme ..`).
+    end = next((m.end() for m in _SENTENCE_END_RE.finditer(text) if m.start() >= 30), len(text))
+    return text[: min(end, 400)]
+
+
+def _build_primary_evidence_text(item: BotDBItem) -> str:
+    """Build primary factual text strictly from source/structured fields (never upstream bot notes).
+
+    Excludes `why_it_matters`, `thesis`, and bare upstream category enum labels (`compute`,
+    `power`, `memory bandwidth`, etc.) while keeping concise substantive bottlenecks
+    (e.g. `CoWoS-L warpage`, `HBM4 yield cliff`).
+    """
+    bottleneck = (item.bottleneck_addressed or "").strip()
+    substantive_bottleneck = (
+        bottleneck if bottleneck and bottleneck.lower() not in _GENERIC_BOTTLENECK_ENUMS else ""
+    )
+    parts = [
+        item.title,
+        item.specific_tech,
+        substantive_bottleneck,
+        strip_html(item.raw_summary),
+    ]
+    return " ".join(p.strip() for p in parts if p and p.strip())
 
 
 def _build_semantic_eval_text(item: BotDBItem) -> str:
-    """Compact full-context technical representation for Stage 3 dense contrastive prototype scoring."""
+    """Compact primary-fact technical representation for dense contrastive prototype scoring.
+
+    Prefers the source article's `raw_summary` over upstream bot editorial notes (`why_it_matters`,
+    `thesis`) so prototype projections stay grounded in the underlying article.
+    """
+    raw_sum = strip_html(item.raw_summary).strip()
     parts = [
         item.title,
         item.domain,
         item.specific_tech,
         item.bottleneck_addressed,
-        (item.why_it_matters or "")[:320],
-        (item.thesis or "")[:220],
+        raw_sum[:400] if raw_sum else (item.why_it_matters or "")[:240],
     ]
     joined = " ".join(p.strip() for p in parts if p and p.strip())
     if joined:
@@ -937,22 +1056,33 @@ def _score_candidate(
     proto_scores: tuple[float, float, float, float] | None = None,
     margin_scale: float = DEFAULT_SEMANTIC_MARGIN_SCALE,
     dense_conv_thresh: float = DEFAULT_DENSE_CONVERGENCE_THRESHOLD,
+    dense_thresholds: _Track2BDenseThresholds | None = None,
+    credit_convergence: bool = True,
 ) -> None:
     item = cand.item
-    text = f"{item.title} {item.specific_tech} {item.bottleneck_addressed} {item.why_it_matters or ''} {item.thesis or ''}"
-    low = text.lower()
+    # Score strictly on primary factual fields (title, specific_tech, substantive bottleneck,
+    # HTML-stripped raw_summary) so upstream bot commentary cannot fabricate evidence.
+    text = _build_primary_evidence_text(item)
     drivers: list[str] = []
 
+    dt = dense_thresholds or _Track2BDenseThresholds(
+        convergence=float(dense_conv_thresh),
+        dedup=DEFAULT_DENSE_DEDUP_THRESHOLD,
+        topic_cooldown=DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD,
+        novelty_low=DEFAULT_DENSE_NOVELTY_LOW,
+        novelty_high=DEFAULT_DENSE_NOVELTY_HIGH,
+        ext_sat_soft=DEFAULT_DENSE_EXT_SAT_SOFT,
+        ext_sat_hard=DEFAULT_DENSE_EXT_SAT_HARD,
+    )
+
     # Precompute independent multi-source / cross-bot convergence so survey gating stays consistent
-    conv_thresh = float(dense_conv_thresh) if is_dense else 0.30
-    distinct_sources = {item.source.lower() or item.bot_name}
+    conv_thresh = dt.convergence if is_dense else SPARSE_CONVERGENCE_THRESHOLD
+    distinct_sources = {_publisher_key(item)}
     distinct_bots = {item.bot_name}
-    for j, other in enumerate(all_fresh):
-        if j == idx:
-            continue
-        if float(fresh_vs_fresh[idx, j]) >= conv_thresh:
-            distinct_sources.add(other.item.source.lower() or other.item.bot_name)
-            distinct_bots.add(other.item.bot_name)
+    for j in np.flatnonzero(fresh_vs_fresh[idx] >= conv_thresh):
+        if j != idx:
+            distinct_sources.add(_publisher_key(all_fresh[j].item))
+            distinct_bots.add(all_fresh[j].item.bot_name)
     cand.convergence_count = len(distinct_sources)
     cand.convergence_bots = len(distinct_bots)
 
@@ -979,83 +1109,81 @@ def _score_candidate(
         survey_neg_conf = _ramp(sem_survey_margin, 0.03, 0.14) if cand.convergence_count < 2 else 0.0
         sem_neg_conf = max(pr_neg_conf, survey_neg_conf)
 
-    # --- 1. Semantic Breakthrough & X Debate Depth (0-20 pts) ---
+    # --- 1. Semantic Breakthrough & Technical Depth (0-24 pts) ---
     mech_hits = list(dict.fromkeys(m.lower() for m in TECH_MECHANISM_RE.findall(text)))
-    bottleneck_depth = 3.0 if len((item.bottleneck_addressed or "").strip()) >= 24 else 0.0
+    bottleneck_depth = (
+        3.0 if len((item.bottleneck_addressed or "").strip()) >= MIN_BOTTLENECK_FINDING_CHARS else 0.0
+    )
     tech_depth = 1.5 if len((item.specific_tech or "").strip()) >= 12 else 0.0
     lex_mech_pts = (
-        (6.0 + 2.5 * (len(mech_hits) - 1) + (1.0 if len(mech_hits) >= 2 else 0.0))
+        (7.5 + 2.5 * (len(mech_hits) - 1) + (1.0 if len(mech_hits) >= 2 else 0.0))
         if mech_hits
         else 0.0
     )
     if has_proto:
         abs_norm = _ramp(pos_sim, 0.30, 0.70)
         margin_norm = _ramp(sem_breakthrough_margin, 0.0, eff_margin_scale)
-        sem_pts = 16.0 * margin_norm * (0.55 + 0.45 * abs_norm) * (1.0 - sem_neg_conf)
+        sem_pts = 20.0 * margin_norm * (0.55 + 0.45 * abs_norm) * (1.0 - sem_neg_conf)
         retention = _ramp(sem_breakthrough_margin, -0.10, 0.04) * (1.0 - sem_neg_conf)
         combined_mech = max(sem_pts, 0.55 * sem_pts + 0.45 * (lex_mech_pts * retention))
-        mech_pts = min(20.0, combined_mech + (bottleneck_depth + tech_depth) * retention)
+        mech_pts = min(24.0, combined_mech + (bottleneck_depth + tech_depth) * retention)
         if sem_breakthrough_margin >= 0.06 and pos_sim >= 0.42:
             drivers.append(f"Semantic breakthrough (+{sem_breakthrough_margin:.2f} margin)")
         elif mech_hits and retention > 0.2:
             drivers.append(f"Mechanism/debate: {', '.join(mech_hits[:2])}")
     else:
-        mech_pts = min(20.0, lex_mech_pts + bottleneck_depth + tech_depth)
+        mech_pts = min(24.0, lex_mech_pts + bottleneck_depth + tech_depth)
         if mech_hits:
             drivers.append(f"Mechanism/debate: {', '.join(mech_hits[:2])}")
 
-    # --- 2. Empirical Proof & Copy-Link / DM-Share Density (0-16 pts) ---
+    # --- 2. Empirical Proof & Copy-Link / DM-Share Density (0-19 pts) ---
     metrics = list(dict.fromkeys(m.strip() for m in QUANT_BENCHMARK_RE.findall(text)))
     rigor_hits = list(dict.fromkeys(m.lower() for m in EMPIRICAL_RIGOR_RE.findall(text)))
-    metric_pts = min(9.0, 5.5 + 2.0 * (len(metrics) - 1)) if metrics else 0.0
+    metric_pts = min(11.0, 6.5 + 2.25 * (len(metrics) - 1)) if metrics else 0.0
     step_change_bonus = (
         2.0
         if (bool(STEP_CHANGE_METRIC_RE.search(text)) or len(metrics) >= 2)
         else 0.0
     )
-    lex_rigor_pts = min(6.0, 2.0 * len(rigor_hits)) if rigor_hits else 0.0
+    lex_rigor_pts = min(6.5, 2.2 * len(rigor_hits)) if rigor_hits else 0.0
     if has_proto:
         proof_margin = proof_sim - neg_sim
         proof_abs = _ramp(proof_sim, 0.35, 0.75)
         proof_margin_norm = _ramp(proof_margin, 0.0, max(0.14, eff_margin_scale))
-        sem_proof_pts = 6.0 * proof_margin_norm * (0.55 + 0.45 * proof_abs) * (1.0 - sem_neg_conf)
+        sem_proof_pts = 6.5 * proof_margin_norm * (0.55 + 0.45 * proof_abs) * (1.0 - sem_neg_conf)
         lex_rigor_eff = lex_rigor_pts * (1.0 - 0.70 * sem_neg_conf)
-        rigor_pts = min(6.0, max(sem_proof_pts, lex_rigor_eff))
+        rigor_pts = min(6.5, max(sem_proof_pts, lex_rigor_eff))
         has_open_artifact = (not metrics) and (
             (proof_margin >= 0.05 and sem_breakthrough_margin >= 0.05)
             or (len(rigor_hits) >= 3 and bool(OPEN_ARTIFACT_PROOF_RE.search(text)))
         )
-        artifact_bonus = round(2.0 * (1.0 - sem_neg_conf), 2) if has_open_artifact else 0.0
+        artifact_bonus = round(2.5 * (1.0 - sem_neg_conf), 2) if has_open_artifact else 0.0
     else:
         rigor_pts = lex_rigor_pts
         artifact_bonus = (
-            2.0
+            2.5
             if (not metrics and len(rigor_hits) >= 3 and bool(OPEN_ARTIFACT_PROOF_RE.search(text)))
             else 0.0
         )
-    evidence_pts = min(16.0, metric_pts + step_change_bonus + rigor_pts + artifact_bonus)
+    evidence_pts = min(19.0, metric_pts + step_change_bonus + rigor_pts + artifact_bonus)
     if metrics:
         drivers.append(f"Copy-link metric: {', '.join(metrics[:2])}")
 
-    # --- 3. Convex Upstream Domain-Bot Technical Conviction (0-14 pts) ---
-    rel_norm = max(0.0, min(1.0, (float(item.relevance_score) - 6.5) / 3.5))
-    db_conv_pts = round(14.0 * (rel_norm ** 1.35), 2)
+    # --- 3. Empirically Calibrated Upstream Domain-Bot Technical Conviction (0-16 pts) ---
+    db_conv_pts = _score_db_conviction(item.relevance_score)
 
     # --- 4. Independent Multi-Source / Cross-Bot Convergence (0-11 pts) ---
-    if cand.convergence_bots >= 2 or cand.convergence_count >= 3:
-        conv_pts = 11.0
+    conv_pts = 0.0
+    if cand.convergence_count >= 2 and credit_convergence:
+        conv_pts = 11.0 if cand.convergence_bots >= 2 or cand.convergence_count >= 3 else 6.5
         drivers.append(f"{cand.convergence_count}-source convergence (<72h)")
-    elif cand.convergence_count == 2:
-        conv_pts = 6.5
-        drivers.append("2-source convergence (<72h)")
-    else:
-        conv_pts = 0.0
 
     # --- 5. Corpus Novelty vs. 14-Day Archive (0-10 pts) ---
     if fresh_vs_arch is not None and fresh_vs_arch.shape[1] > 0:
         max_arch_sim = float(np.max(fresh_vs_arch[idx]))
         if is_dense:
-            novelty = max(0.0, min(1.0, (0.90 - max_arch_sim) / 0.45))
+            span = max(0.10, dt.novelty_high - dt.novelty_low)
+            novelty = max(0.0, min(1.0, (dt.novelty_high - max_arch_sim) / span))
         else:
             novelty = max(0.0, min(1.0, 1.0 - max_arch_sim * 1.4))
     else:
@@ -1070,9 +1198,42 @@ def _score_candidate(
     if asym_label:
         drivers.append(asym_label)
 
-    # --- 7. Substance-Gated & Context-Aware X Liquidity / Ecosystem Bridge (0-9 pts) ---
-    fluff_hits = PR_FLUFF_RE.findall(text)
-    entities, cashtags = _extract_entities_and_cashtags(low)
+    # --- 7. X-Aligned Freshness Decay (0-11 pts, H = 24h for X's 48h For-You cutoff) ---
+    decay = math.exp(-math.log(2.0) * (cand.age_hours / FRESHNESS_HALF_LIFE_HOURS))
+    freshness_pts = round(11.0 * decay, 2)
+    if cand.age_hours <= 12.0:
+        drivers.append(f"Ultra-fresh ({max(1, int(round(cand.age_hours)))}h old)")
+    elif cand.age_hours <= 24.0:
+        drivers.append(f"Fresh ({int(round(cand.age_hours))}h old)")
+
+    # --- 8. Hard External Saturation Guard (inverted 0.34-0.58 adjacent-wave bonus removed) ---
+    wave_pts = 0.0
+    cand.is_externally_saturated = False
+    if fresh_vs_ext is not None and external_trends and fresh_vs_ext.shape[1] > 0:
+        best_ext_idx = int(np.argmax(fresh_vs_ext[idx]))
+        best_ext_sim = float(fresh_vs_ext[idx, best_ext_idx])
+        best_trend = external_trends[best_ext_idx]
+        cand.adjacent_trend_sim = round(best_ext_sim, 3)
+
+        if is_dense:
+            if best_ext_sim >= dt.ext_sat_hard and best_trend.trend_score >= 45.0:
+                cand.is_externally_saturated = True
+                wave_pts = -18.0
+            elif best_ext_sim >= dt.ext_sat_soft:
+                wave_pts = -4.0
+        else:
+            if best_ext_sim >= 0.62 and best_trend.trend_score >= 45.0:
+                cand.is_externally_saturated = True
+                wave_pts = -18.0
+            elif best_ext_sim >= 0.55:
+                wave_pts = -4.0
+
+    # --- 9. Smooth Hybrid Semantic + Lexical PR-Fluff Guard (up to -22) & Survey Dampener (-12) ---
+    # PR wording counts in the headline fields. In the story's first sentence only an outright partnership
+    # announcement does: real releases also say "we collaborate with X" or "according to a press release",
+    # and later sentences are often feed boilerplate ("Register for our webinar").
+    fluff_hits = PR_FLUFF_RE.findall(f"{item.title} {item.specific_tech} {item.bottleneck_addressed}")
+    fluff_hits += PARTNERSHIP_NEWS_RE.findall(_story_lead(item.raw_summary))
     has_engineering_metric = any(not m.lstrip().startswith("$") for m in metrics)
     survey_text = f"{item.title} {item.specific_tech}"
     lex_survey_hit = bool(ROUTINE_ACADEMIC_NOISE_RE.search(survey_text))
@@ -1095,49 +1256,6 @@ def _score_candidate(
     else:
         substance_confidence = round(max(0.0, 1.0 - max(sem_neg_conf, lex_survey_active)), 3)
 
-    bridge_pts = 0.0
-    if cashtags:
-        raw_bridge = min(9.0, 7.0 + 1.0 * (len(cashtags) - 1))
-        bridge_pts = round(2.0 + (raw_bridge - 2.0) * substance_confidence, 2)
-        if substance_confidence >= 0.5:
-            drivers.append(f"X liquidity: {' '.join(cashtags[:3])}")
-    elif entities:
-        raw_bridge = min(7.5, 5.5 + 1.0 * (len(entities) - 1))
-        bridge_pts = round(1.5 + (raw_bridge - 1.5) * substance_confidence, 2)
-        if substance_confidence >= 0.5:
-            drivers.append(f"Flagship ecosystem: {', '.join(e.upper() for e in entities[:2])}")
-
-    # --- 8. X-Aligned Freshness Decay (0-11 pts, H = 24h for X's 48h For-You cutoff) ---
-    decay = math.exp(-math.log(2.0) * (cand.age_hours / FRESHNESS_HALF_LIFE_HOURS))
-    freshness_pts = round(11.0 * decay, 2)
-    if cand.age_hours <= 12.0:
-        drivers.append(f"Ultra-fresh ({max(1, int(round(cand.age_hours)))}h old)")
-    elif cand.age_hours <= 24.0:
-        drivers.append(f"Fresh ({int(round(cand.age_hours))}h old)")
-
-    # --- 9. Hard External Saturation Guard (inverted 0.34-0.58 adjacent-wave bonus removed) ---
-    wave_pts = 0.0
-    cand.is_externally_saturated = False
-    if fresh_vs_ext is not None and external_trends and fresh_vs_ext.shape[1] > 0:
-        best_ext_idx = int(np.argmax(fresh_vs_ext[idx]))
-        best_ext_sim = float(fresh_vs_ext[idx, best_ext_idx])
-        best_trend = external_trends[best_ext_idx]
-        cand.adjacent_trend_sim = round(best_ext_sim, 3)
-
-        if is_dense:
-            if best_ext_sim >= 0.84 and best_trend.trend_score >= 45.0:
-                cand.is_externally_saturated = True
-                wave_pts = -18.0
-            elif best_ext_sim >= 0.80:
-                wave_pts = -4.0
-        else:
-            if best_ext_sim >= 0.62 and best_trend.trend_score >= 45.0:
-                cand.is_externally_saturated = True
-                wave_pts = -18.0
-            elif best_ext_sim >= 0.55:
-                wave_pts = -4.0
-
-    # --- 10. Smooth Hybrid Semantic + Lexical PR-Fluff Guard (up to -22) & Survey Dampener (-12) ---
     lex_fluff_pen = min(22.0, 14.0 * len(fluff_hits)) if fluff_hits else 0.0
     sem_fluff_pen = round(18.0 * _ramp(sem_pr_margin, 0.03, 0.21), 2) if has_proto else 0.0
     no_substance_surcharge = round(8.0 * (1.0 - substance_confidence), 2)
@@ -1161,7 +1279,6 @@ def _score_candidate(
             + conv_pts
             + novelty_pts
             + asym_pts
-            + bridge_pts
             + freshness_pts
             + wave_pts
             - fluff_penalty
@@ -1179,8 +1296,6 @@ def _score_candidate(
     cand.quant_score = raw_total
     cand.semantic_breakthrough_margin = round(sem_breakthrough_margin, 3) if has_proto else None
     cand.drivers = drivers[:5]
-    cand.cashtags = cashtags[:5]
-    cand.entities = entities[:5]
     cand.metrics = metrics[:5]
     cand.mechanism_hits = mech_hits[:5]
     cand.breakdown = {
@@ -1190,7 +1305,6 @@ def _score_candidate(
         "convergence": round(conv_pts, 1),
         "corpus_novelty": round(novelty_pts, 1),
         "source_asymmetry": round(asym_pts, 1),
-        "x_liquidity_bridge": round(bridge_pts, 1),
         "freshness_decay": round(freshness_pts, 1),
         "wave_adjacency": round(wave_pts, 1),
         "pr_fluff_penalty": round(-fluff_penalty, 1),
@@ -1198,22 +1312,58 @@ def _score_candidate(
     }
 
 
+def _merit_key(cand: _FreshCandidate) -> tuple[float, float, float]:
+    return (cand.quant_score, cand.item.relevance_score, -cand.age_hours)
+
+
+def _score_all_candidates(
+    candidates: list[_FreshCandidate],
+    fresh_vs_fresh: np.ndarray,
+    same_story_thresh: float,
+    proto_score_rows: list[tuple[float, float, float, float] | None] | None = None,
+    **score_args: Any,
+) -> None:
+    """Score every candidate, then pay each confirmation once.
+
+    Two outlets that confirm each other are one confirmation, so only the stronger item keeps the points.
+    The other stays in the pool on its own merit: below the dedup cut-off it may be a distinct story.
+    """
+
+    def score(idx: int, credit_convergence: bool) -> None:
+        _score_candidate(
+            cand=candidates[idx],
+            idx=idx,
+            all_fresh=candidates,
+            fresh_vs_fresh=fresh_vs_fresh,
+            proto_scores=proto_score_rows[idx] if proto_score_rows is not None else None,
+            credit_convergence=credit_convergence,
+            **score_args,
+        )
+
+    for idx in range(len(candidates)):
+        score(idx, credit_convergence=True)
+    paid: list[int] = []
+    confirmed = [i for i, c in enumerate(candidates) if c.convergence_count >= 2]
+    for idx in sorted(confirmed, key=lambda i: _merit_key(candidates[i]), reverse=True):
+        if any(float(fresh_vs_fresh[idx, j]) >= same_story_thresh for j in paid):
+            score(idx, credit_convergence=False)
+        else:
+            paid.append(idx)
+
+
 def _deduplicate_fresh_clusters(
     candidates: list[_FreshCandidate],
     fresh_vs_fresh: np.ndarray,
     orig_indices: dict[str, int],
     is_dense: bool,
+    dense_dup_thresh: float = DEFAULT_DENSE_DEDUP_THRESHOLD,
 ) -> list[_FreshCandidate]:
     """Keep only the highest-scoring representative from each near-duplicate fresh topic cluster."""
-    dup_thresh = 0.78 if is_dense else 0.45
+    dup_thresh = float(dense_dup_thresh) if is_dense else 0.45
     kept: list[_FreshCandidate] = []
     kept_indices: list[int] = []
 
-    ordered = sorted(
-        candidates,
-        key=lambda c: (c.quant_score, c.item.relevance_score, -c.age_hours),
-        reverse=True,
-    )
+    ordered = sorted(candidates, key=_merit_key, reverse=True)
     for cand in ordered:
         ci = orig_indices[cand.item.composite_id]
         if any(float(fresh_vs_fresh[ci, ki]) >= dup_thresh for ki in kept_indices):
@@ -1266,11 +1416,7 @@ def _should_skip_previously_evaluated(cand: _FreshCandidate) -> bool:
 
 def _build_merit_shortlist(candidates: list[_FreshCandidate], limit: int = 12) -> list[_FreshCandidate]:
     """Select the top distinct fresh technological developments strictly on merit (no artificial quotas)."""
-    ordered = sorted(
-        candidates,
-        key=lambda c: (c.quant_score, c.item.relevance_score, -c.age_hours),
-        reverse=True,
-    )
+    ordered = sorted(candidates, key=_merit_key, reverse=True)
     return ordered[:limit]
 
 
@@ -1290,6 +1436,7 @@ def select_previral_standalone_picks(
     min_blended_score: float = 65.0,
     cohort_z_min: float = 1.0,
     dense_convergence_threshold: float | None = None,
+    llm_blend_weight: float | None = None,
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Track 2B: Surface ONLY genuine outlier fresh (<=72h) tech breakthroughs primed for X.
@@ -1317,6 +1464,19 @@ def select_previral_standalone_picks(
     else:
         base_dense_conv = float(dense_convergence_threshold)
 
+    if llm_blend_weight is None:
+        raw_bw = os.getenv("PREVIRAL_LLM_BLEND_WEIGHT", "").strip()
+        if raw_bw:
+            try:
+                eff_llm_weight = float(raw_bw)
+            except ValueError:
+                eff_llm_weight = DEFAULT_LLM_BLEND_WEIGHT
+        else:
+            eff_llm_weight = DEFAULT_LLM_BLEND_WEIGHT
+    else:
+        eff_llm_weight = float(llm_blend_weight)
+    eff_llm_weight = max(0.50, min(1.0, eff_llm_weight))
+
     history = (
         state_store.get_previral_history(
             lookback_hours=max(168, int(lookback_hours) * 2),
@@ -1339,6 +1499,7 @@ def select_previral_standalone_picks(
                     active_surfaced_records.append(
                         {
                             "match_text": mtxt,
+                            "title": str(h_rec.get("title") or mtxt),
                             "convergence_count": int(h_rec.get("convergence_count") or 1),
                         }
                     )
@@ -1466,16 +1627,29 @@ def select_previral_standalone_picks(
         embedding_engine=embedding_engine,
     )
 
-    eff_dense_conv_thresh = (
-        _resolve_dense_convergence_threshold(
-            base_threshold=base_dense_conv,
+    dense_thresholds: _Track2BDenseThresholds | None = None
+    if is_dense:
+        dense_thresholds = _resolve_track2b_dense_thresholds(
+            base_conv_threshold=base_dense_conv,
             state_store=state_store,
             model_id=dense_backend,
             dimensions=dense_dims,
+            fresh_vs_fresh=fresh_vs_fresh,
         )
-        if is_dense
-        else DEFAULT_DENSE_CONVERGENCE_THRESHOLD
-    )
+        log.info(
+            "Track 2B dense thresholds [%s @ %dd | %s]: conv=%.3f dedup=%.3f "
+            "topic_cd=%.3f novelty=[%.3f, %.3f] ext_sat=(%.3f/%.3f).",
+            dense_backend,
+            dense_dims,
+            dense_thresholds.source,
+            dense_thresholds.convergence,
+            dense_thresholds.dedup,
+            dense_thresholds.topic_cooldown,
+            dense_thresholds.novelty_low,
+            dense_thresholds.novelty_high,
+            dense_thresholds.ext_sat_soft,
+            dense_thresholds.ext_sat_hard,
+        )
 
     # Dense contrastive semantic quality projection (breakthrough vs. PR fluff / routine surveys)
     proto_score_rows = _compute_semantic_quality_scores(
@@ -1485,24 +1659,27 @@ def select_previral_standalone_picks(
     margin_scale = _compute_semantic_margin_scale(proto_score_rows)
 
     orig_indices = {c.item.composite_id: i for i, c in enumerate(fresh_candidates)}
-    for idx, cand in enumerate(fresh_candidates):
-        _score_candidate(
-            cand=cand,
-            idx=idx,
-            all_fresh=fresh_candidates,
-            fresh_vs_fresh=fresh_vs_fresh,
-            fresh_vs_arch=fresh_vs_arch,
-            fresh_vs_ext=fresh_vs_ext,
-            external_trends=external_trends,
-            is_dense=is_dense,
-            proto_scores=proto_score_rows[idx] if proto_score_rows is not None else None,
-            margin_scale=margin_scale,
-            dense_conv_thresh=eff_dense_conv_thresh,
-        )
+    same_story_thresh = dense_thresholds.convergence if dense_thresholds is not None else SPARSE_CONVERGENCE_THRESHOLD
+    _score_all_candidates(
+        fresh_candidates,
+        fresh_vs_fresh,
+        same_story_thresh,
+        fresh_vs_arch=fresh_vs_arch,
+        fresh_vs_ext=fresh_vs_ext,
+        external_trends=external_trends,
+        is_dense=is_dense,
+        proto_score_rows=proto_score_rows,
+        margin_scale=margin_scale,
+        dense_thresholds=dense_thresholds,
+    )
 
     # Topic-level cooldown suppression against recently surfaced picks (unless convergence grew)
     if fresh_vs_surf is not None and fresh_vs_surf.shape[1] > 0:
-        topic_cd_thresh = 0.78 if is_dense else 0.48
+        topic_cd_thresh = (
+            dense_thresholds.topic_cooldown
+            if (is_dense and dense_thresholds is not None)
+            else (DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD if is_dense else 0.48)
+        )
         for idx, cand in enumerate(fresh_candidates):
             if cand.in_cooldown:
                 continue
@@ -1518,6 +1695,11 @@ def select_previral_standalone_picks(
         fresh_vs_fresh=fresh_vs_fresh,
         orig_indices=orig_indices,
         is_dense=is_dense,
+        dense_dup_thresh=(
+            dense_thresholds.dedup
+            if dense_thresholds is not None
+            else DEFAULT_DENSE_DEDUP_THRESHOLD
+        ),
     )
 
     # Fixed-reference 72h statistical outlier floor (computed BEFORE removing cooldown/rejected items)
@@ -1577,7 +1759,6 @@ def select_previral_standalone_picks(
             "semantic_breakthrough_margin": c.semantic_breakthrough_margin,
             "convergence_count": c.convergence_count,
             "corpus_novelty_pct": int(round(c.corpus_novelty * 100)),
-            "target_cashtags": c.cashtags,
             "adjacent_external_trend": c.adjacent_trend_label,
         }
         for c in shortlist
@@ -1604,7 +1785,10 @@ def select_previral_standalone_picks(
                     continue
                 it = cand.item
                 llm_score = float(lp["x_virality_score"])
-                blended = round(0.60 * llm_score + 0.40 * cand.quant_score, 1)
+                blended = round(
+                    eff_llm_weight * llm_score + (1.0 - eff_llm_weight) * cand.quant_score,
+                    1,
+                )
                 if llm_score < eff_min_llm or blended < eff_min_blended:
                     rejected_eval_records.append(
                         {
@@ -1624,12 +1808,6 @@ def select_previral_standalone_picks(
                         + cand.drivers
                     )
                 )[:6]
-                cashtags = list(
-                    dict.fromkeys(
-                        [str(t).strip() for t in (lp.get("target_cashtags") or []) if str(t).strip()]
-                        + cand.cashtags
-                    )
-                )[:5]
                 picks.append(
                     PreViralPick(
                         bot_name=it.bot_name,
@@ -1650,7 +1828,6 @@ def select_previral_standalone_picks(
                         published_age_hours=cand.age_hours,
                         quant_previral_score=cand.quant_score,
                         blended_previral_score=blended,
-                        target_cashtags=cashtags,
                         convergence_count=cand.convergence_count,
                         corpus_novelty=cand.corpus_novelty,
                         adjacent_external_trend=cand.adjacent_trend_label,
@@ -1687,10 +1864,12 @@ def select_previral_standalone_picks(
 
             if not picks:
                 log.info(
-                    "Track 2B LLM silence: 0/%d shortlisted candidate(s) cleared conviction bars (min_llm=%.1f, min_blended=%.1f).",
+                    "Track 2B LLM silence: 0/%d shortlisted candidate(s) cleared conviction bars "
+                    "(min_llm=%.1f, min_blended=%.1f, llm_weight=%.2f).",
                     len(shortlist),
                     eff_min_llm,
                     eff_min_blended,
+                    eff_llm_weight,
                 )
 
     # Deterministic fallback runs STRICTLY when LLM is disabled or errored — NEVER to override LLM silence.
@@ -1719,7 +1898,6 @@ def select_previral_standalone_picks(
                     published_age_hours=cand.age_hours,
                     quant_previral_score=cand.quant_score,
                     blended_previral_score=cand.quant_score,
-                    target_cashtags=cand.cashtags,
                     convergence_count=cand.convergence_count,
                     corpus_novelty=cand.corpus_novelty,
                     adjacent_external_trend=cand.adjacent_trend_label,

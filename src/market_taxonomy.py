@@ -264,10 +264,10 @@ _AMD_MEDICAL_NOISE_RE = re.compile(
     r"|\b(?:macular\s+degeneration|retinal\s+pigment|ophthalmolog|intravitreal|anti-?vegf|photoreceptor|drusen|choroidal|fovea|ocular|eye\s+disease)\b)",
     re.IGNORECASE,
 )
-_AMD_SILICON_CTX_RE = re.compile(
-    r"\b(?:ryzen|epyc|radeon|instinct|rocm|mi\d{3}[a-z]?|threadripper|xilinx|fpga|gpu|gpus|cpu|cpus|"
-    r"chip|chips|silicon|foundry|tsmc|nvidia|intel|semiconductor|server|datacenter|data\s+center|"
-    r"accelerator|processor|interconnect|hbm\d?|cowos|chiplet|cuda|kernel|inference|training)\b",
+# Only words the company alone uses can override an eye-disease context: medical papers also mention
+# GPUs, training, inference and NVIDIA cards.
+_AMD_COMPANY_RE = re.compile(
+    r"\b(?:ryzen|epyc|radeon|instinct|rocm|mi\d{3}[a-z]?|threadripper|xilinx|advanced\s+micro\s+devices|lisa\s+su)\b",
     re.IGNORECASE,
 )
 
@@ -285,12 +285,98 @@ _RUBIN_NVIDIA_CTX_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Names only NVIDIA's Rubin products use; the observatory also has GPUs, racks and data centers.
+_RUBIN_PRODUCT_RE = re.compile(r"\b(?:nvidia|blackwell|nvl\s?\d+|cpx|vr200|rubin\s+ultra)\b", re.IGNORECASE)
+
+# Contextual Cadence Design Systems ($CDNS) guard (Catalyst only; Track 2B has no cashtags):
+# - Recognizes unambiguous Cadence EDA products & tickers immediately ("Cadence Virtuoso",
+#   "TSMC certifies the Cadence Innovus flow", "$CDNS").
+# - Uses an extended ordinary-English + bank denylist to strip rhythm/schedule phrasing
+#   ("six-month cadence", "two-year node cadence", "9-month development cadence", "annual chip cadence",
+#   "release cadence", "Cadence Bank") without requiring a narrow word-prefix whitelist, so headlines
+#   like "Nvidia taps Cadence power analysis tool" and "Cadence CEO Anirudh Devgan Sells 3,779 Shares"
+#   match cleanly.
+_CADENCE_TOKEN_RE = re.compile(r"(?<![a-z0-9-])cadence(?:['’]s)?(?![a-z0-9-])", re.IGNORECASE)
+_CADENCE_PRODUCT_RE = re.compile(
+    r"(?<![a-z0-9-])cadence(?:['’]s)?\s+(?:design|cerebrus|palladium|virtuoso|innovus|allegro|spectre|"
+    r"tensilica|millennium|protium|xcelium|jasper|voltus|tempus|clarity|celsius|orcad|pegasus|"
+    r"\(?(?:nasdaq:\s?)?\$?cdns)\b",
+    re.IGNORECASE,
+)
+_CADENCE_ENGLISH_NOISE_RE = re.compile(
+    r"(?:"
+    r"\b(?:release|update|shipping|ship|launch|product|deployment|deploy|publishing|publication|"
+    r"reporting|review|sprint|meeting|training|sampling|observing|observation|survey|imaging|"
+    r"capture|measurement|data|astronomy|astronomical|development|dev|engineering|innovation|"
+    r"refresh|upgrade|iteration|build|patch|hardware|software|model|chip|node|process|"
+    r"architecture|silicon|gpu|cpu|ai|foundry|production|manufacturing|delivery|rollout|"
+    r"faster|rapid|steady|regular|normal|high|low|daily|weekly|monthly|quarterly|annual|"
+    r"yearly|biweekly|biannual|semiannual|new|same|higher|lower|slower|quicker|shorter|"
+    r"longer|fixed|variable|strict|tight|brisk|aggressive|accelerated|predictable|consistent|"
+    r"constant|natural|human|walking|running|cycling|pedal|step|speech|voice|rhythmic|musical|"
+    r"its|their|our|your|my|this|that)\s+cadence\b"
+    r"|\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|twelve|eighteen|multi|bi|semi)"
+    r"[- ]?(?:day|week|month|year)s?\s+(?:[a-z0-9-]+\s+)?cadence\b"
+    r"|\b(?:a|an)\s+cadence\b"
+    r"|\bcadence\s+(?:of|bank)\b"
+    r")",
+    re.IGNORECASE,
+)
+_CADENCE_COMPANY_CTX_RE = re.compile(
+    r"\b(?:"
+    r"cadence(?:['’]s)?\s+(?:ceo|cfo|cto|stock|shares|earnings|revenue|guidance|forecast|raises|"
+    r"cuts|beats|misses|certif\w*|acquir\w*|announc\w*|unveil\w*|launch\w*|partner\w*|introduc\w*|"
+    r"releases|reports|adds|expands|completes|appoints|collaborat\w*|power\s+analysis|ai|ip)"
+    r"|eda|synopsys|siemens\s+eda|ansys|cdns|nvidia|tsmc|intel|foundry|semiconductor|silicon|"
+    r"chip(?:let|s|\s*-?design)?|wafer|asic|soc|rtl|tape-?out|verification|emulation|power\s+analysis|"
+    r"3d-?ic|1\.6nm|2nm|18a|14a|a16|earnings|shares"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Company names that are also ordinary words: `5 micron pitch`, `threat intel`,
+# an NVIDIA `Tesla T4`/`V100` card or a `3 tesla` magnet, `Blackwell dominance` in statistics.
+_AMBIGUOUS_NAME_RES: dict[str, re.Pattern[str]] = {
+    "micron": re.compile(
+        r"(?<![a-z0-9-])(?<!\d )(?<!sub )(?<!per )(?<!one )(?<!few )(?<!half )(?<!square )(?<!cubic )micron(?![a-z0-9-])"
+    ),
+    "intel": re.compile(
+        r"(?<![a-z0-9-])(?<!threat )(?<!market )(?<!competitive )(?<!security )(?<!cyber )(?<!source )intel(?![a-z0-9-])"
+    ),
+    "tesla": re.compile(
+        r"(?<![a-z0-9-])(?<!\d )(?<!nvidia )tesla(?![a-z0-9-])(?!\s+(?:t4|k\d{2}|p(?:4|40|100)|v100|m\d{2}|mri|scanner|magnet)\b)"
+    ),
+    "blackwell": re.compile(
+        r"(?<![a-z0-9-])blackwell(?![a-z0-9-])(?!\s+(?:dominan|order|experiment|sufficien|theorem|optimal|approachab))"
+    ),
+}
+
+
+def _is_cadence_company_mention(low_text: str) -> bool:
+    """Return True when `cadence` refers to Cadence Design Systems ($CDNS) rather than ordinary English cadence."""
+    if not low_text or not _CADENCE_TOKEN_RE.search(low_text):
+        return False
+    if _CADENCE_PRODUCT_RE.search(low_text):
+        return True
+    cleaned = _CADENCE_ENGLISH_NOISE_RE.sub(" ", low_text)
+    if not _CADENCE_TOKEN_RE.search(cleaned):
+        return False
+    return bool(_CADENCE_COMPANY_CTX_RE.search(low_text))
+
+
+def _mentions_name(name: str, low_text: str) -> bool:
+    """Return True when `name` occurs as a whole word and, for ambiguous names, means the company."""
+    if name == "cadence":
+        return _is_cadence_company_mention(low_text)
+    pattern = _AMBIGUOUS_NAME_RES.get(name) or re.compile(rf"(?<![a-z0-9-]){re.escape(name)}(?![a-z0-9-])")
+    return bool(pattern.search(low_text))
+
 
 def _is_amd_company_mention(low_text: str) -> bool:
     """Return True when `amd` refers to AMD the semiconductor company rather than macular degeneration."""
     if not low_text or not _AMD_TOKEN_RE.search(low_text):
         return False
-    if _AMD_MEDICAL_NOISE_RE.search(low_text) and not _AMD_SILICON_CTX_RE.search(low_text):
+    if _AMD_MEDICAL_NOISE_RE.search(low_text) and not _AMD_COMPANY_RE.search(low_text):
         return False
     return True
 
@@ -299,9 +385,9 @@ def _is_nvidia_rubin_mention(low_text: str) -> bool:
     """Return True when `rubin` refers to NVIDIA's Rubin silicon architecture rather than Rubin Observatory."""
     if not low_text or not _RUBIN_TOKEN_RE.search(low_text):
         return False
-    if _RUBIN_ASTRO_NOISE_RE.search(low_text) and not _RUBIN_NVIDIA_CTX_RE.search(low_text):
-        return False
-    return bool(_RUBIN_NVIDIA_CTX_RE.search(low_text))
+    if _RUBIN_PRODUCT_RE.search(low_text):
+        return True
+    return not _RUBIN_ASTRO_NOISE_RE.search(low_text) and bool(_RUBIN_NVIDIA_CTX_RE.search(low_text))
 
 
 _POLY_STOPWORDS = frozenset(

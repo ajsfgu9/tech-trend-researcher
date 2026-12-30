@@ -1,7 +1,7 @@
 """Dual-provider LLM client (OpenRouter + Official Gemini API with automatic failover).
 
 Mirrors the exact `.env` contract and hardened calling semantics of:
-- jijiji88888/ai-hardware-bot
+- jijiji8888/ai-hardware-bot
 - ajsfgu9/frontier-deeptech-bot
 - ajsfgu9/ai-software-stack-quantum-bot
 
@@ -9,18 +9,18 @@ Security & reliability:
 - Sends Gemini credentials via `x-goog-api-key` header (never `?key=` in URLs).
 - Validates Gemini model identifiers strictly against `[A-Za-z0-9._-]+` before URL construction.
 - Redacts credentials from all error logs and exception messages.
-- Validates structured LLM outputs strictly (booleans, cashtags, single-line drivers).
+- Validates structured LLM outputs strictly (booleans, single-line drivers).
 - Filters Gemini `thought: true` parts before JSON parsing.
 - Supports configurable `OPENROUTER_MODEL` and `GEMINI_MODEL` (default `gemini-3.5-flash-lite`).
 - Retries transient 408/429/5xx and parse failures with exponential backoff and fails over to
   `LLM_FALLBACK_PROVIDER` if configured, tracking redacted failure reasons and attempt counts
   so callers can fail closed and report persistent failures directly via Telegram.
 - Trips a per-provider circuit breaker on non-retryable auth/billing errors
-  (HTTP 401/402/403) so an expired API key fails fast once instead of spamming
-  dozens of doomed requests every pipeline cycle.
+  (HTTP 401/402/403) and pauses hanging providers after 5 minutes without an answer so an
+  outage never blocks a scheduled cycle for hours.
 - Preserves full technical input context and combined technological-significance +
-  X Phoenix qualification rubrics while keeping LLM output schemas lean (no tweet
-  drafting inside this repo; downstream publishing consumes the qualified items).
+  X Phoenix qualification rubrics (without stock-ticker / cashtag bias) while keeping
+  LLM output schemas lean (no tweet drafting inside this repo).
 """
 
 from __future__ import annotations
@@ -36,10 +36,10 @@ import requests
 from src.http_client import build_http_session
 from src.models import BotDBItem, ExternalTrendCluster
 from src.security_utils import (
-    is_valid_cashtag,
     parse_optional_bool,
     redact_secrets,
     sanitize_single_line,
+    strip_html,
     validate_gemini_model_id,
 )
 
@@ -49,6 +49,10 @@ SUPPORTED_LLM_PROVIDERS = {"openrouter", "gemini", "none"}
 AUTH_FAILURE_STATUS_CODES = frozenset({401, 402, 403})
 RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_AUTH_COOLDOWN_SECONDS = 3600.0
+# A provider that hangs costs up to a minute per attempt for every remaining check, so one scheduled
+# cycle could take hours. After this long without a single answer it is paused for the rest of the cycle.
+OUTAGE_PATIENCE_SECONDS = 300.0
+OUTAGE_COOLDOWN_SECONDS = 600.0
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
@@ -57,6 +61,19 @@ def normalize_provider(name: str | None) -> str:
     if val in {"google", "gemini-official", "google-gemini"}:
         return "gemini"
     return val
+
+
+def _format_source_summary(raw_summary: str, max_len: int = 1400) -> str:
+    """Return HTML-stripped single-line source summary up to `max_len`, preserving head + tail
+    when longer so arXiv abstract results/conclusions at the end are never truncated away."""
+    clean = sanitize_single_line(strip_html(raw_summary))
+    if not clean:
+        return "-"
+    if len(clean) <= max_len:
+        return clean
+    head_len = max(200, int(max_len * 0.45))
+    tail_len = max(200, max_len - head_len - 5)
+    return f"{clean[:head_len].rstrip()} ... {clean[-tail_len:].lstrip()}"
 
 
 def parse_llm_json(text: str, provider_name: str = "LLM") -> dict[str, Any]:
@@ -147,6 +164,7 @@ class DualLLMClient:
         self.auth_cooldown_seconds = max(0.0, float(raw_cooldown))
         self._provider_disabled_until: dict[str, float] = {}
         self._provider_disabled_reason: dict[str, str] = {}
+        self._seconds_without_answer: dict[str, float] = {}
         self._warned_missing_key: set[str] = set()
         self.last_error: str = ""
         self.last_attempts: int = 0
@@ -191,7 +209,7 @@ class DualLLMClient:
         if time.monotonic() >= until:
             self._provider_disabled_until.pop(provider, None)
             self._provider_disabled_reason.pop(provider, None)
-            log.info("Auth cooldown expired for %s; re-enabling provider.", provider)
+            log.info("Cooldown expired for %s; re-enabling provider.", provider)
             return False
         return True
 
@@ -388,14 +406,23 @@ class DualLLMClient:
         for idx, prov in enumerate(chain):
             if idx > 0:
                 log.warning("Primary LLM failed; failing over to %s.", prov)
+            started = time.monotonic()
             result = (
                 self._call_gemini(system_prompt, user_prompt, max_retries=max_retries)
                 if prov == "gemini"
                 else self._call_openrouter(system_prompt, user_prompt, max_retries=max_retries)
             )
             if result is not None:
+                self._seconds_without_answer[prov] = 0.0
                 self.last_error = ""
                 return result
+            wasted = self._seconds_without_answer.get(prov, 0.0) + time.monotonic() - started
+            self._seconds_without_answer[prov] = wasted
+            if wasted >= OUTAGE_PATIENCE_SECONDS:
+                log.error("%s gave no answer for %.0fs; pausing it for %ds.", prov, wasted, int(OUTAGE_COOLDOWN_SECONDS))
+                self._seconds_without_answer[prov] = 0.0
+                self._provider_disabled_until[prov] = time.monotonic() + OUTAGE_COOLDOWN_SECONDS
+                self._provider_disabled_reason[prov] = f"no answer for {wasted / 60:.0f} min"
             if self.last_error:
                 errors.append(self.last_error)
         if errors:
@@ -553,17 +580,18 @@ class DualLLMClient:
         Returns `(cleaned_picks, succeeded)` so callers can cleanly distinguish an intentional
         editorial rejection (`([], True)`) from an LLM/network/parse outage (`([], False)`).
 
-        Combines technical merit with Dec 2026 X Phoenix (`xai-org/x-algorithm` `param.rs`) distribution:
+        Combines pure technological merit with Dec 2026 X Phoenix (`xai-org/x-algorithm` `param.rs`)
+        engagement mechanics (without stock-ticker / cashtag bias):
         - Technological Breakthrough & Physical Impact (0-30): real compute/silicon/algorithmic/deep-tech step-change.
         - Copy-Link & DM-Share Proof Density (0-25): hard metrics, benchmarks, or visualizable data driving
           Phoenix `share_via_copy_link` (+20), `share_via_dm` (+5), and read-through dwell (+0.385 / +0.05).
         - Substantive Reply & Quote-Tweet Polarity (0-20): engineering trade-offs and stakes driving
-          Phoenix replies (+5 / +20 mutual) and quote-tweets (+5).
-        - Out-of-Network X Ecosystem Reach (0-15): bridges real technical mechanisms to major ecosystems/tickers
-          without rewarding empty ticker name-dropping over foundational breakthroughs.
+          Phoenix replies (+5 / +20 mutual) and quote-tweets (+7).
+        - Downstream Ecosystem & Industry Reach (0-15): magnitude of real-world impact across compute,
+          silicon supply chains, open-source stacks, labs, or scientific fields (zero stock-ticker bias).
         - Pre-Viral Timing & Anti-PR Rigor (0-10): primary research/specialist edge ahead of saturation;
-          hard-rejects corporate PR fluff that triggers `not_interested` (-55.72) or `mute` (-58.8).
-        Returns lean scores, cashtags, and concise drivers only (no tweet drafting).
+          hard-rejects corporate PR fluff that triggers `not_interested` (-61.8) or `mute` (-58.8).
+        Returns lean scores and concise drivers only (no tweet drafting, no cashtags).
         """
         if not db_items or max_picks <= 0:
             return [], True
@@ -587,18 +615,19 @@ class DualLLMClient:
             conv = int(ctx.get("convergence_count") or 1)
             nov = ctx.get("corpus_novelty_pct")
             nov_str = f"{nov}%" if isinstance(nov, (int, float)) else "n/a"
-            tags = " ".join(ctx.get("target_cashtags") or []) or "-"
             adj = str(ctx.get("adjacent_external_trend") or "").strip()
             adj_line = f"\n  Adjacent Active Wave: {adj}" if adj else ""
+            src_summary = _format_source_summary(it.raw_summary, max_len=1400)
             lines.append(
                 f"- ID: {it.composite_id} | DB: {it.bot_name} | Age: {age_str} | "
                 f"Source: {it.source} ({it.source_type or 'rss'}) | Rel: {it.relevance_score:.1f} | "
-                f"QuantX: {q_str} | CohortZ: {z_str} | Conv: {conv}x | Novelty: {nov_str} | Cashtags: {tags}\n"
+                f"QuantX: {q_str} | CohortZ: {z_str} | Conv: {conv}x | Novelty: {nov_str}\n"
                 f"  Title: {it.title}\n"
                 f"  Domain: {it.domain} | Tech: {it.specific_tech}\n"
                 f"  Bottleneck: {it.bottleneck_addressed}\n"
-                f"  Why: {it.why_it_matters[:260]}\n"
-                f"  Thesis: {it.thesis[:180]}{adj_line}"
+                f"  Source summary: {src_summary}\n"
+                f"  Bot note (context): {sanitize_single_line(it.why_it_matters, max_len=320) or '-'}\n"
+                f"  Thesis: {sanitize_single_line(it.thesis, max_len=200) or '-'}{adj_line}"
             )
         items_block = "\n".join(lines)
 
@@ -613,15 +642,19 @@ class DualLLMClient:
             "or unlocks a step-change capability.\n"
             "2. Copy-Link & DM-Share Proof Density (0-25): Concrete numbers, yield/latency/cost deltas, "
             "open weights, or visualizable chart/table proof that engineers & analysts copy-link (+20 in Phoenix), "
-            "DM-share (+5), and read to the end (click/dwell).\n"
+            "DM-share (+5), and read to the end (click/dwell). Prefer proof grounded in the Title or Source "
+            "summary; treat Bot note and Thesis as upstream bot context (discount unsupported hype, but do not "
+            "penalize a substantive technical item solely because an RSS feed provided a short or empty Source summary).\n"
             "3. Substantive Reply & Quote-Tweet Polarity (0-20): Real engineering trade-offs, architectural "
-            "shifts, or supply-chain stakes that spark strong replies (+5 / +20 mutual) and quote-tweets (+5).\n"
-            "4. Out-of-Network X Ecosystem Reach (0-15): Connects a real technical mechanism to major "
-            "ecosystems/tickers ($NVDA, $TSM, $ASML, $AMD, $AVGO, $MU, OpenAI, Anthropic, etc.) — do NOT "
-            "reward empty ticker name-dropping over substantive foundational breakthroughs.\n"
+            "shifts, or supply-chain stakes that spark strong replies (+5 / +20 mutual) and quote-tweets (+7).\n"
+            "4. Downstream Ecosystem & Industry Reach (0-15): Magnitude of real-world impact across compute "
+            "infrastructure, silicon supply chains, open-source stacks, research labs, or scientific fields — "
+            "judge purely on technological leverage, never on public stock tickers or ticker name-dropping.\n"
             "5. Pre-Viral Timing & Anti-PR Rigor (0-10): Primary research/specialist edge ahead of mainstream "
             "X saturation. HARD REJECT corporate PR, partnerships, awards, webinars, literature surveys, "
-            "minor incremental tweaks, or patch notes that trigger X's `not_interested` (-55.72) / `mute` (-58.8).\n"
+            "minor incremental tweaks, or patch notes that trigger X's `not_interested` (-61.8) / `mute` (-58.8).\n"
+            "DEDUP RULE: Never select two candidates covering the exact same underlying story or release; "
+            "pick the single strongest primary source.\n"
             "ABSOLUTE SCORE CALIBRATION (DO NOT GRADE ON A CURVE):\n"
             "- 90-100: World-media shockwave or paradigm-shifting breakthrough engineers will quote all week.\n"
             "- 75-89: High-conviction technical breakthrough with hard empirical proof primed to travel on X.\n"
@@ -642,7 +675,6 @@ class DualLLMClient:
             "    {\n"
             '      "composite_id": "exact ID from above",\n'
             '      "x_virality_score": 86,\n'
-            '      "target_cashtags": ["$TSM", "$NVDA"],\n'
             '      "virality_drivers": ["short technical/X driver 1", "short driver 2"]\n'
             "    }\n"
             "  ]\n"
@@ -674,16 +706,10 @@ class DualLLMClient:
                 for d in (entry.get("virality_drivers") or [])
                 if sanitize_single_line(d)
             ][:3]
-            raw_tags = [
-                str(t).strip().upper()
-                for t in (entry.get("target_cashtags") or [])
-                if is_valid_cashtag(str(t))
-            ][:5]
             cleaned.append(
                 {
                     "composite_id": cid,
                     "x_virality_score": round(score, 1),
-                    "target_cashtags": raw_tags,
                     "virality_drivers": drivers,
                 }
             )
