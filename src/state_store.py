@@ -1,4 +1,4 @@
-"""SQLite WAL state store for real time-series snapshots, baselines, watermarks, and caches."""
+"""SQLite WAL state store for real time-series snapshots, baselines, watermarks, feedback, and caches."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ from typing import Any
 
 from src.security_utils import restrict_file_permissions
 
+VALID_FEEDBACK_LABELS = frozenset({"gold", "meh", "junk"})
+
 
 class StateStore:
-    """Persistent SQLite WAL store backing velocity deltas, real baselines, and caches."""
+    """Persistent SQLite WAL store backing velocity deltas, real baselines, ground-truth feedback, and caches."""
 
     MIN_BASELINE_SAMPLES = 10
 
@@ -133,6 +135,18 @@ class StateStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_convergence_alert_history_time
                     ON convergence_alert_history (last_surfaced_at_utc DESC);
+
+                CREATE TABLE IF NOT EXISTS alert_feedback (
+                    dedup_key TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    track TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    recorded_at_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_alert_feedback_time
+                    ON alert_feedback (recorded_at_utc DESC);
                 """
             )
 
@@ -280,6 +294,53 @@ class StateStore:
         std = math.sqrt(variance)
         return mean, max(std, 1e-6), n
 
+    def get_signal_snapshot_stats_by_ids(
+        self,
+        signal_ids: list[str],
+    ) -> dict[str, dict[str, Any]]:
+        """Return aggregated observation stats per `signal_id` from `signal_snapshots` for backtesting."""
+        uniq = list(dict.fromkeys(str(sid).strip() for sid in signal_ids if str(sid).strip()))
+        if not uniq:
+            return {}
+        found: dict[str, dict[str, Any]] = {}
+        with self._connect() as conn:
+            for i in range(0, len(uniq), 200):
+                chunk = uniq[i : i + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        signal_id,
+                        platform,
+                        MIN(observed_at_utc) AS first_seen_utc,
+                        MAX(observed_at_utc) AS last_seen_utc,
+                        MAX(score) AS max_score,
+                        MAX(engagement_total) AS max_engagement_total,
+                        MAX(engagement_rate_per_hour) AS max_rate_per_hour,
+                        COUNT(*) AS obs_count
+                    FROM signal_snapshots
+                    WHERE signal_id IN ({placeholders})
+                    GROUP BY signal_id, platform
+                    """,
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    sid = str(r["signal_id"])
+                    entry = {
+                        "signal_id": sid,
+                        "platform": str(r["platform"]),
+                        "first_seen_utc": str(r["first_seen_utc"]),
+                        "last_seen_utc": str(r["last_seen_utc"]),
+                        "max_score": float(r["max_score"] or 0.0),
+                        "max_engagement_total": float(r["max_engagement_total"] or 0.0),
+                        "max_rate_per_hour": float(r["max_rate_per_hour"] or 0.0),
+                        "obs_count": int(r["obs_count"] or 0),
+                    }
+                    prev = found.get(sid)
+                    if prev is None or entry["max_engagement_total"] > prev["max_engagement_total"]:
+                        found[sid] = entry
+        return found
+
     def get_track2a_verdict_cache(
         self,
         ttl_hours: float = 6.0,
@@ -360,6 +421,101 @@ class StateStore:
                 """,
                 rows,
             )
+
+    def record_alert_feedback(
+        self,
+        url: str,
+        label: str,
+        *,
+        dedup_key: str = "",
+        track: str = "",
+        title: str = "",
+        notes: str = "",
+        recorded_at_utc: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a permanent human ground-truth label (`gold` | `meh` | `junk`) for backtesting."""
+        clean_url = str(url or "").strip()
+        clean_label = str(label or "").strip().lower()
+        if not clean_url:
+            raise ValueError("url is required for alert feedback.")
+        if clean_label not in VALID_FEEDBACK_LABELS:
+            raise ValueError(
+                f"Invalid feedback label {label!r}; expected one of {sorted(VALID_FEEDBACK_LABELS)}."
+            )
+        clean_key = str(dedup_key or "").strip() or clean_url
+        now_iso = recorded_at_utc or datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO alert_feedback (
+                    dedup_key, url, track, label, title, notes, recorded_at_utc
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(dedup_key) DO UPDATE SET
+                    url = excluded.url,
+                    track = CASE WHEN excluded.track != '' THEN excluded.track ELSE alert_feedback.track END,
+                    label = excluded.label,
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE alert_feedback.title END,
+                    notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE alert_feedback.notes END,
+                    recorded_at_utc = excluded.recorded_at_utc
+                """,
+                (
+                    clean_key,
+                    clean_url,
+                    str(track or "").strip(),
+                    clean_label,
+                    str(title or "").strip()[:240],
+                    str(notes or "").strip()[:500],
+                    now_iso,
+                ),
+            )
+        return {
+            "dedup_key": clean_key,
+            "url": clean_url,
+            "track": str(track or "").strip(),
+            "label": clean_label,
+            "title": str(title or "").strip()[:240],
+            "notes": str(notes or "").strip()[:500],
+            "recorded_at_utc": now_iso,
+        }
+
+    def get_alert_feedback(
+        self,
+        label: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Return persisted human ground-truth feedback keyed by `dedup_key`."""
+        clean_label = str(label or "").strip().lower()
+        with self._connect() as conn:
+            if clean_label:
+                rows = conn.execute(
+                    """
+                    SELECT dedup_key, url, track, label, title, notes, recorded_at_utc
+                    FROM alert_feedback
+                    WHERE label = ?
+                    ORDER BY recorded_at_utc DESC
+                    """,
+                    (clean_label,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT dedup_key, url, track, label, title, notes, recorded_at_utc
+                    FROM alert_feedback
+                    ORDER BY recorded_at_utc DESC
+                    """
+                ).fetchall()
+        return {
+            str(r["dedup_key"]): {
+                "dedup_key": str(r["dedup_key"]),
+                "url": str(r["url"]),
+                "track": str(r["track"] or ""),
+                "label": str(r["label"]),
+                "title": str(r["title"] or ""),
+                "notes": str(r["notes"] or ""),
+                "recorded_at_utc": str(r["recorded_at_utc"]),
+            }
+            for r in rows
+        }
 
     def get_previral_history(
         self,
@@ -655,6 +811,28 @@ class StateStore:
                 rows,
             )
 
+    def list_similarity_calibrations(self) -> list[dict[str, Any]]:
+        """Return all persisted `(model_id, dimensions)` dense background calibration rows."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT model_id, dimensions, bg_median, bg_sigma, sample_count, updated_at_utc
+                FROM similarity_calibration
+                ORDER BY updated_at_utc DESC
+                """
+            ).fetchall()
+        return [
+            {
+                "model_id": str(r["model_id"]),
+                "dimensions": int(r["dimensions"]),
+                "bg_median": float(r["bg_median"]),
+                "bg_sigma": float(r["bg_sigma"]),
+                "sample_count": int(r["sample_count"] or 0),
+                "updated_at_utc": str(r["updated_at_utc"]),
+            }
+            for r in rows
+        ]
+
     def get_similarity_calibration(
         self,
         model_id: str,
@@ -762,6 +940,10 @@ class StateStore:
         }
 
     def prune_old_snapshots(self, retain_days: int = 30) -> int:
+        """Prune rolling telemetry/cache tables older than `retain_days`.
+
+        Preserves `alert_feedback` and `similarity_calibration` permanently.
+        """
         cutoff = (datetime.now(timezone.utc) - timedelta(days=retain_days)).isoformat()
         with self._connect() as conn:
             cur = conn.execute(

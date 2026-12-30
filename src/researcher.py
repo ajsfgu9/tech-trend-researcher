@@ -41,6 +41,7 @@ from src.trend_detector import detect_external_trends
 log = logging.getLogger("tech-trend-researcher")
 
 DEFAULT_MAX_DISPLAY_HF_MODELS = 2
+DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT = 0.85
 
 
 def _configure_logging() -> None:
@@ -306,6 +307,7 @@ def run_pipeline(
     previral_cooldown_hours: int = 72,
     previral_min_quant_score: float = 48.0,
     previral_min_llm_score: float = 72.0,
+    previral_llm_blend_weight: float = DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT,
     previral_min_blended_score: float = 65.0,
     previral_cohort_z_min: float = 1.0,
     previral_dense_convergence_threshold: float | None = None,
@@ -455,6 +457,7 @@ def run_pipeline(
         min_blended_score=previral_min_blended_score,
         cohort_z_min=previral_cohort_z_min,
         dense_convergence_threshold=previral_dense_convergence_threshold,
+        llm_blend_weight=previral_llm_blend_weight,
     )
     db_matches["previral_standalone_picks"] = previral_picks
     db_matches["previral_count"] = len(previral_picks)
@@ -617,6 +620,9 @@ def main() -> None:
             previral_cooldown_hours=int(os.getenv("PREVIRAL_COOLDOWN_HOURS", "72")),
             previral_min_quant_score=float(os.getenv("PREVIRAL_MIN_QUANT_SCORE", "48.0")),
             previral_min_llm_score=float(os.getenv("PREVIRAL_MIN_LLM_SCORE", "72.0")),
+            previral_llm_blend_weight=float(
+                os.getenv("PREVIRAL_LLM_BLEND_WEIGHT", str(DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT))
+            ),
             previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "65.0")),
             previral_cohort_z_min=float(os.getenv("PREVIRAL_COHORT_Z_MIN", "1.0")),
             previral_dense_convergence_threshold=pv_conv_thresh,

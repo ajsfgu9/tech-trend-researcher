@@ -13,29 +13,31 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      `trunk/*`, `b130xx`, `-rc2`) and already-live `x.com`/`twitter.com` status links.
    - Admits upstream items with `relevance_score >= 7.0` (`PREVIRAL_MIN_RELEVANCE=7.0`).
 
-2. Dense-Semantic-First Breakthrough × Dec 2026 X Phoenix Quantitative Score (0-100 pts):
+2. Primary-Fact-Grounded Dense-Semantic Breakthrough × X Phoenix Quantitative Score (0-100 pts):
+   - Evaluates regex mechanisms, hard metrics, empirical rigor, PR fluff, and entity cashtags
+     strictly on **primary factual fields** (`title`, `specific_tech`, `bottleneck_addressed`,
+     `raw_summary`) — never allowing upstream bots' subjective `why_it_matters`/`thesis`
+     commentary to fabricate metrics or swing scores.
    - Semantic Breakthrough & Technical Depth (0-20): projects each fresh candidate (raw
-     document text) onto cached, instruction-prefixed (`Instruct:/Query:`) dense contrastive
-     prototype banks (6 multi-vertical breakthrough anchors vs. PR-fluff and routine-survey
-     negative anchors). Uses a bounded cohort-adaptive margin scale (`[0.10, 0.22]`) and
-     continuous smooth ramps across the uncertainty zone around `margin = 0`—awarding zero
-     free semantic bonus on negative margins while letting verified lexical/bottleneck depth
-     taper smoothly instead of dropping off a cliff, with graceful sparse/lexical fallback.
+     primary document text) onto cached, instruction-prefixed (`Instruct:/Query:`) dense
+     contrastive prototype banks (6 multi-vertical breakthrough anchors vs. PR-fluff and
+     routine-survey negative anchors) with symmetric hardware/systems bottleneck vocabulary
+     (e.g., `power`, `energy`, `cooling`, `voltage`, `memory`, `packaging` treated symmetrically
+     with `thermal`).
    - Empirical Proof & Copy-Link / DM-Share Density (0-16): hard numeric/unit step-change
      extraction (`>=20%`, `>=2x`, `TB/s`, `GW/MW`, `Phase 2/3`, `qubits`, `sub-2nm`) paired
-     with contrastive dense semantic empirical/open-artifact proof scoring (`proof_sim - neg_sim`),
-     suppressing PR/survey anisotropy leakage smoothly without downgrading verified lexical rigor.
-   - Convex Upstream Domain-Bot Conviction (0-14): smooth convex curve `14 * ((rel - 6.5) / 3.5)^1.35`
-     giving `7.0+` items a fair entry path while decisively separating `9.0+` breakthroughs.
+     with contrastive dense semantic empirical/open-artifact proof scoring (`proof_sim - neg_sim`).
+   - Empirically Calibrated Upstream Domain-Bot Conviction (0-14): calibrated to the observed
+     4-tier upstream integer distribution (`7.0`: ~47%, `8.0`: ~45%, `9.0`: ~9.4%, `10.0`: ~0.2%):
+     `7.0 -> 0.0`, `8.0 -> 2.5`, `9.0 -> 9.5`, `10.0 -> 14.0` (piecewise-linear interpolation).
    - Calibrated Dense Multi-Source / Cross-Bot Convergence (0-11, floor `0.78` aligned with
      Track 2C and rising with persisted Track 2A `mu + 3*sigma`) & Balanced Multi-Bot Corpus
      Novelty vs. 14-Day Archive (0-10).
    - Host-Aware Primary Research & Specialist Source Asymmetry (0-9).
    - Substance-Gated & Context-Aware X Liquidity Bridge (0-9): unlocked smoothly via continuous
-     `substance_confidence` (no binary cliff at `-0.06`), capped at `2.0` for corporate PR
-     or clear routine surveys, and guarded against robotics "arm", electrical "18A",
-     "meta-learning", satellite "constellation", clinical "wet AMD", and "Rubin Observatory"
-     false positives.
+     `substance_confidence`, capped at `2.0` for corporate PR or routine surveys, and guarded
+     against robotics "arm", electrical "18A", "meta-learning", satellite "constellation",
+     clinical "wet AMD", and "Rubin Observatory" false positives.
    - X-Aligned Freshness Decay (0-11, H = 24h) + External-Saturation Disqualification
      (drops stories already viral in Output 1; no inverted `0.34-0.58` adjacent-wave bonus) +
      Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22) + Routine Academic/Survey
@@ -43,15 +45,16 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
 
 3. Fixed-Reference 72h Statistical Outlier Gate + No-Backfill Cooldown & Rejection Memory:
    - Computes robust cohort median + MAD z-scores across the FULL deduplicated 72h pool
-     before removing surfaced/rejected items so the statistical baseline never drifts down
-     (`PREVIRAL_MIN_QUANT_SCORE=48.0`, `PREVIRAL_COHORT_Z_MIN=1.0`, cap `68.0`).
+     before removing surfaced/rejected items (`PREVIRAL_MIN_QUANT_SCORE=48.0`,
+     `PREVIRAL_COHORT_Z_MIN=1.0`, cap `68.0`).
    - Never backfills from already-surfaced cooldown items; enforces topic-level cooldown
-     dedup and `previral_evaluations` rejection memory so recurring 30-minute daemon cycles
-     cannot drain the 72h backlog 3 mediocre items at a time unless new convergence arrives.
+     dedup and `previral_evaluations` rejection memory.
 
-4. Pure Merit Qualification + Silence-by-Default LLM Qualification (Zero Daily Pacing Distortion):
-   - Evaluates qualifying candidates strictly on merit against `PREVIRAL_MIN_LLM_SCORE=72.0`
-     and `PREVIRAL_MIN_BLENDED_SCORE=65.0` without rolling 24h daily-count inflation.
+4. LLM-Led Stage 2 Qualification + Silence-by-Default:
+   - Stage 1 quant acts as a fast objective shortlist/outlier filter (top 12); Stage 2 LLM
+     evaluates the shortlist and leads the post-blend conviction score (`PREVIRAL_LLM_BLEND_WEIGHT=0.85`
+     in pipeline runs, `0.85 * LLM + 0.15 * Quant`) so brittle regex fluctuations cannot override
+     editorial LLM judgment.
    - Respects intentional LLM silence (`{"picks": []}`) — deterministic fallback runs ONLY
      when the LLM is disabled, unavailable, or errors, never to override an editorial reject.
 """
@@ -308,13 +311,16 @@ OPEN_ARTIFACT_PROOF_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Technical bottlenecks, capability leaps & substantive trade-offs (sparse fallback & X debate polarity)
+# Technical bottlenecks, capability leaps & substantive trade-offs (symmetric across hardware/software enums)
 TECH_MECHANISM_RE = re.compile(
     r"\b(?:"
-    r"bottleneck|warpage|yield|cliff|shortage|ceiling|limit|limits|defect|stochastic"
+    r"bottlenecks?|warpage|yields?|cliff|shortage|ceiling|limit|limits|defect|stochastic"
     r"|vs\.?|versus|replaces?|obsoletes?|beats?|outperforms?|surpass(?:es)?"
     r"|cheaper|faster|cuts?|halves?|doubles?|triples?|slashe?s"
-    r"|latency|thermal|power wall|memory wall|bandwidth|interconnect|disaggregated|margin|capex|squeeze"
+    r"|latency|thermal|cooling|power(?:\s+wall)?|energy|voltage|wattage|efficiency"
+    r"|memory(?:\s+wall)?|bandwidth|throughput|interconnect|disaggregated|packaging|lithography"
+    r"|scaling|reliability|degradation|capacit(?:y|ance)|density|utilization|overhead|congestion|fragmentation"
+    r"|cost|margin|capex|squeeze"
     r"|fault-?tolerant|error correction|logical qubit|surface code|coherence"
     r"|co-?packaged optics|silicon photonics|glass core|hybrid bonding|backside power"
     r"|solid-?state|superconduct(?:ing|or)|fusion|plasma|cryogenic|tape-?out"
@@ -336,7 +342,7 @@ EMPIRICAL_RIGOR_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Corporate PR fluff patterns that trigger X's `not_interested` (-55.72) / `mute` (-58.8) suppression
+# Corporate PR fluff patterns that trigger X's `not_interested` (-61.8) / `mute` (-58.8) suppression
 PR_FLUFF_RE = re.compile(
     r"\b(?:"
     r"announces partnership|strategic partnership|partners?\s+with|partnering\s+with"
@@ -507,6 +513,16 @@ MIN_SEMANTIC_MARGIN_SCALE = 0.10
 MAX_SEMANTIC_MARGIN_SCALE = 0.22
 MAX_ARCHIVE_NOVELTY_ITEMS = 3000
 DEFAULT_DENSE_CONVERGENCE_THRESHOLD = 0.78
+DEFAULT_LLM_BLEND_WEIGHT = 0.60  # Legacy direct-call fallback; `run_pipeline()` and `.env.example` default to 0.85
+
+# Empirically calibrated Track 2B upstream conviction curve (0-14 pts) anchored on the live
+# 17.5k-row multi-bot distribution (7.0: 47.2%, 8.0: 45.5%, 9.0: 9.4%, 10.0: 0.17%).
+_RELEVANCE_CONVICTION_ANCHORS: tuple[tuple[float, float], ...] = (
+    (7.0, 0.0),
+    (8.0, 2.5),
+    (9.0, 9.5),
+    (10.0, 14.0),
+)
 
 
 @dataclass
@@ -551,6 +567,28 @@ def _ramp(val: float, lo: float, hi: float) -> float:
     if hi <= lo:
         return 1.0 if val >= hi else 0.0
     return max(0.0, min(1.0, (val - lo) / (hi - lo)))
+
+
+def _score_db_conviction(relevance_score: float) -> float:
+    """Map upstream bot `relevance_score` onto 0-14 pts calibrated to empirical rarity.
+
+    Live multi-bot distributions contain exclusively integer scores >= 7.0 where ~92.7%
+    sit at 7.0 or 8.0 and only ~9.6% reach 9.0+. Piecewise-linear interpolation across
+    `(7.0 -> 0.0, 8.0 -> 2.5, 9.0 -> 9.5, 10.0 -> 14.0)` gives 7.0 baseline admission
+    with zero free points while cleanly separating true top-decile 9.0+ items (+7.0 pts
+    above 8.0) and preserving strict monotonicity for fractional scores.
+    """
+    rel = float(relevance_score)
+    if rel <= _RELEVANCE_CONVICTION_ANCHORS[0][0]:
+        return _RELEVANCE_CONVICTION_ANCHORS[0][1]
+    for (x0, y0), (x1, y1) in zip(
+        _RELEVANCE_CONVICTION_ANCHORS,
+        _RELEVANCE_CONVICTION_ANCHORS[1:],
+    ):
+        if rel <= x1:
+            t = (rel - x0) / (x1 - x0)
+            return round(y0 + t * (y1 - y0), 2)
+    return _RELEVANCE_CONVICTION_ANCHORS[-1][1]
 
 
 def _url_dedup_key(url: str) -> str:
@@ -733,15 +771,34 @@ def _resolve_dense_convergence_threshold(
     return round(floor, 4)
 
 
+def _build_primary_evidence_text(item: BotDBItem) -> str:
+    """Build primary factual text strictly from source/structured fields (never upstream bot notes).
+
+    Excludes `why_it_matters` and `thesis` so rewording upstream bot commentary cannot fabricate
+    metrics, mechanism hits, or cashtags in Track 2B quantitative scoring.
+    """
+    parts = [
+        item.title,
+        item.specific_tech,
+        item.bottleneck_addressed,
+        item.raw_summary,
+    ]
+    return " ".join(p.strip() for p in parts if p and p.strip())
+
+
 def _build_semantic_eval_text(item: BotDBItem) -> str:
-    """Compact full-context technical representation for Stage 3 dense contrastive prototype scoring."""
+    """Compact primary-fact technical representation for dense contrastive prototype scoring.
+
+    Prefers the source article's `raw_summary` over upstream bot editorial notes (`why_it_matters`,
+    `thesis`) so prototype projections stay grounded in the underlying article.
+    """
+    raw_sum = (item.raw_summary or "").strip()
     parts = [
         item.title,
         item.domain,
         item.specific_tech,
         item.bottleneck_addressed,
-        (item.why_it_matters or "")[:320],
-        (item.thesis or "")[:220],
+        raw_sum[:400] if raw_sum else (item.why_it_matters or "")[:240],
     ]
     joined = " ".join(p.strip() for p in parts if p and p.strip())
     if joined:
@@ -939,7 +996,9 @@ def _score_candidate(
     dense_conv_thresh: float = DEFAULT_DENSE_CONVERGENCE_THRESHOLD,
 ) -> None:
     item = cand.item
-    text = f"{item.title} {item.specific_tech} {item.bottleneck_addressed} {item.why_it_matters or ''} {item.thesis or ''}"
+    # Score strictly on primary factual fields (title, specific_tech, bottleneck_addressed,
+    # raw_summary) so upstream bot commentary (`why_it_matters`/`thesis`) cannot fabricate evidence.
+    text = _build_primary_evidence_text(item)
     low = text.lower()
     drivers: list[str] = []
 
@@ -1037,9 +1096,8 @@ def _score_candidate(
     if metrics:
         drivers.append(f"Copy-link metric: {', '.join(metrics[:2])}")
 
-    # --- 3. Convex Upstream Domain-Bot Technical Conviction (0-14 pts) ---
-    rel_norm = max(0.0, min(1.0, (float(item.relevance_score) - 6.5) / 3.5))
-    db_conv_pts = round(14.0 * (rel_norm ** 1.35), 2)
+    # --- 3. Empirically Calibrated Upstream Domain-Bot Technical Conviction (0-14 pts) ---
+    db_conv_pts = _score_db_conviction(item.relevance_score)
 
     # --- 4. Independent Multi-Source / Cross-Bot Convergence (0-11 pts) ---
     if cand.convergence_bots >= 2 or cand.convergence_count >= 3:
@@ -1290,6 +1348,7 @@ def select_previral_standalone_picks(
     min_blended_score: float = 65.0,
     cohort_z_min: float = 1.0,
     dense_convergence_threshold: float | None = None,
+    llm_blend_weight: float | None = None,
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Track 2B: Surface ONLY genuine outlier fresh (<=72h) tech breakthroughs primed for X.
@@ -1316,6 +1375,19 @@ def select_previral_standalone_picks(
             base_dense_conv = DEFAULT_DENSE_CONVERGENCE_THRESHOLD
     else:
         base_dense_conv = float(dense_convergence_threshold)
+
+    if llm_blend_weight is None:
+        raw_bw = os.getenv("PREVIRAL_LLM_BLEND_WEIGHT", "").strip()
+        if raw_bw:
+            try:
+                eff_llm_weight = float(raw_bw)
+            except ValueError:
+                eff_llm_weight = DEFAULT_LLM_BLEND_WEIGHT
+        else:
+            eff_llm_weight = DEFAULT_LLM_BLEND_WEIGHT
+    else:
+        eff_llm_weight = float(llm_blend_weight)
+    eff_llm_weight = max(0.50, min(1.0, eff_llm_weight))
 
     history = (
         state_store.get_previral_history(
@@ -1604,7 +1676,10 @@ def select_previral_standalone_picks(
                     continue
                 it = cand.item
                 llm_score = float(lp["x_virality_score"])
-                blended = round(0.60 * llm_score + 0.40 * cand.quant_score, 1)
+                blended = round(
+                    eff_llm_weight * llm_score + (1.0 - eff_llm_weight) * cand.quant_score,
+                    1,
+                )
                 if llm_score < eff_min_llm or blended < eff_min_blended:
                     rejected_eval_records.append(
                         {
@@ -1687,10 +1762,12 @@ def select_previral_standalone_picks(
 
             if not picks:
                 log.info(
-                    "Track 2B LLM silence: 0/%d shortlisted candidate(s) cleared conviction bars (min_llm=%.1f, min_blended=%.1f).",
+                    "Track 2B LLM silence: 0/%d shortlisted candidate(s) cleared conviction bars "
+                    "(min_llm=%.1f, min_blended=%.1f, llm_weight=%.2f).",
                     len(shortlist),
                     eff_min_llm,
                     eff_min_blended,
+                    eff_llm_weight,
                 )
 
     # Deterministic fallback runs STRICTLY when LLM is disabled or errored — NEVER to override LLM silence.
