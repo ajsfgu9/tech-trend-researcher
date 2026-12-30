@@ -36,7 +36,7 @@ from src.previral_x import (
     _FreshCandidate,
     _compute_similarity_blocks,
     _median,
-    _resolve_dense_convergence_threshold,
+    _resolve_track2b_dense_thresholds,
     _score_candidate,
     _url_dedup_key,
 )
@@ -140,7 +140,7 @@ def run_scoring_backtest(
             sample_count=row["sample_count"],
         )
         fit_cos_equiv = cal.baseline + DEFAULT_MIN_DENSE_MATCH_FIT * (1.0 - cal.baseline)
-        conv_thresh = _resolve_dense_convergence_threshold(
+        t2b_thresh = _resolve_track2b_dense_thresholds(
             DEFAULT_DENSE_CONVERGENCE_THRESHOLD,
             store,
             row["model_id"],
@@ -153,7 +153,10 @@ def run_scoring_backtest(
                 "derived_entry_threshold": round(cal.entry_threshold, 4),
                 "derived_drift_guard": round(cal.drift_guard, 4),
                 "derived_min_fit_cosine_025": round(fit_cos_equiv, 4),
-                "derived_track2b_convergence": round(conv_thresh, 4),
+                "derived_track2b_convergence": round(t2b_thresh.convergence, 4),
+                "derived_track2b_dedup": round(t2b_thresh.dedup, 4),
+                "derived_track2b_topic_cooldown": round(t2b_thresh.topic_cooldown, 4),
+                "derived_track2b_ext_sat_hard": round(t2b_thresh.ext_sat_hard, 4),
             }
         )
 
@@ -399,7 +402,8 @@ def format_backtest_report(report: dict[str, Any]) -> str:
                 f"mu={c['bg_median']:.4f}, sigma={c['bg_sigma']:.4f} -> "
                 f"baseline={c['derived_baseline']:.4f}, entry={c['derived_entry_threshold']:.4f}, "
                 f"drift={c['derived_drift_guard']:.4f}, min_fit(0.25)={c['derived_min_fit_cosine_025']:.4f}, "
-                f"2B_conv={c['derived_track2b_convergence']:.4f}"
+                f"2B(conv={c['derived_track2b_convergence']:.4f}, dedup={c['derived_track2b_dedup']:.4f}, "
+                f"cd={c['derived_track2b_topic_cooldown']:.4f}, ext_sat={c['derived_track2b_ext_sat_hard']:.4f})"
             )
 
     lines.append("")
