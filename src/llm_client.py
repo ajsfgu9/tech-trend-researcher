@@ -1,7 +1,7 @@
 """Dual-provider LLM client (OpenRouter + Official Gemini API with automatic failover).
 
 Mirrors the exact `.env` contract and hardened calling semantics of:
-- jijiji88888/ai-hardware-bot
+- jijiji8888/ai-hardware-bot
 - ajsfgu9/frontier-deeptech-bot
 - ajsfgu9/ai-software-stack-quantum-bot
 
@@ -58,6 +58,19 @@ def normalize_provider(name: str | None) -> str:
     if val in {"google", "gemini-official", "google-gemini"}:
         return "gemini"
     return val
+
+
+def _format_source_summary(raw_summary: str, max_len: int = 1400) -> str:
+    """Return HTML-stripped single-line source summary up to `max_len`, preserving head + tail
+    when longer so arXiv abstract results/conclusions at the end are never truncated away."""
+    clean = sanitize_single_line(strip_html(raw_summary))
+    if not clean:
+        return "-"
+    if len(clean) <= max_len:
+        return clean
+    head_len = max(200, int(max_len * 0.45))
+    tail_len = max(200, max_len - head_len - 5)
+    return f"{clean[:head_len].rstrip()} ... {clean[-tail_len:].lstrip()}"
 
 
 def parse_llm_json(text: str, provider_name: str = "LLM") -> dict[str, Any]:
@@ -559,11 +572,11 @@ class DualLLMClient:
         - Copy-Link & DM-Share Proof Density (0-25): hard metrics, benchmarks, or visualizable data driving
           Phoenix `share_via_copy_link` (+20), `share_via_dm` (+5), and read-through dwell (+0.385 / +0.05).
         - Substantive Reply & Quote-Tweet Polarity (0-20): engineering trade-offs and stakes driving
-          Phoenix replies (+5 / +20 mutual) and quote-tweets (+5).
+          Phoenix replies (+5 / +20 mutual) and quote-tweets (+7).
         - Out-of-Network X Ecosystem Reach (0-15): bridges real technical mechanisms to major ecosystems/tickers
           without rewarding empty ticker name-dropping over foundational breakthroughs.
         - Pre-Viral Timing & Anti-PR Rigor (0-10): primary research/specialist edge ahead of saturation;
-          hard-rejects corporate PR fluff that triggers `not_interested` (-55.72) or `mute` (-58.8).
+          hard-rejects corporate PR fluff that triggers `not_interested` (-61.8) or `mute` (-58.8).
         Returns lean scores, cashtags, and concise drivers only (no tweet drafting).
         """
         if not db_items or max_picks <= 0:
@@ -591,6 +604,7 @@ class DualLLMClient:
             tags = " ".join(ctx.get("target_cashtags") or []) or "-"
             adj = str(ctx.get("adjacent_external_trend") or "").strip()
             adj_line = f"\n  Adjacent Active Wave: {adj}" if adj else ""
+            src_summary = _format_source_summary(it.raw_summary, max_len=1400)
             lines.append(
                 f"- ID: {it.composite_id} | DB: {it.bot_name} | Age: {age_str} | "
                 f"Source: {it.source} ({it.source_type or 'rss'}) | Rel: {it.relevance_score:.1f} | "
@@ -598,9 +612,9 @@ class DualLLMClient:
                 f"  Title: {it.title}\n"
                 f"  Domain: {it.domain} | Tech: {it.specific_tech}\n"
                 f"  Bottleneck: {it.bottleneck_addressed}\n"
-                f"  Source summary: {sanitize_single_line(strip_html(it.raw_summary), max_len=400) or '-'}\n"
-                f"  Bot note (unverified): {it.why_it_matters[:260]}\n"
-                f"  Thesis: {it.thesis[:180]}{adj_line}"
+                f"  Source summary: {src_summary}\n"
+                f"  Bot note (context): {sanitize_single_line(it.why_it_matters, max_len=320) or '-'}\n"
+                f"  Thesis: {sanitize_single_line(it.thesis, max_len=200) or '-'}{adj_line}"
             )
         items_block = "\n".join(lines)
 
@@ -615,16 +629,19 @@ class DualLLMClient:
             "or unlocks a step-change capability.\n"
             "2. Copy-Link & DM-Share Proof Density (0-25): Concrete numbers, yield/latency/cost deltas, "
             "open weights, or visualizable chart/table proof that engineers & analysts copy-link (+20 in Phoenix), "
-            "DM-share (+5), and read to the end (click/dwell). Proof must appear in the Title or Source "
-            "summary: Bot note and Thesis are an upstream bot's unverified commentary.\n"
+            "DM-share (+5), and read to the end (click/dwell). Prefer proof grounded in the Title or Source "
+            "summary; treat Bot note and Thesis as upstream bot context (discount unsupported hype, but do not "
+            "penalize a substantive technical item solely because an RSS feed provided a short or empty Source summary).\n"
             "3. Substantive Reply & Quote-Tweet Polarity (0-20): Real engineering trade-offs, architectural "
-            "shifts, or supply-chain stakes that spark strong replies (+5 / +20 mutual) and quote-tweets (+5).\n"
+            "shifts, or supply-chain stakes that spark strong replies (+5 / +20 mutual) and quote-tweets (+7).\n"
             "4. Out-of-Network X Ecosystem Reach (0-15): Connects a real technical mechanism to major "
             "ecosystems/tickers ($NVDA, $TSM, $ASML, $AMD, $AVGO, $MU, OpenAI, Anthropic, etc.) — do NOT "
             "reward empty ticker name-dropping over substantive foundational breakthroughs.\n"
             "5. Pre-Viral Timing & Anti-PR Rigor (0-10): Primary research/specialist edge ahead of mainstream "
             "X saturation. HARD REJECT corporate PR, partnerships, awards, webinars, literature surveys, "
-            "minor incremental tweaks, or patch notes that trigger X's `not_interested` (-55.72) / `mute` (-58.8).\n"
+            "minor incremental tweaks, or patch notes that trigger X's `not_interested` (-61.8) / `mute` (-58.8).\n"
+            "DEDUP RULE: Never select two candidates covering the exact same underlying story or release; "
+            "pick the single strongest primary source.\n"
             "ABSOLUTE SCORE CALIBRATION (DO NOT GRADE ON A CURVE):\n"
             "- 90-100: World-media shockwave or paradigm-shifting breakthrough engineers will quote all week.\n"
             "- 75-89: High-conviction technical breakthrough with hard empirical proof primed to travel on X.\n"
