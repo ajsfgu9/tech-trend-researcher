@@ -35,7 +35,9 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      dense similarity gates — convergence (`>=0.78`), topic cooldown (`>=0.84`), fresh-cluster
      dedup (`>=0.86`), archive novelty, and external saturation — keeping topic cooldown and
      dedup strictly above convergence so distinct breakthroughs in narrow verticals are never
-     silenced while Stage 2 LLM avoids duplicate-story picks.
+     silenced while Stage 2 LLM avoids duplicate-story picks (it sees which shortlisted items, and which
+     alert already sent, may be the same story). One publisher counts as one source, and a confirmation
+     between two outlets is paid once, to the stronger item.
    - Host-Aware Primary Research & Specialist Source Asymmetry (0-9).
    - Substance-Gated & Context-Aware X Liquidity Bridge (0-9): unlocked smoothly via continuous
      `substance_confidence`, capped at `2.0` for corporate PR or routine surveys, and guarded
@@ -90,7 +92,7 @@ from src.similarity import (
 )
 from src.state_store import StateStore
 from src.time_utils import parse_timestamp_utc, resolve_item_freshness_utc
-from src.trend_detector import _artifact_key
+from src.trend_detector import _artifact_key, _publisher_origin_key
 
 log = logging.getLogger(__name__)
 
@@ -528,6 +530,7 @@ AGGREGATOR_PUBLIC_DOMAINS: frozenset[str] = frozenset(
 _HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\b", re.IGNORECASE)
 
 FRESHNESS_HALF_LIFE_HOURS = 24.0
+MIN_BOTTLENECK_FINDING_CHARS = 24
 COHORT_OUTLIER_MIN_POOL = 8
 COHORT_FLOOR_CAP = 68.0
 REEVAL_QUANT_JUMP_DELTA = 8.0
@@ -536,6 +539,7 @@ MIN_SEMANTIC_MARGIN_SCALE = 0.10
 MAX_SEMANTIC_MARGIN_SCALE = 0.22
 MAX_ARCHIVE_NOVELTY_ITEMS = 3000
 DEFAULT_DENSE_CONVERGENCE_THRESHOLD = 0.78
+SPARSE_CONVERGENCE_THRESHOLD = 0.30
 DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD = 0.84
 DEFAULT_DENSE_DEDUP_THRESHOLD = 0.86
 DEFAULT_DENSE_NOVELTY_LOW = 0.55
@@ -704,6 +708,13 @@ def _extract_entities_and_cashtags(low_text: str) -> tuple[list[str], list[str]]
             entities.append(ent)
 
     return entities, cashtags
+
+
+def _publisher_key(item: BotDBItem) -> str:
+    """One key per publisher: its website, or the feed name on shared hosts (`arXiv / cs.AR` -> `arxiv`)."""
+    kind, _, label = (item.source or "").strip().lower().partition(" / ")
+    feed = (label if label and kind in {"rss", "web"} else kind) or item.bot_name
+    return _publisher_origin_key(item.url) or feed
 
 
 def _host_matches_domains(host: str, domains: frozenset[str]) -> bool:
@@ -947,10 +958,12 @@ def _build_primary_evidence_text(item: BotDBItem) -> str:
     Excludes `why_it_matters` and `thesis` so rewording upstream bot commentary cannot fabricate
     metrics, mechanism hits, or cashtags in Track 2B quantitative scoring.
     """
+    bottleneck = (item.bottleneck_addressed or "").strip()
     parts = [
         item.title,
         item.specific_tech,
-        item.bottleneck_addressed,
+        # Short values are the bots' own category labels ("power", "compute"), not a finding.
+        bottleneck if len(bottleneck) >= MIN_BOTTLENECK_FINDING_CHARS else "",
         strip_html(item.raw_summary),
     ]
     return " ".join(p.strip() for p in parts if p and p.strip())
@@ -1165,6 +1178,7 @@ def _score_candidate(
     margin_scale: float = DEFAULT_SEMANTIC_MARGIN_SCALE,
     dense_conv_thresh: float = DEFAULT_DENSE_CONVERGENCE_THRESHOLD,
     dense_thresholds: _Track2BDenseThresholds | None = None,
+    credit_convergence: bool = True,
 ) -> None:
     item = cand.item
     # Score strictly on primary factual fields (title, specific_tech, bottleneck_addressed,
@@ -1184,15 +1198,13 @@ def _score_candidate(
     )
 
     # Precompute independent multi-source / cross-bot convergence so survey gating stays consistent
-    conv_thresh = dt.convergence if is_dense else 0.30
-    distinct_sources = {item.source.lower() or item.bot_name}
+    conv_thresh = dt.convergence if is_dense else SPARSE_CONVERGENCE_THRESHOLD
+    distinct_sources = {_publisher_key(item)}
     distinct_bots = {item.bot_name}
-    for j, other in enumerate(all_fresh):
-        if j == idx:
-            continue
-        if float(fresh_vs_fresh[idx, j]) >= conv_thresh:
-            distinct_sources.add(other.item.source.lower() or other.item.bot_name)
-            distinct_bots.add(other.item.bot_name)
+    for j in np.flatnonzero(fresh_vs_fresh[idx] >= conv_thresh):
+        if j != idx:
+            distinct_sources.add(_publisher_key(all_fresh[j].item))
+            distinct_bots.add(all_fresh[j].item.bot_name)
     cand.convergence_count = len(distinct_sources)
     cand.convergence_bots = len(distinct_bots)
 
@@ -1221,7 +1233,9 @@ def _score_candidate(
 
     # --- 1. Semantic Breakthrough & X Debate Depth (0-20 pts) ---
     mech_hits = list(dict.fromkeys(m.lower() for m in TECH_MECHANISM_RE.findall(text)))
-    bottleneck_depth = 3.0 if len((item.bottleneck_addressed or "").strip()) >= 24 else 0.0
+    bottleneck_depth = (
+        3.0 if len((item.bottleneck_addressed or "").strip()) >= MIN_BOTTLENECK_FINDING_CHARS else 0.0
+    )
     tech_depth = 1.5 if len((item.specific_tech or "").strip()) >= 12 else 0.0
     lex_mech_pts = (
         (6.0 + 2.5 * (len(mech_hits) - 1) + (1.0 if len(mech_hits) >= 2 else 0.0))
@@ -1281,14 +1295,10 @@ def _score_candidate(
     db_conv_pts = _score_db_conviction(item.relevance_score)
 
     # --- 4. Independent Multi-Source / Cross-Bot Convergence (0-11 pts) ---
-    if cand.convergence_bots >= 2 or cand.convergence_count >= 3:
-        conv_pts = 11.0
+    conv_pts = 0.0
+    if cand.convergence_count >= 2 and credit_convergence:
+        conv_pts = 11.0 if cand.convergence_bots >= 2 or cand.convergence_count >= 3 else 6.5
         drivers.append(f"{cand.convergence_count}-source convergence (<72h)")
-    elif cand.convergence_count == 2:
-        conv_pts = 6.5
-        drivers.append("2-source convergence (<72h)")
-    else:
-        conv_pts = 0.0
 
     # --- 5. Corpus Novelty vs. 14-Day Archive (0-10 pts) ---
     if fresh_vs_arch is not None and fresh_vs_arch.shape[1] > 0:
@@ -1442,6 +1452,45 @@ def _score_candidate(
     }
 
 
+def _merit_key(cand: _FreshCandidate) -> tuple[float, float, float]:
+    return (cand.quant_score, cand.item.relevance_score, -cand.age_hours)
+
+
+def _score_all_candidates(
+    candidates: list[_FreshCandidate],
+    fresh_vs_fresh: np.ndarray,
+    same_story_thresh: float,
+    proto_score_rows: list[tuple[float, float, float, float] | None] | None = None,
+    **score_args: Any,
+) -> None:
+    """Score every candidate, then pay each confirmation once.
+
+    Two outlets that confirm each other are one confirmation, so only the stronger item keeps the points.
+    The other stays in the pool on its own merit: below the dedup cut-off it may be a distinct story.
+    """
+
+    def score(idx: int, credit_convergence: bool) -> None:
+        _score_candidate(
+            cand=candidates[idx],
+            idx=idx,
+            all_fresh=candidates,
+            fresh_vs_fresh=fresh_vs_fresh,
+            proto_scores=proto_score_rows[idx] if proto_score_rows is not None else None,
+            credit_convergence=credit_convergence,
+            **score_args,
+        )
+
+    for idx in range(len(candidates)):
+        score(idx, credit_convergence=True)
+    paid: list[int] = []
+    confirmed = [i for i, c in enumerate(candidates) if c.convergence_count >= 2]
+    for idx in sorted(confirmed, key=lambda i: _merit_key(candidates[i]), reverse=True):
+        if any(float(fresh_vs_fresh[idx, j]) >= same_story_thresh for j in paid):
+            score(idx, credit_convergence=False)
+        else:
+            paid.append(idx)
+
+
 def _deduplicate_fresh_clusters(
     candidates: list[_FreshCandidate],
     fresh_vs_fresh: np.ndarray,
@@ -1454,11 +1503,7 @@ def _deduplicate_fresh_clusters(
     kept: list[_FreshCandidate] = []
     kept_indices: list[int] = []
 
-    ordered = sorted(
-        candidates,
-        key=lambda c: (c.quant_score, c.item.relevance_score, -c.age_hours),
-        reverse=True,
-    )
+    ordered = sorted(candidates, key=_merit_key, reverse=True)
     for cand in ordered:
         ci = orig_indices[cand.item.composite_id]
         if any(float(fresh_vs_fresh[ci, ki]) >= dup_thresh for ki in kept_indices):
@@ -1511,11 +1556,7 @@ def _should_skip_previously_evaluated(cand: _FreshCandidate) -> bool:
 
 def _build_merit_shortlist(candidates: list[_FreshCandidate], limit: int = 12) -> list[_FreshCandidate]:
     """Select the top distinct fresh technological developments strictly on merit (no artificial quotas)."""
-    ordered = sorted(
-        candidates,
-        key=lambda c: (c.quant_score, c.item.relevance_score, -c.age_hours),
-        reverse=True,
-    )
+    ordered = sorted(candidates, key=_merit_key, reverse=True)
     return ordered[:limit]
 
 
@@ -1598,6 +1639,7 @@ def select_previral_standalone_picks(
                     active_surfaced_records.append(
                         {
                             "match_text": mtxt,
+                            "title": str(h_rec.get("title") or mtxt),
                             "convergence_count": int(h_rec.get("convergence_count") or 1),
                         }
                     )
@@ -1757,20 +1799,19 @@ def select_previral_standalone_picks(
     margin_scale = _compute_semantic_margin_scale(proto_score_rows)
 
     orig_indices = {c.item.composite_id: i for i, c in enumerate(fresh_candidates)}
-    for idx, cand in enumerate(fresh_candidates):
-        _score_candidate(
-            cand=cand,
-            idx=idx,
-            all_fresh=fresh_candidates,
-            fresh_vs_fresh=fresh_vs_fresh,
-            fresh_vs_arch=fresh_vs_arch,
-            fresh_vs_ext=fresh_vs_ext,
-            external_trends=external_trends,
-            is_dense=is_dense,
-            proto_scores=proto_score_rows[idx] if proto_score_rows is not None else None,
-            margin_scale=margin_scale,
-            dense_thresholds=dense_thresholds,
-        )
+    same_story_thresh = dense_thresholds.convergence if dense_thresholds is not None else SPARSE_CONVERGENCE_THRESHOLD
+    _score_all_candidates(
+        fresh_candidates,
+        fresh_vs_fresh,
+        same_story_thresh,
+        fresh_vs_arch=fresh_vs_arch,
+        fresh_vs_ext=fresh_vs_ext,
+        external_trends=external_trends,
+        is_dense=is_dense,
+        proto_score_rows=proto_score_rows,
+        margin_scale=margin_scale,
+        dense_thresholds=dense_thresholds,
+    )
 
     # Topic-level cooldown suppression against recently surfaced picks (unless convergence grew)
     if fresh_vs_surf is not None and fresh_vs_surf.shape[1] > 0:
@@ -1849,6 +1890,22 @@ def select_previral_standalone_picks(
 
     shortlist = _build_merit_shortlist(qualifying_pool, limit=12)
     by_cid = {c.item.composite_id: c for c in shortlist}
+
+    def _look_alikes(cand: _FreshCandidate) -> tuple[list[str], str]:
+        """Shortlisted items, and the closest alert already sent, that may cover the same story."""
+        row = orig_indices[cand.item.composite_id]
+        twins = [
+            cid
+            for cid in by_cid
+            if cid != cand.item.composite_id and float(fresh_vs_fresh[row, orig_indices[cid]]) >= same_story_thresh
+        ]
+        if fresh_vs_surf is None or fresh_vs_surf.shape[1] == 0:
+            return twins, ""
+        best = int(np.argmax(fresh_vs_surf[row]))
+        is_near = float(fresh_vs_surf[row, best]) >= same_story_thresh
+        return twins, str(active_surfaced_records[best]["title"]) if is_near else ""
+
+    look_alikes = {cid: _look_alikes(c) for cid, c in by_cid.items()}
     shortlist_items = [c.item for c in shortlist]
     candidate_context: dict[str, dict[str, Any]] = {
         c.item.composite_id: {
@@ -1860,6 +1917,8 @@ def select_previral_standalone_picks(
             "corpus_novelty_pct": int(round(c.corpus_novelty * 100)),
             "target_cashtags": c.cashtags,
             "adjacent_external_trend": c.adjacent_trend_label,
+            "possible_same_story": look_alikes[c.item.composite_id][0],
+            "similar_alert_sent": look_alikes[c.item.composite_id][1],
         }
         for c in shortlist
     }

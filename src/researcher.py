@@ -308,7 +308,7 @@ def run_pipeline(
     previral_min_quant_score: float = 48.0,
     previral_min_llm_score: float = 72.0,
     previral_llm_blend_weight: float = DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT,
-    previral_min_blended_score: float = 65.0,
+    previral_min_blended_score: float = 72.0,
     previral_cohort_z_min: float = 1.0,
     previral_dense_convergence_threshold: float | None = None,
     convergence_lookback_hours: int = 48,
@@ -625,7 +625,7 @@ def main() -> None:
             previral_llm_blend_weight=float(
                 os.getenv("PREVIRAL_LLM_BLEND_WEIGHT", str(DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT))
             ),
-            previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "65.0")),
+            previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "72.0")),
             previral_cohort_z_min=float(os.getenv("PREVIRAL_COHORT_Z_MIN", "1.0")),
             previral_dense_convergence_threshold=pv_conv_thresh,
             convergence_lookback_hours=int(os.getenv("CONVERGENCE_LOOKBACK_HOURS", "48")),

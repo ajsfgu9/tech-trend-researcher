@@ -604,6 +604,10 @@ class DualLLMClient:
             tags = " ".join(ctx.get("target_cashtags") or []) or "-"
             adj = str(ctx.get("adjacent_external_trend") or "").strip()
             adj_line = f"\n  Adjacent Active Wave: {adj}" if adj else ""
+            twins = ", ".join(ctx.get("possible_same_story") or [])
+            twin_line = f"\n  Possibly the same story as: {twins}" if twins else ""
+            sent = sanitize_single_line(ctx.get("similar_alert_sent"), max_len=160)
+            sent_line = f"\n  Similar alert already sent: {sent}" if sent else ""
             src_summary = _format_source_summary(it.raw_summary, max_len=1400)
             lines.append(
                 f"- ID: {it.composite_id} | DB: {it.bot_name} | Age: {age_str} | "
@@ -614,7 +618,7 @@ class DualLLMClient:
                 f"  Bottleneck: {it.bottleneck_addressed}\n"
                 f"  Source summary: {src_summary}\n"
                 f"  Bot note (context): {sanitize_single_line(it.why_it_matters, max_len=320) or '-'}\n"
-                f"  Thesis: {sanitize_single_line(it.thesis, max_len=200) or '-'}{adj_line}"
+                f"  Thesis: {sanitize_single_line(it.thesis, max_len=200) or '-'}{adj_line}{twin_line}{sent_line}"
             )
         items_block = "\n".join(lines)
 
@@ -641,7 +645,8 @@ class DualLLMClient:
             "X saturation. HARD REJECT corporate PR, partnerships, awards, webinars, literature surveys, "
             "minor incremental tweaks, or patch notes that trigger X's `not_interested` (-61.8) / `mute` (-58.8).\n"
             "DEDUP RULE: Never select two candidates covering the exact same underlying story or release; "
-            "pick the single strongest primary source.\n"
+            "pick the single strongest primary source. Skip a candidate that adds nothing to its `Similar alert "
+            "already sent`; new facts or a first independent confirmation do add something.\n"
             "ABSOLUTE SCORE CALIBRATION (DO NOT GRADE ON A CURVE):\n"
             "- 90-100: World-media shockwave or paradigm-shifting breakthrough engineers will quote all week.\n"
             "- 75-89: High-conviction technical breakthrough with hard empirical proof primed to travel on X.\n"
