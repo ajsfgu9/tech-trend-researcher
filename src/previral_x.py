@@ -30,9 +30,11 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
    - Empirically Calibrated Upstream Domain-Bot Conviction (0-14): calibrated to the observed
      4-tier upstream integer distribution (`7.0`: ~47%, `8.0`: ~45%, `9.0`: ~9.4%, `10.0`: ~0.2%):
      `7.0 -> 0.0`, `8.0 -> 2.5`, `9.0 -> 9.5`, `10.0 -> 14.0` (piecewise-linear interpolation).
-   - Calibrated Dense Multi-Source / Cross-Bot Convergence (0-11, floor `0.78` aligned with
-     Track 2C and rising with persisted Track 2A `mu + 3*sigma`) & Balanced Multi-Bot Corpus
-     Novelty vs. 14-Day Archive (0-10).
+   - Model-Calibrated Dense Pairwise Thresholds: reuses Track 2A's persisted `similarity_calibration`
+     (plus empirical off-diagonal `fresh_vs_fresh` MAD calibration on pools >= 15) across ALL
+     dense similarity gates — convergence, fresh-cluster dedup, topic cooldown, archive novelty,
+     and external saturation — so anisotropic embedding models never trigger false 11/11
+     convergence or over-dedup unrelated items.
    - Host-Aware Primary Research & Specialist Source Asymmetry (0-9).
    - Substance-Gated & Context-Aware X Liquidity Bridge (0-9): unlocked smoothly via continuous
      `substance_confidence`, capped at `2.0` for corporate PR or routine surveys, and guarded
@@ -47,8 +49,8 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
    - Computes robust cohort median + MAD z-scores across the FULL deduplicated 72h pool
      before removing surfaced/rejected items (`PREVIRAL_MIN_QUANT_SCORE=48.0`,
      `PREVIRAL_COHORT_Z_MIN=1.0`, cap `68.0`).
-   - Never backfills from already-surfaced cooldown items; enforces topic-level cooldown
-     dedup and `previral_evaluations` rejection memory.
+   - Never backfills from already-surfaced cooldown items; enforces calibrated topic-level
+     cooldown dedup and `previral_evaluations` rejection memory.
 
 4. LLM-Led Stage 2 Qualification + Silence-by-Default:
    - Stage 1 quant acts as a fast objective shortlist/outlier filter (top 12); Stage 2 LLM
@@ -513,6 +515,13 @@ MIN_SEMANTIC_MARGIN_SCALE = 0.10
 MAX_SEMANTIC_MARGIN_SCALE = 0.22
 MAX_ARCHIVE_NOVELTY_ITEMS = 3000
 DEFAULT_DENSE_CONVERGENCE_THRESHOLD = 0.78
+DEFAULT_DENSE_DEDUP_THRESHOLD = 0.86
+DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD = 0.84
+DEFAULT_DENSE_NOVELTY_LOW = 0.55
+DEFAULT_DENSE_NOVELTY_HIGH = 0.92
+DEFAULT_DENSE_EXT_SAT_SOFT = 0.80
+DEFAULT_DENSE_EXT_SAT_HARD = 0.84
+TRACK2B_BATCH_CALIBRATION_MIN_ITEMS = 15
 DEFAULT_LLM_BLEND_WEIGHT = 0.60  # Legacy direct-call fallback; `run_pipeline()` and `.env.example` default to 0.85
 
 # Empirically calibrated Track 2B upstream conviction curve (0-14 pts) anchored on the live
@@ -523,6 +532,20 @@ _RELEVANCE_CONVICTION_ANCHORS: tuple[tuple[float, float], ...] = (
     (9.0, 9.5),
     (10.0, 14.0),
 )
+
+
+@dataclass(frozen=True)
+class _Track2BDenseThresholds:
+    """Unified dense cosine thresholds for Track 2B calibrated against Track 2A & batch MAD."""
+
+    convergence: float
+    dedup: float
+    topic_cooldown: float
+    novelty_low: float
+    novelty_high: float
+    ext_sat_soft: float
+    ext_sat_hard: float
+    source: str = "default"
 
 
 @dataclass
@@ -749,6 +772,123 @@ def _select_balanced_archive_items(
     return selected
 
 
+def _resolve_track2b_dense_thresholds(
+    base_conv_threshold: float,
+    state_store: StateStore | None,
+    model_id: str,
+    dimensions: int,
+    fresh_vs_fresh: np.ndarray | None = None,
+) -> _Track2BDenseThresholds:
+    """Resolve all Track 2B dense similarity cut-offs from Track 2A's persisted calibration
+    and (when `n_fresh >= 15`) the empirical off-diagonal `fresh_vs_fresh` background.
+
+    Reuses Track 2A's `_calibration_from_stats` and `_estimate_dense_background` so every
+    Track 2B dense gate — convergence, fresh-cluster dedup, topic cooldown, archive novelty,
+    and external saturation — scales consistently with the active embedding model (e.g.
+    `qwen/qwen3-embedding-8b`) and preserves strict ordering:
+        `novelty_low < convergence < topic_cooldown <= dedup <= novelty_high`.
+    """
+    from src.matcher import _calibration_from_stats, _estimate_dense_background
+
+    conv_floor = max(0.50, min(0.90, float(base_conv_threshold)))
+
+    cal_2a = None
+    if state_store is not None and model_id and dimensions > 0:
+        persisted = state_store.get_similarity_calibration(model_id, dimensions)
+        if persisted is not None:
+            cal_2a = _calibration_from_stats(
+                bg_median=persisted["bg_median"],
+                bg_sigma=persisted["bg_sigma"],
+                source="persisted_2a",
+                sample_count=persisted["sample_count"],
+            )
+
+    cal_ff = None
+    if (
+        fresh_vs_fresh is not None
+        and fresh_vs_fresh.ndim == 2
+        and fresh_vs_fresh.shape[0] >= TRACK2B_BATCH_CALIBRATION_MIN_ITEMS
+        and fresh_vs_fresh.shape[0] == fresh_vs_fresh.shape[1]
+    ):
+        n_f = int(fresh_vs_fresh.shape[0])
+        tri_i, tri_j = np.triu_indices(n_f, k=1)
+        off_diag = fresh_vs_fresh[tri_i, tri_j]
+        if off_diag.size > 0:
+            obs_med, obs_sig, n_pairs = _estimate_dense_background(off_diag)
+            cal_ff = _calibration_from_stats(
+                bg_median=obs_med,
+                bg_sigma=obs_sig,
+                source="batch_fresh_mad",
+                sample_count=n_pairs,
+            )
+
+    # DB-vs-DB gates (convergence, dedup, topic cooldown, archive novelty) adopt the stricter
+    # of Track 2A's persisted calibration and the live fresh_vs_fresh off-diagonal distribution
+    # so higher within-domain background similarity cannot trigger false convergence or over-dedup.
+    cal_db = cal_2a
+    if cal_ff is not None and (cal_db is None or cal_ff.drift_guard > cal_db.drift_guard):
+        cal_db = cal_ff
+
+    if cal_db is not None:
+        convergence = min(0.90, max(conv_floor, cal_db.drift_guard))
+        dedup = min(
+            0.94,
+            max(
+                DEFAULT_DENSE_DEDUP_THRESHOLD,
+                convergence + 0.06,
+                cal_db.drift_guard + cal_db.bg_sigma,
+            ),
+        )
+        topic_cooldown = min(
+            0.93,
+            max(
+                DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD,
+                convergence + 0.04,
+                cal_db.drift_guard + 0.75 * cal_db.bg_sigma,
+            ),
+        )
+        novelty_high = min(0.96, max(DEFAULT_DENSE_NOVELTY_HIGH, dedup + 0.06))
+        novelty_low = min(novelty_high - 0.10, max(0.45, cal_db.entry_threshold))
+        source = cal_db.source
+    else:
+        convergence = conv_floor
+        dedup = min(0.94, max(DEFAULT_DENSE_DEDUP_THRESHOLD, convergence + 0.06))
+        topic_cooldown = min(0.93, max(DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD, convergence + 0.04))
+        novelty_high = min(0.96, max(DEFAULT_DENSE_NOVELTY_HIGH, dedup + 0.06))
+        novelty_low = min(novelty_high - 0.10, DEFAULT_DENSE_NOVELTY_LOW)
+        source = "default"
+
+    # External saturation compares DB items against external Output 1 centroids — the exact same
+    # cross-distribution calibrated by Track 2A (`cal_2a`).
+    if cal_2a is not None:
+        ext_sat_soft = min(
+            0.92,
+            max(DEFAULT_DENSE_EXT_SAT_SOFT, cal_2a.drift_guard + 0.5 * cal_2a.bg_sigma),
+        )
+        ext_sat_hard = min(
+            0.95,
+            max(
+                DEFAULT_DENSE_EXT_SAT_HARD,
+                ext_sat_soft + 0.04,
+                cal_2a.drift_guard + cal_2a.bg_sigma,
+            ),
+        )
+    else:
+        ext_sat_soft = DEFAULT_DENSE_EXT_SAT_SOFT
+        ext_sat_hard = DEFAULT_DENSE_EXT_SAT_HARD
+
+    return _Track2BDenseThresholds(
+        convergence=round(convergence, 4),
+        dedup=round(dedup, 4),
+        topic_cooldown=round(topic_cooldown, 4),
+        novelty_low=round(novelty_low, 4),
+        novelty_high=round(novelty_high, 4),
+        ext_sat_soft=round(ext_sat_soft, 4),
+        ext_sat_hard=round(ext_sat_hard, 4),
+        source=source,
+    )
+
+
 def _resolve_dense_convergence_threshold(
     base_threshold: float,
     state_store: StateStore | None,
@@ -757,18 +897,15 @@ def _resolve_dense_convergence_threshold(
 ) -> float:
     """Resolve Track 2B dense convergence threshold (default 0.78, aligned with Track 2C).
 
-    Automatically adapts upward toward `mu + 3 * sigma` (capped at 0.90) whenever Track 2A's
-    persisted `similarity_calibration` indicates a more anisotropic embedding model.
+    Delegates to `_resolve_track2b_dense_thresholds()` so convergence stays synchronized
+    with Track 2A's persisted `similarity_calibration`.
     """
-    floor = max(0.50, min(0.92, float(base_threshold)))
-    if state_store is not None and model_id and dimensions > 0:
-        persisted = state_store.get_similarity_calibration(model_id, dimensions)
-        if persisted is not None:
-            mu = float(persisted["bg_median"])
-            sigma = max(0.03, float(persisted["bg_sigma"]))
-            cal_thresh = min(0.90, mu + 3.0 * sigma)
-            return round(max(floor, cal_thresh), 4)
-    return round(floor, 4)
+    return _resolve_track2b_dense_thresholds(
+        base_conv_threshold=base_threshold,
+        state_store=state_store,
+        model_id=model_id,
+        dimensions=dimensions,
+    ).convergence
 
 
 def _build_primary_evidence_text(item: BotDBItem) -> str:
@@ -994,6 +1131,7 @@ def _score_candidate(
     proto_scores: tuple[float, float, float, float] | None = None,
     margin_scale: float = DEFAULT_SEMANTIC_MARGIN_SCALE,
     dense_conv_thresh: float = DEFAULT_DENSE_CONVERGENCE_THRESHOLD,
+    dense_thresholds: _Track2BDenseThresholds | None = None,
 ) -> None:
     item = cand.item
     # Score strictly on primary factual fields (title, specific_tech, bottleneck_addressed,
@@ -1002,8 +1140,18 @@ def _score_candidate(
     low = text.lower()
     drivers: list[str] = []
 
+    dt = dense_thresholds or _Track2BDenseThresholds(
+        convergence=float(dense_conv_thresh),
+        dedup=DEFAULT_DENSE_DEDUP_THRESHOLD,
+        topic_cooldown=DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD,
+        novelty_low=DEFAULT_DENSE_NOVELTY_LOW,
+        novelty_high=DEFAULT_DENSE_NOVELTY_HIGH,
+        ext_sat_soft=DEFAULT_DENSE_EXT_SAT_SOFT,
+        ext_sat_hard=DEFAULT_DENSE_EXT_SAT_HARD,
+    )
+
     # Precompute independent multi-source / cross-bot convergence so survey gating stays consistent
-    conv_thresh = float(dense_conv_thresh) if is_dense else 0.30
+    conv_thresh = dt.convergence if is_dense else 0.30
     distinct_sources = {item.source.lower() or item.bot_name}
     distinct_bots = {item.bot_name}
     for j, other in enumerate(all_fresh):
@@ -1113,7 +1261,8 @@ def _score_candidate(
     if fresh_vs_arch is not None and fresh_vs_arch.shape[1] > 0:
         max_arch_sim = float(np.max(fresh_vs_arch[idx]))
         if is_dense:
-            novelty = max(0.0, min(1.0, (0.90 - max_arch_sim) / 0.45))
+            span = max(0.10, dt.novelty_high - dt.novelty_low)
+            novelty = max(0.0, min(1.0, (dt.novelty_high - max_arch_sim) / span))
         else:
             novelty = max(0.0, min(1.0, 1.0 - max_arch_sim * 1.4))
     else:
@@ -1183,10 +1332,10 @@ def _score_candidate(
         cand.adjacent_trend_sim = round(best_ext_sim, 3)
 
         if is_dense:
-            if best_ext_sim >= 0.84 and best_trend.trend_score >= 45.0:
+            if best_ext_sim >= dt.ext_sat_hard and best_trend.trend_score >= 45.0:
                 cand.is_externally_saturated = True
                 wave_pts = -18.0
-            elif best_ext_sim >= 0.80:
+            elif best_ext_sim >= dt.ext_sat_soft:
                 wave_pts = -4.0
         else:
             if best_ext_sim >= 0.62 and best_trend.trend_score >= 45.0:
@@ -1261,9 +1410,10 @@ def _deduplicate_fresh_clusters(
     fresh_vs_fresh: np.ndarray,
     orig_indices: dict[str, int],
     is_dense: bool,
+    dense_dup_thresh: float = DEFAULT_DENSE_DEDUP_THRESHOLD,
 ) -> list[_FreshCandidate]:
     """Keep only the highest-scoring representative from each near-duplicate fresh topic cluster."""
-    dup_thresh = 0.78 if is_dense else 0.45
+    dup_thresh = float(dense_dup_thresh) if is_dense else 0.45
     kept: list[_FreshCandidate] = []
     kept_indices: list[int] = []
 
@@ -1538,16 +1688,29 @@ def select_previral_standalone_picks(
         embedding_engine=embedding_engine,
     )
 
-    eff_dense_conv_thresh = (
-        _resolve_dense_convergence_threshold(
-            base_threshold=base_dense_conv,
+    dense_thresholds: _Track2BDenseThresholds | None = None
+    if is_dense:
+        dense_thresholds = _resolve_track2b_dense_thresholds(
+            base_conv_threshold=base_dense_conv,
             state_store=state_store,
             model_id=dense_backend,
             dimensions=dense_dims,
+            fresh_vs_fresh=fresh_vs_fresh,
         )
-        if is_dense
-        else DEFAULT_DENSE_CONVERGENCE_THRESHOLD
-    )
+        log.info(
+            "Track 2B dense thresholds [%s @ %dd | %s]: conv=%.3f dedup=%.3f "
+            "topic_cd=%.3f novelty=[%.3f, %.3f] ext_sat=(%.3f/%.3f).",
+            dense_backend,
+            dense_dims,
+            dense_thresholds.source,
+            dense_thresholds.convergence,
+            dense_thresholds.dedup,
+            dense_thresholds.topic_cooldown,
+            dense_thresholds.novelty_low,
+            dense_thresholds.novelty_high,
+            dense_thresholds.ext_sat_soft,
+            dense_thresholds.ext_sat_hard,
+        )
 
     # Dense contrastive semantic quality projection (breakthrough vs. PR fluff / routine surveys)
     proto_score_rows = _compute_semantic_quality_scores(
@@ -1569,12 +1732,16 @@ def select_previral_standalone_picks(
             is_dense=is_dense,
             proto_scores=proto_score_rows[idx] if proto_score_rows is not None else None,
             margin_scale=margin_scale,
-            dense_conv_thresh=eff_dense_conv_thresh,
+            dense_thresholds=dense_thresholds,
         )
 
     # Topic-level cooldown suppression against recently surfaced picks (unless convergence grew)
     if fresh_vs_surf is not None and fresh_vs_surf.shape[1] > 0:
-        topic_cd_thresh = 0.78 if is_dense else 0.48
+        topic_cd_thresh = (
+            dense_thresholds.topic_cooldown
+            if (is_dense and dense_thresholds is not None)
+            else (DEFAULT_DENSE_TOPIC_COOLDOWN_THRESHOLD if is_dense else 0.48)
+        )
         for idx, cand in enumerate(fresh_candidates):
             if cand.in_cooldown:
                 continue
@@ -1590,6 +1757,11 @@ def select_previral_standalone_picks(
         fresh_vs_fresh=fresh_vs_fresh,
         orig_indices=orig_indices,
         is_dense=is_dense,
+        dense_dup_thresh=(
+            dense_thresholds.dedup
+            if dense_thresholds is not None
+            else DEFAULT_DENSE_DEDUP_THRESHOLD
+        ),
     )
 
     # Fixed-reference 72h statistical outlier floor (computed BEFORE removing cooldown/rejected items)
