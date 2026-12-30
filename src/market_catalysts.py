@@ -21,7 +21,8 @@ Zero extra pip dependencies (pure `requests` + stdlib + `numpy`) and strictly ex
      XXE guards.
 2. Polymarket Tech/AI Odds-Shock Detector (`collect_polymarket_shocks` in `src/polymarket_and_catalyst.py`).
 3. Entity-Catalyst Reverse Retrieval (`retrieve_catalyst_db_context` in `src/polymarket_and_catalyst.py`),
-   including SQLite `StateStore` LLM rejection caching (`rej:{dedup_key}`).
+   including SQLite `StateStore` LLM rejection caching (`rej:{dedup_key}`) and fail-closed
+   retry-then-Telegram-report LLM verification.
 """
 
 from __future__ import annotations
@@ -86,7 +87,9 @@ from src.market_taxonomy import (
     _TECH_DEEPTECH_TEXT_RE,
     _derive_dynamic_company_aliases,
     _format_market_cap,
+    _is_amd_company_mention,
     _is_candidate_equity_symbol,
+    _is_nvidia_rubin_mention,
     _is_tech_or_deeptech_equity,
     _make_catalyst_id,
     _median,
@@ -115,6 +118,7 @@ from src.polymarket_and_catalyst import (
     _parse_yes_probability,
     _unpack_gamma_event_markets,
     _verify_catalyst_context_with_llm,
+    _verify_catalyst_context_with_status,
     collect_polymarket_shocks,
     retrieve_catalyst_db_context,
 )

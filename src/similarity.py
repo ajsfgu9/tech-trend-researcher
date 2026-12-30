@@ -13,6 +13,7 @@ import os
 import re
 import time
 from collections import Counter
+from functools import lru_cache
 
 import numpy as np
 import requests
@@ -43,35 +44,98 @@ STOPWORDS = frozenset(
 
 TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9\-\.\+/]{1,}")
 
+# Explicit safe singularization for 4-char technical plurals (avoids corrupting
+# acronyms/terms such as `saas`, `blas`, `gbps`, `tbps`, `tops`, `mips`, `news`).
+_SHORT_TECH_PLURALS: dict[str, str] = {
+    "gpus": "gpu",
+    "cpus": "cpu",
+    "tpus": "tpu",
+    "npus": "npu",
+    "xpus": "xpu",
+    "llms": "llm",
+    "socs": "soc",
+    "fabs": "fab",
+    "labs": "lab",
+    "dies": "die",
+    "bits": "bit",
+}
+
+# Ordinary English & generic modifier stems that must never link two distinct hyphenated compounds
+# (e.g., `state-of-the-art` vs `state-space`, `error-prone` vs `error-corrected`, `type-c` vs `type-n`,
+# `self-driving` vs `self-attention`), while keeping real technical compound stems such as `cowos`,
+# `hbm4`, `solid`, `chiplet`, `wafer`, `liquid`, `blackwell` eligible to match across variants.
+_GENERIC_COMPOUND_STEMS = frozenset(
+    {
+        "self", "high", "low", "open", "real", "dual", "full", "half", "zero", "auto",
+        "multi", "meta", "anti", "post", "semi", "micro", "macro", "nano", "ultra",
+        "super", "cross", "inter", "intra", "over", "under", "data", "time", "long",
+        "short", "fast", "deep", "wide", "fine", "well", "line", "base", "core", "edge",
+        "next", "back", "side", "free", "soft", "hard", "mini", "mega", "single", "double",
+        "triple", "large", "small", "first", "second", "third", "best", "scale", "level",
+        "grade", "class", "stage", "phase", "layer", "based", "driven", "aware", "state",
+        "error", "type", "model", "part", "plan", "group", "series", "power", "energy",
+        "speed", "rate", "cost", "size", "form", "mode", "work", "life", "world", "user",
+        "ready", "native", "centric", "oriented", "bound", "limited", "resistant",
+        "tolerant", "capable", "enabled", "powered", "cooled", "backed", "hosted",
+        "managed", "guided", "assisted", "focused", "specific", "related", "friendly",
+        "heavy", "light", "rich", "poor", "only", "like", "style", "term", "step",
+        "band", "path", "flow", "load", "test", "code", "tool", "task", "hand", "body",
+        "face", "head", "foot", "mark", "word", "text", "name", "case", "rule", "note",
+        "list", "view", "page", "site", "link", "node", "port", "host", "grid", "mesh",
+        "ring", "tree", "graph", "block", "chain", "stack", "queue", "frame", "field",
+        "space", "plane", "point", "range", "order", "value", "count", "index", "score",
+        "rank", "ratio", "delta", "alpha", "beta", "gamma", "omega", "prone", "corrected",
+    }
+)
+
 
 def normalize_embedding_provider(name: str | None) -> str:
     return (name or "").strip().lower()
 
 
-def tokenize_technical(text: str) -> list[str]:
-    """Tokenize technical prose while preserving domain identifiers (hbm4, 2nm, cowos-l, fp4, c++)."""
+def _normalize_single_token(raw: str) -> str:
+    t = raw.strip(".-+/")
+    if len(t) < 2 or t in STOPWORDS or t.isdigit():
+        return ""
+    if t in _SHORT_TECH_PLURALS:
+        return _SHORT_TECH_PLURALS[t]
+    if len(t) > 4 and t.endswith("s") and not t.endswith(("ss", "us", "is", "os", "ics", "-s")):
+        t = t[:-1]
+    return t
+
+
+def tokenize_technical(text: str, split_hyphens: bool = True) -> list[str]:
+    """Tokenize technical prose while preserving domain identifiers (hbm4, 2nm, cowos-l, fp4, c++)
+    and emitting hyphenated sub-components so `CoWoS-L` matches `CoWoS` and `KV-cache` matches `KV cache`.
+
+    TF-IDF vectors use `split_hyphens=False`: counting a compound and its parts would weigh
+    hyphenated terms two or three times and move every cosine away from its calibrated cut-off.
+    """
     raw_tokens = TOKEN_RE.findall((text or "").lower())
     cleaned: list[str] = []
     for tok in raw_tokens:
-        t = tok.strip(".-+/")
-        if len(t) < 2 or t in STOPWORDS or t.isdigit():
+        t = _normalize_single_token(tok)
+        if not t:
             continue
-        if len(t) > 4 and t.endswith("s") and not t.endswith(("ss", "us", "is", "os", "ics")):
-            t = t[:-1]
         cleaned.append(t)
+        if split_hyphens and "-" in t:
+            for part in t.split("-"):
+                sub = _normalize_single_token(part)
+                if sub and sub != t:
+                    cleaned.append(sub)
     return cleaned
 
 
 def compute_tfidf_sparse(
     texts: list[str],
-) -> tuple[list[dict[str, float]], dict[str, float], list[set[str]]]:
+) -> tuple[list[dict[str, float]], dict[str, float], list[frozenset[str]]]:
     """Build L2-normalized sparse corpus TF-IDF vectors (`dict[token, weight]`) and IDF dict.
 
     Avoids allocating a dense `(n_docs, vocab_size)` float32 NumPy array, which can exceed
     250-350 MB on multi-thousand-item DB corpora and trigger OOM kills on 1 GB droplets.
     """
-    docs_tokens = [tokenize_technical(t) for t in texts]
-    token_sets = [set(toks) for toks in docs_tokens]
+    docs_tokens = [tokenize_technical(t, split_hyphens=False) for t in texts]
+    token_sets = [frozenset(toks) for toks in docs_tokens]
     n_docs = len(docs_tokens)
     if n_docs == 0:
         return [], {}, []
@@ -138,10 +202,10 @@ def sparse_cosine_similarity_matrix(
     return sim
 
 
-def compute_tfidf_matrix(texts: list[str]) -> tuple[np.ndarray, dict[str, float], list[set[str]]]:
+def compute_tfidf_matrix(texts: list[str]) -> tuple[np.ndarray, dict[str, float], list[frozenset[str]]]:
     """Build real L2-normalized dense corpus TF-IDF vectors and IDF dictionary."""
-    docs_tokens = [tokenize_technical(t) for t in texts]
-    token_sets = [set(toks) for toks in docs_tokens]
+    docs_tokens = [tokenize_technical(t, split_hyphens=False) for t in texts]
+    token_sets = [frozenset(toks) for toks in docs_tokens]
     n_docs = len(docs_tokens)
     if n_docs == 0:
         return np.zeros((0, 0), dtype=np.float32), {}, []
@@ -173,9 +237,57 @@ def compute_tfidf_matrix(texts: list[str]) -> tuple[np.ndarray, dict[str, float]
     return mat, idf, token_sets
 
 
+@lru_cache(maxsize=8192)
+def _with_parts(tokens: frozenset[str]) -> frozenset[str]:
+    parts = {_normalize_single_token(p) for t in tokens if "-" in t for p in t.split("-")}
+    return tokens | (parts - {""})
+
+
+@lru_cache(maxsize=8192)
+def _specific_compound_stems(tokens: frozenset[str]) -> frozenset[str]:
+    """Specific technical stems from hyphenated compounds (`cowos`, `hbm4`, `solid`, `chiplet`).
+
+    Skips ordinary English modifiers (`state`, `error`, `type`, `self`, etc.) and 2-part
+    `<name>-<version>` tokens (`llama-2`, `llama-4`, `gpt-2`, `gpt-6`) so distinct major
+    generations do not cross-link on their base name alone.
+    """
+    stems: set[str] = set()
+    for tok in tokens:
+        if "-" not in tok:
+            continue
+        raw_parts = tok.split("-")
+        # Avoid linking distinct numbered major versions like `llama-2` and `llama-4`.
+        if len(raw_parts) == 2 and raw_parts[1].replace(".", "").isdigit():
+            continue
+        for part in raw_parts:
+            sub = _normalize_single_token(part)
+            if len(sub) >= 4 and sub not in _GENERIC_COMPOUND_STEMS:
+                stems.add(sub)
+    return frozenset(stems)
+
+
+def find_shared_terms(tokens_a: set[str] | frozenset[str], tokens_b: set[str] | frozenset[str]) -> set[str]:
+    """Terms both texts use.
+
+    - Whole words match whole words and compound parts (`CoWoS-L` ~ `CoWoS`).
+    - Two distinct compounds match on a shared specific technical stem (`CoWoS-L` ~ `CoWoS-S` via
+      `cowos`, `HBM4-based` ~ `HBM4-class` via `hbm4`, `solid-state` ~ `all-solid-state` via `solid`),
+      but never on ordinary words (`state-of-the-art` vs `state-space`, `error-prone` vs `error-corrected`)
+      or distinct versioned releases (`GPT-2` vs `GPT-6`, `Llama-2` vs `Llama-4`).
+    - An identical compound present in both texts counts once (never double-counted with its stem).
+    """
+    fa = frozenset(tokens_a)
+    fb = frozenset(tokens_b)
+    shared = (fa & _with_parts(fb)) | (_with_parts(fa) & fb)
+    stems = _specific_compound_stems(fa) & _specific_compound_stems(fb)
+    if stems:
+        stems -= {part for tok in shared if "-" in tok for part in tok.split("-")}
+    return set(shared | stems)
+
+
 def weighted_lexical_overlap(
-    tokens_a: set[str],
-    tokens_b: set[str],
+    tokens_a: set[str] | frozenset[str],
+    tokens_b: set[str] | frozenset[str],
     idf: dict[str, float],
 ) -> tuple[float, list[str]]:
     """Compute IDF-weighted overlap coefficient (shared / min(A, B)) and top shared terms.
@@ -186,7 +298,7 @@ def weighted_lexical_overlap(
     """
     if not tokens_a or not tokens_b:
         return 0.0, []
-    shared = tokens_a & tokens_b
+    shared = find_shared_terms(tokens_a, tokens_b)
     if not shared:
         return 0.0, []
     w_a = sum(idf.get(t, 1.0) for t in tokens_a)
@@ -419,16 +531,34 @@ class EmbeddingEngine:
             )
             return None
 
+    def _cache_input(self, text: str) -> str:
+        return (text or "")[:4000].strip() or "N/A"
+
+    def _cache_keys(self, texts: list[str]) -> list[str]:
+        return [
+            StateStore.make_embedding_cache_key(self.openrouter_model, self.dimensions, self._cache_input(t))
+            for t in texts
+        ]
+
+    def stored_vectors(self, texts: list[str]) -> list[np.ndarray | None]:
+        """Vectors that earlier runs saved, `None` where there is none. Never calls the API."""
+        if self.state_store is None or not self._enable_flag:
+            return [None] * len(texts)
+        keys = self._cache_keys(texts)
+        out: list[np.ndarray | None] = []
+        for start in range(0, len(keys), 500):  # small chunks: parsed JSON floats take 8x the memory of float32
+            chunk = keys[start : start + 500]
+            cached = self.state_store.get_cached_embeddings(chunk)
+            out.extend(np.asarray(cached[k], dtype=np.float32) if k in cached else None for k in chunk)
+        return out
+
     def _embed_with_openrouter(
         self,
         texts: list[str],
     ) -> tuple[np.ndarray | None, str]:
         model_id = self.openrouter_model
-        normalized_texts = [((t or "")[:4000].strip() or "N/A") for t in texts]
-        keys = [
-            StateStore.make_embedding_cache_key(model_id, self.dimensions, t)
-            for t in normalized_texts
-        ]
+        normalized_texts = [self._cache_input(t) for t in texts]
+        keys = self._cache_keys(texts)
         cached = self.state_store.get_cached_embeddings(keys) if self.state_store else {}
 
         # Deduplicate missing keys within the same call so repeated texts are fetched only once

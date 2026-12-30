@@ -21,8 +21,11 @@ from src.security_utils import (
     atomic_write_text,
     check_dotenv_permissions,
     is_safe_http_url,
+    is_valid_cashtag,
+    parse_optional_bool,
     parse_strict_bool,
     redact_secrets,
+    strip_html,
     validate_gemini_model_id,
     validate_subreddit_name,
 )
@@ -209,6 +212,13 @@ def test_llm_client_validates_gemini_model_id_strict_bool_and_cashtags() -> None
     assert parse_strict_bool("true") is True
     assert parse_strict_bool(True) is True
 
+    assert [parse_optional_bool(v) for v in (True, "yes", 1)] == [True, True, True]
+    assert [parse_optional_bool(v) for v in (False, "No", "0", 0)] == [False, False, False, False]
+    assert [parse_optional_bool(v) for v in (None, "", "unsure", [], {})] == [None] * 5
+
+    assert is_valid_cashtag("$NVDA") is True
+    assert is_valid_cashtag("https://evil.example/phish") is False
+
     class StringFalseAndBadTagsSession:
         def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
             user_txt = json["messages"][1]["content"]
@@ -280,7 +290,7 @@ def test_llm_client_validates_gemini_model_id_strict_bool_and_cashtags() -> None
 
     picks = client.score_previral_db_items([db_item], max_picks=1)
     assert len(picks) == 1
-    assert picks[0]["target_cashtags"] == ["$NVDA", "$TSM"]
+    assert "target_cashtags" not in picks[0]
     assert "\n" not in picks[0]["virality_drivers"][0]
 
 
@@ -402,3 +412,14 @@ def test_gitignore_and_dockerignore_protect_secrets_and_state() -> None:
         assert pattern in gitignore
     for pattern in (".env", ".git", "data/", "*.db"):
         assert pattern in dockerignore
+
+
+def test_strip_html_removes_markup_but_keeps_comparisons() -> None:
+    assert strip_html('<p>Yield up <b>35%</b><br/><img src="a.jpg" width="100%"></p>').split() == ["Yield", "up", "35%"]
+    assert strip_html("<!-- ad 50% -->Flat &lt;20 um &amp; stable").strip() == "Flat <20 um & stable"
+    for prose in ("error <0.1% at >99% yield", "latency <5 ms, throughput > 40 GB/s", "for T <Tc and H> Hc2"):
+        assert strip_html(prose) == prose
+    assert strip_html(None) == ""
+    # Hostile feed text must not trigger quadratic backtracking (would take hours at this size).
+    hostile = "<a " + "=" * 500_000 + "<!--" * 100_000 + "<a x=" + " " * 500_000
+    assert strip_html(hostile) == hostile

@@ -12,12 +12,13 @@ Architectural guarantees:
 - Enforces strict fail-closed freshness (`resolve_item_freshness_utc`) and excludes automated
   GitHub CI/nightly/RC tags (sharing `_AUTO_RELEASE_TAG_RE` from `external_collectors`).
 - Collapses exact artifact variants (`/abs/` vs `/pdf/`, `http`/`www`, `/index.html`),
-  LaTeX-formatted duplicate titles (`$\mathsf{AC}^0$` vs `AC^0`, `$\mathbb{Z}_q$`),
+  LaTeX-formatted duplicate titles (`$\\mathsf{AC}^0$` vs `AC^0`, `$\\mathbb{Z}_q$`),
   high-overlap title mirrors, and dual preprint archive uploads (`arxiv` + `eprint.iacr.org`
   / `openreview.net` / `ssrn.com`) BEFORE counting independent publishers, so one paper
   uploaded to two archives NEVER triggers a false 2-source convergence alert.
-- Uses `StateStore` cooldown persistence so recurring daemon cycles do not re-alert unchanged
-  convergence clusters unless additional independent publishers join.
+- Uses `StateStore` cooldown persistence tracked across ALL cluster member artifact keys so
+  recurring daemon cycles do not re-alert unchanged convergence clusters even when the same
+  publisher posts a higher-relevance follow-up that changes the lead story.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from urllib.parse import unquote, urlsplit
 
 import numpy as np
 
+from src.db_bridge import DB_FUTURE_TIMESTAMP_SKEW_HOURS
 from src.external_collectors import _AUTO_RELEASE_TAG_RE, canonicalize_url
 from src.models import BotDBItem, ExternalTrendCluster, SpecialistConvergenceCluster
 from src.similarity import (
@@ -153,6 +155,16 @@ def detect_specialist_convergence(
         if (state_store is not None and cooldown_hours > 0)
         else {}
     )
+    prior_by_member_key: dict[str, tuple[str, int]] = {}
+    for p_ckey, p_rec in prior_clusters.items():
+        p_pubs = int(p_rec.get("independent_publishers") or 0)
+        all_keys = [p_ckey] + list(p_rec.get("member_keys") or [])
+        for mk in all_keys:
+            if not mk:
+                continue
+            prev = prior_by_member_key.get(mk)
+            if prev is None or p_pubs > prev[1]:
+                prior_by_member_key[mk] = (p_ckey, p_pubs)
 
     # 1. Strict fail-closed freshness filter + cross-bot artifact deduplication (preserving all contributing bots)
     fresh_by_artifact: dict[str, tuple[BotDBItem, float]] = {}
@@ -169,6 +181,7 @@ def detect_specialist_convergence(
             source_type=item.source_type,
             now_utc=now,
             lookback_hours=lookback_hours,
+            max_future_skew_hours=DB_FUTURE_TIMESTAMP_SKEW_HOURS,
         )
         if not is_fresh or age_h is None:
             continue
@@ -259,7 +272,7 @@ def detect_specialist_convergence(
     near_dup_thresh = 0.93 if is_dense else 0.84
     preprint_mirror_thresh = 0.82 if is_dense else 0.60
 
-    clusters: list[tuple[str, SpecialistConvergenceCluster]] = []
+    clusters: list[tuple[str, list[str], SpecialistConvergenceCluster]] = []
     for members in cluster_indices:
         if len(members) < min_independent_publishers:
             continue
@@ -352,11 +365,29 @@ def detect_specialist_convergence(
                     already_in_ext = True
                     matched_ext_label = ext_list[best_e].label[:90]
 
-        # Stable cluster cooldown key anchored on lead artifact key
-        cluster_key = akeys[independent_members[0]]
-        prior_rec = prior_clusters.get(cluster_key)
-        if prior_rec is not None and n_indep_pubs <= int(prior_rec.get("independent_publishers") or 0):
-            continue
+        # Stable cluster cooldown check across ALL cluster member artifact keys so a stronger
+        # follow-up from an already-counted publisher never rotates the lead key and re-alerts.
+        member_keys = list(dict.fromkeys(akeys[idx] for idx in ordered_m if akeys[idx]))
+        matched_prior_key: str | None = None
+        max_prior_pubs = 0
+        for mk in member_keys:
+            hit = prior_by_member_key.get(mk)
+            if hit is not None:
+                if hit[1] >= max_prior_pubs:
+                    max_prior_pubs = hit[1]
+                    matched_prior_key = hit[0]
+        prior_rec = prior_clusters.get(matched_prior_key or "", {})
+        known_pubs = set(prior_rec.get("publishers") or [])
+        if matched_prior_key is not None:
+            # Alerts stored before publisher names were kept can only be compared by count.
+            has_news = bool(set(publishers) - known_pubs) if known_pubs else n_indep_pubs > max_prior_pubs
+            if not has_news:
+                if state_store is not None:
+                    state_store.extend_convergence_members(
+                        matched_prior_key, [*(prior_rec.get("member_keys") or []), *member_keys]
+                    )
+                continue
+        cluster_key = matched_prior_key or akeys[independent_members[0]]
 
         # Transparent 0-100 Specialist Convergence Score
         pub_pts = min(38.0, 22.0 + 8.0 * (n_indep_pubs - 2))
@@ -380,6 +411,7 @@ def detect_specialist_convergence(
         clusters.append(
             (
                 cluster_key,
+                member_keys,
                 SpecialistConvergenceCluster(
                     cluster_id=f"conv_{cid}",
                     label=lead.title[:120],
@@ -415,11 +447,11 @@ def detect_specialist_convergence(
         )
 
     clusters.sort(
-        key=lambda pair: (
-            not pair[1].already_in_output1,
-            pair[1].convergence_score,
-            pair[1].independent_publishers,
-            pair[1].max_relevance_score,
+        key=lambda triple: (
+            not triple[2].already_in_output1,
+            triple[2].convergence_score,
+            triple[2].independent_publishers,
+            triple[2].max_relevance_score,
         ),
         reverse=True,
     )
@@ -429,12 +461,14 @@ def detect_specialist_convergence(
             [
                 {
                     "cluster_key": ckey,
+                    "member_keys": mkeys,
                     "label": cl.label,
                     "independent_publishers": cl.independent_publishers,
+                    "publishers": [*cl.publishers, *(prior_clusters.get(ckey, {}).get("publishers") or [])],
                     "already_in_output1": cl.already_in_output1,
                 }
-                for ckey, cl in selected
+                for ckey, mkeys, cl in selected
             ],
             surfaced_at_utc=now.isoformat(),
         )
-    return [cl.to_dict() for _, cl in selected]
+    return [cl.to_dict() for _, _, cl in selected]

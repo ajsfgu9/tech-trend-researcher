@@ -25,6 +25,7 @@ PLACEHOLDER_TIMESTAMPS = frozenset(
 )
 
 MAX_TIMESTAMP_STR_LEN = 128
+FUTURE_TIMESTAMP_SKEW_HOURS = 2.0
 
 _TZ_OFFSETS_MINUTES: dict[str, int] = {
     "UTC": 0,
@@ -260,6 +261,7 @@ def resolve_item_freshness_utc(
     source_type: str = "",
     now_utc: datetime | None = None,
     lookback_hours: int = 72,
+    max_future_skew_hours: float = FUTURE_TIMESTAMP_SKEW_HOURS,
 ) -> tuple[bool, datetime | None, float | None, str]:
     """Strict fail-closed freshness check for Track 2B (default 72h window).
 
@@ -267,6 +269,10 @@ def resolve_item_freshness_utc(
     - Parses RFC 2822, ISO-8601, scraped web dates, and Unix epochs.
     - Rejects items whose `published_at` is older than `lookback_hours` EVEN IF
       `created_at` is recent (prevents backfilled/newly-scraped old articles).
+    - Rejects future-dated timestamps beyond `max_future_skew_hours` (default 2h)
+      so conference announcements or misdated pages (e.g. "March 2027") never
+      clamp to `0.0h` old and pass the freshness gate indefinitely.
+    - Ages an accepted future stamp (a local time zone read as UTC) from the time the bot stored the item.
     - Fails CLOSED when `published_at` is non-empty and unparseable, or when both
       `published_at` and `created_at` are missing/unparseable.
     - Rejects old scraped web pages or re-dated feed items when the URL itself encodes
@@ -274,6 +280,7 @@ def resolve_item_freshness_utc(
     """
     now = now_utc or datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=max(1, int(lookback_hours)))
+    future_cutoff = now + timedelta(hours=max(0.0, float(max_future_skew_hours)))
 
     pub_placeholder = is_placeholder_timestamp(published_at)
     pub_dt = None if pub_placeholder else parse_timestamp_utc(published_at)
@@ -284,14 +291,20 @@ def resolve_item_freshness_utc(
         return False, None, None, "unparseable_published_at"
 
     if pub_dt is not None:
+        if pub_dt > future_cutoff:
+            age_h = (now - pub_dt).total_seconds() / 3600.0
+            return False, pub_dt, round(age_h, 2), "future_published_at"
         if pub_dt < cutoff:
             age_h = (now - pub_dt).total_seconds() / 3600.0
             return False, pub_dt, round(age_h, 2), "published_older_than_window"
-        effective_dt = pub_dt
+        effective_dt = min(pub_dt, created_dt) if created_dt and pub_dt > now else pub_dt
     else:
         # published_at was blank/placeholder: allow fallback ONLY to a valid fresh created_at
         if created_dt is None:
             return False, None, None, "missing_timestamp"
+        if created_dt > future_cutoff:
+            age_h = (now - created_dt).total_seconds() / 3600.0
+            return False, created_dt, round(age_h, 2), "future_created_at"
         if created_dt < cutoff:
             age_h = (now - created_dt).total_seconds() / 3600.0
             return False, created_dt, round(age_h, 2), "created_older_than_window"

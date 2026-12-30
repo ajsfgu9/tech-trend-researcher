@@ -78,7 +78,9 @@ def _sample_db_item(idx: int = 1) -> BotDBItem:
 
 
 def test_openrouter_401_trips_circuit_breaker_after_single_call() -> None:
-    """An expired OpenRouter key (HTTP 401) must trip after 1 call instead of spamming all 24 pipeline calls."""
+    """An expired OpenRouter key (HTTP 401) must trip after 1 call, fail closed in Track 2A
+    (holding unverified candidates for Telegram reporting instead of auto-publishing), and
+    avoid spamming all 24 pipeline calls."""
     calls: list[str] = []
 
     class ExpiredOpenRouterSession:
@@ -110,7 +112,11 @@ def test_openrouter_401_trips_circuit_breaker_after_single_call() -> None:
         llm_client=client,
         max_llm_verifications=15,
     )
-    assert out2["has_viral_db_matches"] == "YES"
+    assert out2["has_viral_db_matches"] == "NO"
+    assert out2["matched_count"] == 0
+    assert out2["llm_verification_failure_count"] == len(items)
+    assert all("HTTP 401" in f["error"] for f in out2["llm_verification_failures"])
+
     picks = select_previral_standalone_picks(db_items=items, llm_client=client, max_picks=2)
     assert len(picks) >= 1
     assert picks[0]["scoring_mode"] == "deterministic"

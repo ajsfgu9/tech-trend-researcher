@@ -26,29 +26,38 @@ Discovery-first architectural guarantees (zero arbitrary caps/quotas, zero circu
   above the calibrated baseline, with short-title denominator smoothing (`+2.0` IDF prior)
   and a semantic floor (`>= max(baseline, entry - 0.5 * sigma)`) so background noise cannot
   bypass `entry` via a single shared token.
-- Match-Fit-Anchored Pairing & Rescaled Discovery Utility:
-  Each DB item pairs with its best external cluster anchored on rescaled match fit
-  `s_fit_eff` rather than letting a high-`trend_score` hub cluster hijack unrelated DB items.
-  Match Utility weights rescaled fit cleanly without double-penalizing sparse TF-IDF or
-  borderline valid dense matches:
+- Hard Dense Match-Fit Gate (`MIN_DENSE_MATCH_FIT=0.25`, bypassed for exact URL/arXiv matches):
+  Separates gating from additive utility ranking by requiring a non-trivial rescaled dense
+  fit (`s_fit_eff >= 0.25`) before Match Utility is scored, so zero-fit/near-zero-fit pairs
+  can never clear `MIN_MATCH_UTILITY=32.0` on trend momentum + bot relevance alone without
+  distorting legitimate match rankings or sparse TF-IDF fallback.
+- Exact-Artifact-First & Match-Fit-Anchored Pairing + Rescaled Discovery Utility:
+  Each DB item pairs with its true matching external cluster anchored on exact canonical
+  URL/arXiv identity and pure match fit (`0.75 * s_fit_eff + 0.25 * t_norm`, BEFORE
+  `info_gain` discounting) so a `self_echo` exact link can never be hijacked by an
+  unrelated cross-platform lookalike. Match Utility then applies `I_gain` cleanly:
       U = 100 * (0.52 * s_fit_eff + 0.26 * T_norm + 0.22 * Q_db) * I_gain
   while `I_gain` performs factual corroboration accounting:
   - `cross_source` (`1.00`): independent external validation.
   - `same_platform_related` (`0.68..0.85`): distinct story on the same origin platform.
   - `paper_mirror` (`0.45..0.75`): exact same arXiv ID mirrored onto `hf_daily_papers` only.
   - `self_echo` (`0.22..0.58`): exact same URL/title on a single-platform cluster from its own origin.
+- Time-Limited LLM Verdict Cache (`StateStore` `track2a_verdict_cache`):
+  Caches verified (`True`/`False`) verdicts keyed by `(article_key, lead_trend_url)` —
+  never `cluster_id` — with a configurable TTL (`TRACK2A_VERDICT_CACHE_HOURS`, default 6h)
+  so recurring daemon runs do not re-burn LLM budget on unchanged pairs while still
+  re-evaluating once a cluster accumulates fresh context after the TTL expires.
+- Fail-Closed LLM Verification with Retries & Direct Telegram Alerting:
+  When an LLM provider is configured, transient verification failures are retried up to
+  the configured retry limit (plus fallback provider). If verification still fails, the
+  pair is NEVER auto-published as verified and NEVER silently discarded or cached — it is
+  recorded in `llm_verification_failures` for direct reporting via Telegram and remains
+  eligible on the next cycle.
 - Full-Corpus Exact On-the-Fly MMR + Empirical-Bayes Cluster Precision Discounting:
   Evaluates 100% of candidates clearing `min_match_utility` (no 150-item truncation, no
   25% per-source quota, and no hard per-cluster rejection bans) using on-the-fly vectorized
   dot products (`cand_vecs @ cand_vecs[ci]` in dense mode; inverted postings in sparse mode —
-  avoiding any MxM similarity matrix allocation with O(M) working buffers). Deduplicates
-  cross-bot artifact variants (e.g., `/abs/` vs `/pdf/`, `http`/`www` mirrors) keeping the
-  highest-utility record, deduplicates MMR strictly on **semantic topic & cluster overlap**
-  (`0.60 * item_sim + 0.40 * same_cluster`) with zero publisher/source-count fatigue, and
-  scales each cluster's MMR utility smoothly by Empirical-Bayes precision:
-      w_prec(c) = (alpha_0 + A_c) / (alpha_0 + A_c + R_c),   alpha_0 = 3.0
-  so noisy hub clusters immediately yield LLM budget to unverified trends without ever
-  permanently killing deeper valid matches when LLM budget remains.
+  avoiding any MxM similarity matrix allocation with O(M) working buffers).
 - If Output 1 is empty, Track 2A strictly returns `has_viral_db_matches: "NO"` with 0 matches.
 - Track 2B (`src/previral_x.py`) scores strictly fresh (<=72h fail-closed) high-conviction
   DB items using a Tech Breakthrough × Dec 2026 X Phoenix pre-viral engine.
@@ -62,6 +71,7 @@ import os
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -75,6 +85,7 @@ from src.security_utils import validate_mastodon_instance
 from src.similarity import (
     EmbeddingEngine,
     compute_tfidf_sparse,
+    find_shared_terms,
     sparse_cosine_similarity_matrix,
     weighted_lexical_overlap,
 )
@@ -95,6 +106,8 @@ CALIBRATION_ENTRY_MAX = 0.85
 CALIBRATION_EMA_ALPHA = 0.25
 RESIDUAL_LEXICAL_BONUS_WEIGHT = 0.15
 SPECIFIC_LEXICAL_DENOM_PRIOR = 2.0
+DEFAULT_MIN_DENSE_MATCH_FIT = 0.25
+DEFAULT_TRACK2A_VERDICT_CACHE_HOURS = 6.0
 
 # Generic domain-wide tokens that appear across unrelated AI/hardware/software records and
 # must NOT satisfy the specific-term lexical overlap guard in dense embedding mode.
@@ -208,12 +221,30 @@ class _MatchCandidate:
     sem_sim: float
     lex_sim: float
     shared_terms: list[str]
+    is_exact_artifact: bool = False
 
 
 def _normalize_title_for_dedup(title: str) -> str:
     """Normalize a title for self-echo / paper-mirror detection across prefixes."""
     stripped = _HN_PREFIX_RE.sub("", (title or "").strip().lower())
     return _NON_ALNUM_RE.sub(" ", stripped).strip()
+
+
+def _make_track2a_pair_key(
+    item: BotDBItem,
+    trend: ExternalTrendCluster,
+) -> tuple[str, str, str]:
+    """Build a cluster-ID-independent verdict cache key anchored on article + lead trend URL."""
+    article_key = _artifact_key(item.url) or canonicalize_url(item.url) or item.composite_id
+    lead_url = ""
+    if trend.signals and trend.signals[0].url:
+        lead_url = str(trend.signals[0].url).strip()
+    if lead_url:
+        trend_key = _artifact_key(lead_url) or canonicalize_url(lead_url) or lead_url
+    else:
+        norm_lbl = _normalize_title_for_dedup(trend.label) or (trend.label or "").strip().lower()[:120]
+        trend_key = f"label:{norm_lbl}"
+    return f"{article_key}||{trend_key}", article_key, lead_url or trend_key
 
 
 def _filter_specific_shared_terms(
@@ -250,7 +281,7 @@ def _compute_specific_lexical_overlap(
     """
     if not db_toks or not trend_toks:
         return 0.0, []
-    raw_shared = db_toks & trend_toks
+    raw_shared = find_shared_terms(db_toks, trend_toks)
     if not raw_shared:
         return 0.0, []
     specific = _filter_specific_shared_terms(list(raw_shared), idf, n_docs)
@@ -547,11 +578,11 @@ def _compute_match_utility(
     """Discovery-first 0-100 Track 2A Match Utility and fit-anchored pairing quality.
 
     Returns `(utility, pair_quality)`:
-    - `pair_quality` anchors each DB item to its strongest genuine semantic match rather
-      than letting a high-`trend_score` unrelated hub cluster hijack the DB item.
+    - `pair_quality` anchors each DB item to its strongest genuine semantic match
+      (`0.75 * s_fit_eff + 0.25 * t_norm`, BEFORE `info_gain`) so a `self_echo` exact
+      match is never hijacked by a weaker cross-platform lookalike.
     - `utility` weights rescaled match fit strongly (`0.52 * s_fit_eff + 0.26 * t_norm + 0.22 * q_db`)
-      so a true high-similarity match on a mid-tier trend cleanly outranks a weak borderline
-      overlap on trend #1 without over-penalizing valid sparse TF-IDF or threshold-passing dense matches.
+      multiplied by `info_gain` so corroborated matches still rank ahead of single-platform echoes.
     """
     s_fit_eff = _effective_match_fit(
         combined_sim,
@@ -564,7 +595,7 @@ def _compute_match_utility(
 
     base_utility = 0.52 * s_fit_eff + 0.26 * t_norm + 0.22 * q_db
     utility = round(min(100.0, max(0.0, 100.0 * base_utility * info_gain)), 1)
-    pair_quality = round((0.75 * s_fit_eff + 0.25 * t_norm) * info_gain, 4)
+    pair_quality = round(0.75 * s_fit_eff + 0.25 * t_norm, 4)
     return utility, pair_quality
 
 
@@ -579,8 +610,12 @@ def match_db_items_to_external_trends(
     max_llm_verifications: int = 15,
     max_matches: int = 15,
     min_match_utility: float = 32.0,
+    min_dense_match_fit: float | None = None,
     mmr_lambda: float = 0.72,
     cluster_precision_prior: float = 3.0,
+    verdict_cache_ttl_hours: float | None = None,
+    verify_max_retries: int | None = None,
+    now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Track 2A: Cross-compare upstream bot DB items strictly against live external trend clusters."""
     if not external_trends or not db_items:
@@ -593,9 +628,44 @@ def match_db_items_to_external_trends(
             "has_viral_db_matches": "NO",
             "matched_count": 0,
             "similarity_backend": "none",
+            "filtered_low_fit_count": 0,
+            "filtered_low_utility_count": 0,
             "summary": f"NO — {reason}",
             "matched_database_items": [],
+            "llm_verification_failures": [],
+            "llm_verification_failure_count": 0,
         }
+
+    now = now_utc or datetime.now(timezone.utc)
+    if verdict_cache_ttl_hours is None:
+        try:
+            eff_cache_ttl = float(
+                os.getenv("TRACK2A_VERDICT_CACHE_HOURS", str(DEFAULT_TRACK2A_VERDICT_CACHE_HOURS))
+            )
+        except ValueError:
+            eff_cache_ttl = DEFAULT_TRACK2A_VERDICT_CACHE_HOURS
+    else:
+        eff_cache_ttl = float(verdict_cache_ttl_hours)
+
+    if min_dense_match_fit is None:
+        try:
+            eff_min_dense_fit = float(
+                os.getenv("MIN_DENSE_MATCH_FIT", str(DEFAULT_MIN_DENSE_MATCH_FIT))
+            )
+        except ValueError:
+            eff_min_dense_fit = DEFAULT_MIN_DENSE_MATCH_FIT
+    else:
+        eff_min_dense_fit = float(min_dense_match_fit)
+    eff_min_dense_fit = max(0.0, min(0.95, eff_min_dense_fit))
+
+    eff_verify_retries: int | None = verify_max_retries
+    if eff_verify_retries is None:
+        raw_vr = os.getenv("LLM_VERIFY_MAX_RETRIES", "").strip()
+        if raw_vr:
+            try:
+                eff_verify_retries = max(1, int(raw_vr))
+            except ValueError:
+                eff_verify_retries = None
 
     # Use focused entity/tech match_text() to avoid diluting vectors with generic thesis prose
     trend_texts = [t.match_text() for t in external_trends]
@@ -704,7 +774,7 @@ def match_db_items_to_external_trends(
         )
         log.info(
             "Track 2A dense calibration [%s @ %dd | %s]: mu=%.3f sigma=%.3f -> "
-            "baseline=%.3f entry=%.3f drift=%.3f (samples=%d).",
+            "baseline=%.3f entry=%.3f drift=%.3f min_fit=%.2f (samples=%d).",
             backend,
             dense_dims,
             dense_cal.source,
@@ -713,6 +783,7 @@ def match_db_items_to_external_trends(
             dense_baseline,
             eff_threshold,
             zero_overlap_dense_floor,
+            eff_min_dense_fit,
             dense_cal.sample_count,
         )
     else:
@@ -746,6 +817,8 @@ def match_db_items_to_external_trends(
     ]
 
     best_by_artifact: dict[str, _MatchCandidate] = {}
+    llm_configured = llm_client is not None and bool(llm_client.provider_chain())
+    below_fit_floor = 0
     below_utility_floor = 0
 
     for db_idx, item in enumerate(db_items):
@@ -760,6 +833,7 @@ def match_db_items_to_external_trends(
         dedup_key = db_artifact or canon_db_url
 
         best_cand: _MatchCandidate | None = None
+        best_cross: _MatchCandidate | None = None
         any_above_sim = False
 
         for t_idx, trend in enumerate(external_trends):
@@ -820,6 +894,19 @@ def match_db_items_to_external_trends(
             if combined < eff_threshold:
                 continue
 
+            # Hard dense match-fit gate (bouncer): blocks zero/near-zero rescaled fit pairs from
+            # clearing the additive utility floor (32.0) solely on trend score + DB relevance.
+            if is_dense and not is_exact_artifact and eff_min_dense_fit > 0.0:
+                s_fit_check = _effective_match_fit(
+                    combined,
+                    eff_threshold=eff_threshold,
+                    is_dense=True,
+                    dense_baseline=dense_baseline,
+                )
+                if s_fit_check < eff_min_dense_fit:
+                    below_fit_floor += 1
+                    continue
+
             any_above_sim = True
             info_gain, corr_type = _compute_information_gain(
                 db_origin=db_origin,
@@ -844,26 +931,56 @@ def match_db_items_to_external_trends(
                 dense_baseline=dense_baseline,
             )
 
-            if best_cand is None or (pair_quality, utility, combined, trend.trend_score) > (
+            pair = _MatchCandidate(
+                db_idx=db_idx,
+                utility=utility,
+                pair_quality=pair_quality,
+                combined=combined,
+                info_gain=info_gain,
+                corroboration_type=corr_type,
+                trend=trend,
+                item=item,
+                sem_sim=sem_sim,
+                lex_sim=specific_lex_sim if is_dense else lex_sim,
+                shared_terms=specific_shared or shared_terms,
+                is_exact_artifact=is_exact_artifact,
+            )
+            # Anchor pairing on exact artifact identity and pure match fit before `info_gain`
+            # so a self_echo exact link is never hijacked by an unrelated lookalike cluster.
+            if best_cand is None or (
+                is_exact_artifact,
+                pair_quality,
+                utility,
+                combined,
+                trend.trend_score,
+            ) > (
+                best_cand.is_exact_artifact,
                 best_cand.pair_quality,
                 best_cand.utility,
                 best_cand.combined,
                 best_cand.trend.trend_score,
             ):
-                best_cand = _MatchCandidate(
-                    db_idx=db_idx,
-                    utility=utility,
-                    pair_quality=pair_quality,
-                    combined=combined,
-                    info_gain=info_gain,
-                    corroboration_type=corr_type,
-                    trend=trend,
-                    item=item,
-                    sem_sim=sem_sim,
-                    lex_sim=specific_lex_sim if is_dense else lex_sim,
-                    shared_terms=specific_shared or shared_terms,
-                )
+                best_cand = pair
+            if (
+                corr_type == "cross_source"
+                and not is_exact_artifact
+                and (best_cross is None or (pair_quality, utility) > (best_cross.pair_quality, best_cross.utility))
+            ):
+                best_cross = pair
 
+        # The item's own page (a self-echo) must not hide independent coverage of it elsewhere. With an LLM
+        # to settle it, offer that second pair too: a rejected look-alike falls back to the exact link.
+        if (
+            llm_configured
+            and best_cand is not None
+            and best_cand.is_exact_artifact
+            and best_cross is not None
+            and best_cross.utility >= float(min_match_utility)
+        ):
+            cross_key = f"{dedup_key}#cross_source"
+            prev_cross = best_by_artifact.get(cross_key)
+            if prev_cross is None or best_cross.utility > prev_cross.utility:
+                best_by_artifact[cross_key] = best_cross
         if best_cand is not None:
             if best_cand.utility >= float(min_match_utility):
                 prev = best_by_artifact.get(dedup_key)
@@ -879,6 +996,13 @@ def match_db_items_to_external_trends(
                     best_by_artifact[dedup_key] = best_cand
             elif any_above_sim:
                 below_utility_floor += 1
+
+    if below_fit_floor:
+        log.info(
+            "Track 2A dense fit gate (min_fit=%.2f) filtered %d weak/zero-fit pair(s) before utility scoring.",
+            eff_min_dense_fit,
+            below_fit_floor,
+        )
 
     if below_utility_floor:
         log.info(
@@ -902,14 +1026,18 @@ def match_db_items_to_external_trends(
             max_matches,
         )
 
-    # Full-corpus O(M*K) on-the-fly online MMR with Empirical-Bayes cluster precision discounting:
-    # - Computes similarity against the 1 newly accepted vector on the fly (no MxM matrix).
-    # - Deduplicates strictly on semantic topic & cluster overlap (`0.60 * item_sim + 0.40 * same_cluster`)
-    #   with zero publisher bias.
-    # - Applies smooth Bayesian precision shrinkage `w_prec(c) = (alpha_0 + A_c) / (alpha_0 + A_c + R_c)`
-    #   on each cluster's MMR utility: noisy hub clusters smoothly yield to unverified trends after
-    #   rejections while NEVER permanently deleting candidates (so leftover LLM budget still recovers
-    #   valid deeper matches, and accepts self-heal the cluster's precision).
+    # Load unexpired Track 2A LLM verdicts (keyed by article + lead trend URL, never cluster_id)
+    verdict_cache: dict[str, dict[str, Any]] = (
+        state_store.get_track2a_verdict_cache(ttl_hours=eff_cache_ttl, now_utc=now)
+        if (llm_configured and state_store is not None and eff_cache_ttl > 0.0)
+        else {}
+    )
+    cand_pair_meta = [_make_track2a_pair_key(c.item, c.trend) for c in candidates]
+    new_verdict_records: list[dict[str, Any]] = []
+    llm_verification_failures: list[dict[str, Any]] = []
+    cache_hits = 0
+
+    # Full-corpus O(M*K) on-the-fly online MMR with Empirical-Bayes cluster precision discounting
     prior_alpha = max(0.5, float(cluster_precision_prior))
     lam = max(0.0, min(1.0, float(mmr_lambda)))
     utilities = np.array([c.utility / 100.0 for c in candidates], dtype=np.float32)
@@ -945,16 +1073,21 @@ def match_db_items_to_external_trends(
 
     remaining_count = m
     verified_matches: list[DBViralMatch] = []
+    accepted_articles: set[str] = set()
     llm_checks = 0
+    max_recorded_failures = max(1, max_llm_verifications if max_llm_verifications > 0 else max_matches)
 
     while remaining_count > 0:
         if max_matches > 0 and len(verified_matches) >= max_matches:
             break
         if (
-            llm_client is not None
+            llm_configured
             and max_llm_verifications > 0
             and llm_checks >= max_llm_verifications
-            and llm_client.has_available_provider()
+            and not any(
+                remaining_mask[j] and cand_pair_meta[j][0] in verdict_cache
+                for j in range(m)
+            )
         ):
             break
 
@@ -971,32 +1104,123 @@ def match_db_items_to_external_trends(
         trend = cand.trend
         item = cand.item
         cid = trend.cluster_id
+        pair_key, article_key, trend_url = cand_pair_meta[ci]
+        if article_key in accepted_articles:
+            continue  # its other pair was already accepted
 
         llm_verified: bool | None = None
         match_type = "direct"
 
-        if (
-            llm_client is not None
-            and llm_checks < max_llm_verifications
-            and llm_client.has_available_provider()
-        ):
-            llm_checks += 1
-            verdict = llm_client.verify_and_angle_db_match(trend, item)
-            llm_verified = verdict.get("is_true_match")
-            match_type = str(verdict.get("match_type") or "direct")
-            rationale = str(verdict.get("rationale") or "")
-            if llm_verified is False:
-                log.info(
-                    "LLM rejected false-positive match [%s #%d] vs '%s': %s",
-                    item.bot_name,
-                    item.item_id,
-                    trend.label[:50],
-                    rationale,
-                )
-                cluster_rejections[cid] += 1
-                _refresh_cluster_precision(cid)
-                continue
+        if llm_configured and llm_client is not None:
+            cached = verdict_cache.get(pair_key)
+            if cached is not None:
+                cache_hits += 1
+                llm_verified = bool(cached["is_true_match"])
+                match_type = str(cached.get("match_type") or ("direct" if llm_verified else "none"))
+                if llm_verified is False:
+                    cluster_rejections[cid] += 1
+                    _refresh_cluster_precision(cid)
+                    continue
+            else:
+                if max_llm_verifications > 0 and llm_checks >= max_llm_verifications:
+                    continue
+                if not llm_client.has_available_provider():
+                    err_reason = (
+                        llm_client._unavailable_reason()
+                        if hasattr(llm_client, "_unavailable_reason")
+                        else "LLM provider unavailable"
+                    )
+                    if len(llm_verification_failures) < max_recorded_failures:
+                        llm_verification_failures.append(
+                            {
+                                "track": "Track 2A",
+                                "bot_name": item.bot_name,
+                                "db_item_id": item.item_id,
+                                "composite_id": item.composite_id,
+                                "title": item.title,
+                                "url": item.url,
+                                "target_label": trend.label,
+                                "attempts": 0,
+                                "error": err_reason,
+                            }
+                        )
+                    continue
 
+                llm_checks += 1
+                try:
+                    verdict = llm_client.verify_and_angle_db_match(
+                        trend,
+                        item,
+                        max_retries=eff_verify_retries,
+                    )
+                except TypeError:
+                    verdict = llm_client.verify_and_angle_db_match(trend, item)
+
+                llm_verified = verdict.get("is_true_match")
+                match_type = str(verdict.get("match_type") or "direct")
+                rationale = str(verdict.get("rationale") or "")
+
+                if llm_verified is None:
+                    err_msg = str(
+                        verdict.get("error")
+                        or getattr(llm_client, "last_error", "")
+                        or rationale
+                        or "LLM verification failed after retries"
+                    )
+                    attempts = int(
+                        verdict.get("attempts")
+                        or getattr(llm_client, "last_attempts", 0)
+                        or 0
+                    )
+                    log.warning(
+                        "Track 2A LLM verification FAILED after %d attempt(s) for [%s #%d] vs '%s' "
+                        "(held fail-closed for Telegram alert): %s",
+                        attempts,
+                        item.bot_name,
+                        item.item_id,
+                        trend.label[:50],
+                        err_msg,
+                    )
+                    llm_verification_failures.append(
+                        {
+                            "track": "Track 2A",
+                            "bot_name": item.bot_name,
+                            "db_item_id": item.item_id,
+                            "composite_id": item.composite_id,
+                            "title": item.title,
+                            "url": item.url,
+                            "target_label": trend.label,
+                            "attempts": attempts,
+                            "error": err_msg,
+                        }
+                    )
+                    continue
+
+                # Persist verified True/False verdicts into TTL cache (never failed None results)
+                rec = {
+                    "pair_key": pair_key,
+                    "article_key": article_key,
+                    "trend_url": trend_url,
+                    "is_true_match": llm_verified,
+                    "match_type": match_type,
+                    "rationale": rationale,
+                }
+                new_verdict_records.append(rec)
+                verdict_cache[pair_key] = rec
+
+                if llm_verified is False:
+                    log.info(
+                        "LLM rejected false-positive match [%s #%d] vs '%s': %s",
+                        item.bot_name,
+                        item.item_id,
+                        trend.label[:50],
+                        rationale,
+                    )
+                    cluster_rejections[cid] += 1
+                    _refresh_cluster_precision(cid)
+                    continue
+
+        accepted_articles.add(article_key)
         cluster_accepts[cid] += 1
         if cluster_rejections[cid] > 0:
             _refresh_cluster_precision(cid)
@@ -1052,6 +1276,25 @@ def match_db_items_to_external_trends(
             )
         )
 
+    # One held entry per article, and none for an article accepted through its other pair.
+    matched_urls = {m.url for m in verified_matches}
+    held_by_url = {f["url"]: f for f in reversed(llm_verification_failures) if f["url"] not in matched_urls}
+    llm_verification_failures = list(reversed(held_by_url.values()))
+
+    if state_store is not None and new_verdict_records and eff_cache_ttl > 0.0:
+        state_store.record_track2a_verdicts(
+            new_verdict_records,
+            evaluated_at_utc=now.isoformat(),
+        )
+
+    if cache_hits:
+        log.info(
+            "Track 2A verdict cache (TTL=%.1fh): reused %d cached verdict(s), ran %d new LLM call(s).",
+            eff_cache_ttl,
+            cache_hits,
+            llm_checks,
+        )
+
     calibration_telemetry: dict[str, Any] | None = None
     if dense_cal is not None:
         calibration_telemetry = {
@@ -1062,6 +1305,7 @@ def match_db_items_to_external_trends(
             "baseline": round(dense_cal.baseline, 4),
             "entry_threshold": round(dense_cal.entry_threshold, 4),
             "drift_guard": round(dense_cal.drift_guard, 4),
+            "min_dense_fit": round(eff_min_dense_fit, 4),
             "source": dense_cal.source,
             "sample_count": dense_cal.sample_count,
         }
@@ -1072,7 +1316,11 @@ def match_db_items_to_external_trends(
             "has_viral_db_matches": "YES",
             "matched_count": len(verified_matches),
             "similarity_backend": backend,
+            "filtered_low_fit_count": below_fit_floor,
             "filtered_low_utility_count": below_utility_floor,
+            "verdict_cache_hits": cache_hits,
+            "llm_verification_failures": llm_verification_failures,
+            "llm_verification_failure_count": len(llm_verification_failures),
             "summary": (
                 f"YES — {len(verified_matches)} database item(s) across {', '.join(bots_hit)} "
                 f"matched active external trends (backend: {backend})."
@@ -1083,14 +1331,23 @@ def match_db_items_to_external_trends(
             result["dense_calibration"] = calibration_telemetry
         return result
 
+    fail_note = (
+        f" ({len(llm_verification_failures)} candidate(s) held due to LLM verification failure)"
+        if llm_verification_failures
+        else ""
+    )
     result = {
         "has_viral_db_matches": "NO",
         "matched_count": 0,
         "similarity_backend": backend,
+        "filtered_low_fit_count": below_fit_floor,
         "filtered_low_utility_count": below_utility_floor,
+        "verdict_cache_hits": cache_hits,
+        "llm_verification_failures": llm_verification_failures,
+        "llm_verification_failure_count": len(llm_verification_failures),
         "summary": (
             f"NO — None of the {len(db_items)} loaded bot DB items met the external trend match "
-            f"criteria (backend: {backend})."
+            f"criteria (backend: {backend}){fail_note}."
         ),
         "matched_database_items": [],
     }

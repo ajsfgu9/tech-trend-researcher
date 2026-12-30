@@ -39,6 +39,11 @@ DEFAULT_SOURCE_DB_SPECS = (
 )
 
 _ALLOWED_WATERMARK_TS_COLS = frozenset({"created_at", "published_at", "id"})
+DEFAULT_MAX_ROWS_PER_BOT = 2000
+# Allow up to 48h future offset at global DB load so naive local UTC+8/+9 timestamps from Asian
+# tech feeds are never dropped across Track 2A/Catalyst/2C, while real future conference dates
+# (e.g. "March 2027") are still filtered out. Track 2B enforces its own strict 2h freshness guard.
+DB_FUTURE_TIMESTAMP_SKEW_HOURS = 48.0
 
 
 def parse_source_db_specs(
@@ -196,7 +201,7 @@ def load_bot_db_items(
     lookback_hours: int = 336,
     min_relevance: float = 0.0,
     auto_detect_single_db: bool = True,
-    max_rows: int = 2000,
+    max_rows: int = DEFAULT_MAX_ROWS_PER_BOT,
 ) -> tuple[list[BotDBItem], str]:
     """Load and schema-normalize classified items from one upstream bot SQLite database."""
     resolved = resolve_db_path(config.db_path, auto_detect_single_db=auto_detect_single_db)
@@ -204,7 +209,9 @@ def load_bot_db_items(
         log.warning("Bot DB [%s] not found at %s; skipping.", config.name, config.db_path)
         return [], "missing"
 
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=lookback_hours)
+    future_cutoff = now + timedelta(hours=DB_FUTURE_TIMESTAMP_SKEW_HOURS)
     items: list[BotDBItem] = []
 
     try:
@@ -231,7 +238,7 @@ def load_bot_db_items(
 
                 # Enforce lookback accurately across RFC 2822 RSS dates, ISO-8601, and scraped strings.
                 if pub_dt is not None:
-                    if pub_dt < cutoff:
+                    if pub_dt < cutoff or pub_dt > future_cutoff:
                         continue
                 elif created_dt is not None:
                     if created_dt < cutoff:
@@ -288,6 +295,7 @@ def load_all_bot_databases(
     lookback_hours: int = 336,
     min_relevance: float = 0.0,
     auto_detect_single_db: bool = True,
+    max_rows_per_bot: int = DEFAULT_MAX_ROWS_PER_BOT,
 ) -> tuple[list[BotDBItem], dict[str, dict[str, int | str]]]:
     """Load items from all configured bot DBs and return items + per-DB health summary."""
     all_items: list[BotDBItem] = []
@@ -299,6 +307,7 @@ def load_all_bot_databases(
             lookback_hours=lookback_hours,
             min_relevance=min_relevance,
             auto_detect_single_db=auto_detect_single_db,
+            max_rows=max_rows_per_bot,
         )
         all_items.extend(items)
         db_health[cfg.name] = {

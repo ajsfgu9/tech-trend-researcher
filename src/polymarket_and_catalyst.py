@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 import numpy as np
 import requests
 
+from src.db_bridge import DB_FUTURE_TIMESTAMP_SKEW_HOURS
 from src.external_collectors import _AUTO_RELEASE_TAG_RE, canonicalize_url
 from src.market_taxonomy import (
     TICKER_ENTITY_PROFILES,
@@ -22,6 +23,9 @@ from src.market_taxonomy import (
     _META_COMPANY_CTX_RE,
     _POLY_STOPWORDS,
     _SAFE_SHORT_TECH_ALIASES,
+    _is_amd_company_mention,
+    _is_nvidia_rubin_mention,
+    _mentions_name,
     _make_catalyst_id,
 )
 from src.models import (
@@ -111,8 +115,12 @@ def _extract_polymarket_entities(question: str) -> tuple[list[str], list[str]]:
                 ok = bool(_META_COMPANY_CTX_RE.search(low))
             elif alias == "arm":
                 ok = bool(_ARM_SILICON_CTX_RE.search(low))
+            elif alias == "amd":
+                ok = _is_amd_company_mention(low)
+            elif alias == "rubin":
+                ok = _is_nvidia_rubin_mention(low)
             else:
-                ok = bool(re.search(rf"(?<![a-z0-9-]){re.escape(alias)}(?![a-z0-9-])", low))
+                ok = _mentions_name(alias, low)
             if ok:
                 if alias not in seen_ent:
                     seen_ent.add(alias)
@@ -515,15 +523,20 @@ def _match_catalyst_entities_in_item(
         elif a == "arm":
             ok_full = bool(_ARM_SILICON_CTX_RE.search(full_low))
             ok_prim = bool(_ARM_SILICON_CTX_RE.search(primary_low))
+        elif a == "amd":
+            ok_full = _is_amd_company_mention(full_low)
+            ok_prim = _is_amd_company_mention(primary_low)
+        elif a == "rubin":
+            ok_full = _is_nvidia_rubin_mention(full_low)
+            ok_prim = _is_nvidia_rubin_mention(primary_low)
         else:
             if len(a.split()) == 1 and (
                 (len(a) < 4 and a not in _SAFE_SHORT_TECH_ALIASES)
                 or a in _AMBIGUOUS_SINGLE_WORD_ALIASES
             ):
                 continue
-            pat = rf"(?<![a-z0-9-]){re.escape(a)}(?![a-z0-9-])"
-            ok_full = bool(re.search(pat, full_low))
-            ok_prim = bool(re.search(pat, primary_low))
+            ok_full = _mentions_name(a, full_low)
+            ok_prim = _mentions_name(a, primary_low)
         if ok_full:
             seen.add(a)
             matched.append(alias)
@@ -601,14 +614,19 @@ def _catalyst_embedding_text(catalyst: MarketCatalyst) -> str:
     return " ".join(p for p in parts if p).strip()
 
 
-def _verify_catalyst_context_with_llm(
+def _verify_catalyst_context_with_status(
     llm_client: Any,
     catalyst: MarketCatalyst,
     item: BotDBItem,
     age_h: float,
     now_iso: str,
-) -> tuple[bool | None, str]:
-    """Verify via a dedicated catalyst-causality prompt whether a DB item illuminates the market shock."""
+    max_retries: int | None = None,
+) -> tuple[bool | None, str, int, str]:
+    """Verify via a dedicated catalyst-causality prompt and return `(verdict, rationale, attempts, error)`.
+
+    Retries transient HTTP/network/parse errors up to `max_retries` (plus configured fallback
+    provider) so callers can fail closed and report persistent failures via Telegram.
+    """
     if hasattr(llm_client, "generate_json"):
         system_prompt = (
             "You are a senior semiconductor, AI systems, and deep-tech market analyst. "
@@ -645,20 +663,45 @@ def _verify_catalyst_context_with_llm(
             '  "match_type": "direct" | "adjacent" | "none",\n'
             '  "rationale": "1 short sentence explaining why this does or does not illuminate the move"'
         )
-        parsed = llm_client.generate_json(system_prompt, user_prompt)
-        if isinstance(parsed, dict):
-            raw_flag = parsed.get("is_true_catalyst_context")
-            if raw_flag is None:
-                raw_flag = parsed.get("is_true_match")
-            if isinstance(raw_flag, bool):
-                return raw_flag, str(parsed.get("rationale") or "").strip()
-            if isinstance(raw_flag, str):
-                low = raw_flag.strip().lower()
-                if low in {"true", "yes"}:
-                    return True, str(parsed.get("rationale") or "").strip()
-                if low in {"false", "no"}:
-                    return False, str(parsed.get("rationale") or "").strip()
-        return None, ""
+        eff_parse_rounds = max(
+            1,
+            int(max_retries)
+            if max_retries is not None
+            else int(getattr(llm_client, "max_retries", 1) or 1),
+        )
+        total_attempts = 0
+        last_err = ""
+        for _round in range(eff_parse_rounds):
+            try:
+                parsed = llm_client.generate_json(
+                    system_prompt,
+                    user_prompt,
+                    max_retries=max_retries,
+                )
+            except TypeError:
+                parsed = llm_client.generate_json(system_prompt, user_prompt)
+            round_attempts = int(getattr(llm_client, "last_attempts", 1) or 1)
+            total_attempts += round_attempts
+
+            if isinstance(parsed, dict):
+                raw_flag = parsed.get("is_true_catalyst_context")
+                if raw_flag is None:
+                    raw_flag = parsed.get("is_true_match")
+                if isinstance(raw_flag, bool):
+                    return raw_flag, str(parsed.get("rationale") or "").strip(), total_attempts, ""
+                if isinstance(raw_flag, str):
+                    low = raw_flag.strip().lower()
+                    if low in {"true", "yes"}:
+                        return True, str(parsed.get("rationale") or "").strip(), total_attempts, ""
+                    if low in {"false", "no"}:
+                        return False, str(parsed.get("rationale") or "").strip(), total_attempts, ""
+                last_err = "LLM returned invalid catalyst verification boolean"
+                continue
+
+            # `generate_json` already exhausted its internal retry + failover chain
+            last_err = str(getattr(llm_client, "last_error", "") or "LLM verification failed after retries")
+            break
+        return None, "", total_attempts, last_err or "LLM verification failed after retries"
 
     synth_cluster = ExternalTrendCluster(
         cluster_id=catalyst.catalyst_id,
@@ -680,8 +723,35 @@ def _verify_catalyst_context_with_llm(
         trend_score=catalyst.catalyst_strength,
         top_terms=(catalyst.entity_aliases + catalyst.domain_keywords)[:8],
     )
-    verdict = llm_client.verify_and_angle_db_match(synth_cluster, item)
-    return verdict.get("is_true_match"), str(verdict.get("rationale") or "").strip()
+    try:
+        verdict = llm_client.verify_and_angle_db_match(
+            synth_cluster,
+            item,
+            max_retries=max_retries,
+        )
+    except TypeError:
+        verdict = llm_client.verify_and_angle_db_match(synth_cluster, item)
+    attempts = int(verdict.get("attempts") or getattr(llm_client, "last_attempts", 1) or 1)
+    err = str(verdict.get("error") or getattr(llm_client, "last_error", "") or "")
+    return verdict.get("is_true_match"), str(verdict.get("rationale") or "").strip(), attempts, err
+
+
+def _verify_catalyst_context_with_llm(
+    llm_client: Any,
+    catalyst: MarketCatalyst,
+    item: BotDBItem,
+    age_h: float,
+    now_iso: str,
+) -> tuple[bool | None, str]:
+    """Backwards-compatible wrapper returning `(verdict, rationale)`."""
+    verdict, rationale, _attempts, _err = _verify_catalyst_context_with_status(
+        llm_client=llm_client,
+        catalyst=catalyst,
+        item=item,
+        age_h=age_h,
+        now_iso=now_iso,
+    )
+    return verdict, rationale
 
 
 def retrieve_catalyst_db_context(
@@ -699,16 +769,34 @@ def retrieve_catalyst_db_context(
     max_per_catalyst: int = 2,
     max_total_matches: int = 5,
     cooldown_hours: int = 36,
+    verify_max_retries: int | None = None,
+    verification_failures_out: list[dict[str, Any]] | None = None,
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Entity-Catalyst Reverse Retrieval: pair active L3 market/Polymarket shocks directly with
-    the highest-conviction fresh DB research illuminating WHY the asset or odds may be moving."""
+    the highest-conviction fresh DB research illuminating WHY the asset or odds may be moving.
+
+    Fail-closed LLM verification:
+    - Stops once `max_llm_checks` is exhausted (never publishes unchecked trailing candidates).
+    - Retries transient LLM failures; if verification still fails, holds the candidate out of
+      final matches (without caching it as rejected) and appends a failure record to
+      `verification_failures_out` for direct Telegram reporting.
+    """
     if not catalysts or not db_items or max_total_matches <= 0:
         return []
 
     now = now_utc or datetime.now(timezone.utc)
     excluded_urls = exclude_urls or set()
     excluded_keys = {_artifact_key(u) or canonicalize_url(u) for u in excluded_urls if u}
+
+    eff_verify_retries: int | None = verify_max_retries
+    if eff_verify_retries is None:
+        raw_vr = os.getenv("LLM_VERIFY_MAX_RETRIES", "").strip()
+        if raw_vr:
+            try:
+                eff_verify_retries = max(1, int(raw_vr))
+            except ValueError:
+                eff_verify_retries = None
 
     eff_ticker_lookback = (
         int(ticker_lookback_hours)
@@ -754,6 +842,7 @@ def retrieve_catalyst_db_context(
             source_type=item.source_type,
             now_utc=now,
             lookback_hours=eff_load_lookback,
+            max_future_skew_hours=DB_FUTURE_TIMESTAMP_SKEW_HOURS,
         )
         if not is_fresh or age_h is None:
             continue
@@ -832,7 +921,12 @@ def retrieve_catalyst_db_context(
     per_cat_count: dict[str, int] = {}
     llm_checks = 0
     max_llm_checks = max(4, max_total_matches * 2)
-    use_llm = llm_client is not None and llm_client.has_available_provider()
+    llm_configured = llm_client is not None and (
+        bool(llm_client.provider_chain())
+        if hasattr(llm_client, "provider_chain")
+        else bool(llm_client.has_available_provider())
+    )
+    recorded_failures = 0
     now_iso = now.isoformat()
 
     for ctx_score, cat, item, age_h, matched_ents, sem_sim in raw_candidates:
@@ -849,14 +943,45 @@ def retrieve_catalyst_db_context(
             continue
 
         llm_verified: bool | None = None
-        if use_llm and llm_checks < max_llm_checks:
+        if llm_configured and llm_client is not None:
+            if llm_checks >= max_llm_checks:
+                log.info(
+                    "Catalyst LLM verification budget exhausted (%d/%d); stopping fail-closed.",
+                    llm_checks,
+                    max_llm_checks,
+                )
+                break
+            if not llm_client.has_available_provider():
+                err_reason = (
+                    llm_client._unavailable_reason()
+                    if hasattr(llm_client, "_unavailable_reason")
+                    else "LLM provider unavailable"
+                )
+                if verification_failures_out is not None and recorded_failures < max_llm_checks:
+                    recorded_failures += 1
+                    verification_failures_out.append(
+                        {
+                            "track": "Track 2A-Catalyst",
+                            "bot_name": item.bot_name,
+                            "db_item_id": item.item_id,
+                            "composite_id": item.composite_id,
+                            "title": item.title,
+                            "url": item.url,
+                            "target_label": _format_catalyst_metric(cat, include_question=True),
+                            "attempts": 0,
+                            "error": err_reason,
+                        }
+                    )
+                continue
+
             llm_checks += 1
-            llm_verified, rationale = _verify_catalyst_context_with_llm(
+            llm_verified, rationale, attempts, err_msg = _verify_catalyst_context_with_status(
                 llm_client=llm_client,
                 catalyst=cat,
                 item=item,
                 age_h=age_h,
                 now_iso=now_iso,
+                max_retries=eff_verify_retries,
             )
             if llm_verified is False:
                 log.info(
@@ -873,6 +998,32 @@ def retrieve_catalyst_db_context(
                         "url": item.url,
                     }
                 )
+                continue
+            if llm_verified is None:
+                log.warning(
+                    "Catalyst LLM verification FAILED after %d attempt(s) for [%s #%d] vs '%s' "
+                    "(held fail-closed for Telegram alert): %s",
+                    attempts,
+                    item.bot_name,
+                    item.item_id,
+                    cat.label[:50],
+                    err_msg,
+                )
+                if verification_failures_out is not None:
+                    recorded_failures += 1
+                    verification_failures_out.append(
+                        {
+                            "track": "Track 2A-Catalyst",
+                            "bot_name": item.bot_name,
+                            "db_item_id": item.item_id,
+                            "composite_id": item.composite_id,
+                            "title": item.title,
+                            "url": item.url,
+                            "target_label": _format_catalyst_metric(cat, include_question=True),
+                            "attempts": attempts,
+                            "error": err_msg or "LLM verification failed after retries",
+                        }
+                    )
                 continue
 
         used_item_keys.add(ik)
