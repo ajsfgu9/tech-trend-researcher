@@ -242,11 +242,17 @@ def test_track2b_llm_led_085_blend_via_param_env_and_run_pipeline(monkeypatch, t
             payload = {
                 "picks": [
                     {
-                        "composite_id": item.composite_id,
+                        "composite_id": "ai_hardware:20",
                         "x_virality_score": 90,
                         "target_cashtags": ["$NVDA"],
                         "virality_drivers": ["46% lower optical power"],
-                    }
+                    },
+                    {
+                        "composite_id": "ai_hardware:1",
+                        "x_virality_score": 90,
+                        "target_cashtags": ["$NVDA"],
+                        "virality_drivers": ["46% lower optical power"],
+                    },
                 ]
             }
             return _DummyResponse(200, {"choices": [{"message": {"content": __import__("json").dumps(payload)}}]})
