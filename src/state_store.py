@@ -597,6 +597,12 @@ class StateStore:
                 rows,
             )
 
+    def forget_alerts_since(self, since_utc: str) -> None:
+        """Drop cooldowns started at or after `since_utc`, because the digest that held them never arrived."""
+        with self._connect() as conn:
+            for table in ("previral_history", "catalyst_alert_history", "convergence_alert_history"):
+                conn.execute(f"DELETE FROM {table} WHERE last_surfaced_at_utc >= ?", (since_utc,))
+
     def get_previral_evaluations(
         self,
         lookback_hours: int = 72,

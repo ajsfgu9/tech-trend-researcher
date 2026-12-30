@@ -50,6 +50,10 @@ SUPPORTED_LLM_PROVIDERS = {"openrouter", "gemini", "none"}
 AUTH_FAILURE_STATUS_CODES = frozenset({401, 402, 403})
 RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 DEFAULT_AUTH_COOLDOWN_SECONDS = 3600.0
+# A provider that hangs costs up to a minute per attempt for every remaining check, so one 30-minute cycle
+# could take hours. After this long without a single answer it is paused for the rest of the cycle.
+OUTAGE_PATIENCE_SECONDS = 300.0
+OUTAGE_COOLDOWN_SECONDS = 600.0
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
@@ -161,6 +165,7 @@ class DualLLMClient:
         self.auth_cooldown_seconds = max(0.0, float(raw_cooldown))
         self._provider_disabled_until: dict[str, float] = {}
         self._provider_disabled_reason: dict[str, str] = {}
+        self._seconds_without_answer: dict[str, float] = {}
         self._warned_missing_key: set[str] = set()
         self.last_error: str = ""
         self.last_attempts: int = 0
@@ -205,7 +210,7 @@ class DualLLMClient:
         if time.monotonic() >= until:
             self._provider_disabled_until.pop(provider, None)
             self._provider_disabled_reason.pop(provider, None)
-            log.info("Auth cooldown expired for %s; re-enabling provider.", provider)
+            log.info("Cooldown expired for %s; re-enabling provider.", provider)
             return False
         return True
 
@@ -402,14 +407,23 @@ class DualLLMClient:
         for idx, prov in enumerate(chain):
             if idx > 0:
                 log.warning("Primary LLM failed; failing over to %s.", prov)
+            started = time.monotonic()
             result = (
                 self._call_gemini(system_prompt, user_prompt, max_retries=max_retries)
                 if prov == "gemini"
                 else self._call_openrouter(system_prompt, user_prompt, max_retries=max_retries)
             )
             if result is not None:
+                self._seconds_without_answer[prov] = 0.0
                 self.last_error = ""
                 return result
+            wasted = self._seconds_without_answer.get(prov, 0.0) + time.monotonic() - started
+            self._seconds_without_answer[prov] = wasted
+            if wasted >= OUTAGE_PATIENCE_SECONDS:
+                log.error("%s gave no answer for %.0fs; pausing it for %ds.", prov, wasted, int(OUTAGE_COOLDOWN_SECONDS))
+                self._seconds_without_answer[prov] = 0.0
+                self._provider_disabled_until[prov] = time.monotonic() + OUTAGE_COOLDOWN_SECONDS
+                self._provider_disabled_reason[prov] = f"no answer for {wasted / 60:.0f} min"
             if self.last_error:
                 errors.append(self.last_error)
         if errors:

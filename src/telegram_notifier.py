@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from src.http_client import build_http_session
-from src.security_utils import is_safe_http_url, redact_secrets
+from src.security_utils import is_safe_http_url, redact_secrets, strip_html
 
 log = logging.getLogger(__name__)
 
@@ -182,6 +182,7 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
                 "",
             ]
         )
+        picked_in_2b = {p.get("url") for p in out2.get("previral_standalone_picks") or []}
         for fail in llm_failures[:8]:
             url = str(fail.get("url") or "")
             title = _esc(_truncate(str(fail.get("title") or ""), 90))
@@ -197,6 +198,8 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
                 f"• Target: <code>{target}</code> | Retries: <code>{attempts}</code>\n"
                 f"• Reason: <code>{err}</code>"
             )
+            if fail.get("url") in picked_in_2b:
+                lines.append("• Held out of this track only: Part 2B scored it separately and lists it below")
             lines.append("")
         if len(llm_failures) > 8:
             lines.append(f"<i>…and {len(llm_failures) - 8} more held verification failure(s) in JSON/Markdown report.</i>")
@@ -213,6 +216,7 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
     if not previral_picks:
         lines.append("<i>No fresh (&lt;=72h) pre-viral X tech picks above threshold in this window.</i>")
     else:
+        llm_in_use = not str(payload.get("llm_chain") or "none").startswith("none")
         for p in previral_picks[:4]:
             url = str(p.get("url") or "")
             title = _esc(_truncate(str(p.get("title") or ""), 95))
@@ -227,9 +231,10 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
             )
             tags = " ".join(p.get("target_cashtags") or [])
             tags_part = f" | <code>{_esc(tags)}</code>" if tags else ""
+            unchecked = " | ⚠️ LLM down, not checked" if llm_in_use and p.get("scoring_mode") == "deterministic" else ""
             lines.append(
                 f"🚀 <b>[{_esc(p.get('bot_name'))} #{p.get('db_item_id')}] {title_link}</b>\n"
-                f"• X Score: <code>{p.get('x_virality_score', 0):.1f}</code>{quant_part}{age_part}{tags_part}"
+                f"• X Score: <code>{p.get('x_virality_score', 0):.1f}</code>{quant_part}{age_part}{tags_part}{unchecked}"
             )
             overview = _brief_overview(
                 p.get("why_it_matters"),
@@ -315,6 +320,17 @@ def send_telegram_message(
                 },
                 timeout=20,
             )
+            if resp.status_code == 400:
+                # Rejected formatting would fail the same way in every cycle, so send this part as plain text.
+                resp = http.post(
+                    api_url,
+                    json={
+                        "chat_id": chat_id,
+                        "text": strip_html(chunk)[:TELEGRAM_MAX_MSG_LEN],
+                        "disable_web_page_preview": True,
+                    },
+                    timeout=20,
+                )
             if not resp.ok:
                 log.warning(
                     "Telegram sendMessage HTTP %s: %s",
@@ -372,6 +388,16 @@ def send_telegram_document(
         return False
 
 
+def telegram_target(bot_token: str | None = None, chat_id: str | None = None) -> tuple[str, str] | None:
+    """Return `(token, chat)` when digests should go to Telegram, else `None`."""
+    enabled = os.getenv("ENABLE_TELEGRAM_NOTIFY", "true").strip().lower() in ("1", "true", "yes", "on")
+    if not enabled and bot_token is None:
+        return None
+    token = (bot_token if bot_token is not None else os.getenv("TELEGRAM_BOT_TOKEN", "")).strip()
+    target_chat = (chat_id if chat_id is not None else os.getenv("TELEGRAM_CHAT_ID", "")).strip()
+    return (token, target_chat) if token and target_chat else None
+
+
 def duplicate_output_to_telegram(
     payload: dict[str, Any],
     dashboard_md: str,
@@ -381,15 +407,11 @@ def duplicate_output_to_telegram(
     send_documents: bool | None = None,
     session: Any | None = None,
 ) -> bool:
-    enabled = os.getenv("ENABLE_TELEGRAM_NOTIFY", "true").strip().lower() in ("1", "true", "yes", "on")
-    if not enabled and bot_token is None:
+    target = telegram_target(bot_token, chat_id)
+    if target is None:
+        log.info("Telegram delivery is off or TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID is not set; skipping.")
         return False
-
-    token = (bot_token if bot_token is not None else os.getenv("TELEGRAM_BOT_TOKEN", "")).strip()
-    target_chat = (chat_id if chat_id is not None else os.getenv("TELEGRAM_CHAT_ID", "")).strip()
-    if not token or not target_chat:
-        log.info("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set; skipping Telegram delivery.")
-        return False
+    token, target_chat = target
 
     if send_documents is None:
         send_documents = os.getenv("SEND_TELEGRAM_DOCUMENTS", "true").strip().lower() in (

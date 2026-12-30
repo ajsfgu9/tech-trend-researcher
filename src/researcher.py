@@ -35,7 +35,7 @@ from src.security_utils import (
 from src.similarity import EmbeddingEngine
 from src.specialist_convergence import detect_specialist_convergence
 from src.state_store import StateStore
-from src.telegram_notifier import duplicate_output_to_telegram
+from src.telegram_notifier import duplicate_output_to_telegram, telegram_target
 from src.trend_detector import detect_external_trends
 
 log = logging.getLogger("tech-trend-researcher")
@@ -392,6 +392,8 @@ def run_pipeline(
     for cluster in display_trends[:max_llm_trend_analyses]:
         cluster.llm_analysis = llm.analyze_external_trend(cluster)
 
+    alerts_started_utc = datetime.now(timezone.utc).isoformat()
+
     # Step 4A: Track 2A — Discovery-first Utility, hard dense fit gate, TTL verdict cache & fail-closed MMR
     db_matches = match_db_items_to_external_trends(
         external_trends=all_external_trends,
@@ -505,12 +507,15 @@ def run_pipeline(
         mode=0o600,
     )
 
-    duplicate_output_to_telegram(
+    delivered = duplicate_output_to_telegram(
         payload=payload,
         dashboard_md=dashboard_md,
         trigger_reason=trigger_reason,
         session=telegram_session,
     )
+    if not delivered and telegram_target() is not None:
+        log.error("Telegram did not accept the whole digest; its alerts stay eligible for the next run.")
+        state_store.forget_alerts_since(alerts_started_utc)
 
     state_store.prune_old_snapshots(retain_days=30)
 
