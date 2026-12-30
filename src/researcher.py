@@ -23,6 +23,7 @@ from src.models import (
     ExternalTrendCluster,
     MarketCatalyst,
     SourceDBConfig,
+    get_platform_causal_layer,
 )
 from src.previral_x import _url_dedup_key
 from src.security_utils import (
@@ -37,6 +38,8 @@ from src.similarity import EmbeddingEngine
 from src.specialist_convergence import detect_specialist_convergence
 from src.state_store import StateStore
 from src.telegram_notifier import (
+    TELEGRAM_MAX_FAILURES,
+    TELEGRAM_MAX_MATCHES,
     TELEGRAM_MAX_TRENDS,
     duplicate_output_to_telegram,
     format_telegram_delta_html,
@@ -96,17 +99,32 @@ def _select_diverse_display_trends(
     return selected
 
 
-def _output1_trend_key(trend_dict: dict[str, Any]) -> str:
-    """Stable identity key for an Output 1 trend cluster across 10-minute scans."""
-    sources = trend_dict.get("sources") or []
-    for src in sources:
-        url = str(src.get("url") or "").strip() if isinstance(src, dict) else ""
-        if url:
-            key = _url_dedup_key(url)
-            if key:
-                return key
-    label = " ".join(str(trend_dict.get("label") or "").lower().split())
-    return f"label:{label}" if label else ""
+def _is_artifact(signal: ExternalSignal) -> bool:
+    return get_platform_causal_layer(signal.platform) == "L1"
+
+
+def _output1_trend_keys(trend: ExternalTrendCluster) -> list[str]:
+    """Links that stand for a trend: its lead, which the message shows, and every thread or article about it.
+
+    A repository, model or paper page further down is left out, because one trend can group unrelated ones."""
+    reports = [s for s in trend.signals[1:] if not _is_artifact(s)]
+    keys = [_url_dedup_key(s.url) for s in trend.signals[:1] + reports]
+    return [k for k in dict.fromkeys(keys) if k] or [f"label:{' '.join(trend.label.lower().split())}"]
+
+
+def _is_known_trend(trend: ExternalTrendCluster, reported: dict[str, str]) -> bool:
+    """A story stays known when another of its sites takes the lead. A new repository, model or paper is news."""
+    keys = _output1_trend_keys(trend)
+    if trend.signals and _is_artifact(trend.signals[0]):
+        keys = keys[:1]
+    return any(k in reported for k in keys)
+
+
+def _shown_or_known(keys: list[str], shown: int, reported: dict[str, str]) -> list[str]:
+    """Keys a full digest marks as reported: the ones it lists and those listed before.
+
+    The rest has never been in a message, so it stays new and follows in the next update."""
+    return keys[:shown] + [k for k in keys[shown:] if k in reported]
 
 
 def _llm_failure_key(fail: dict[str, Any]) -> str:
@@ -540,19 +558,20 @@ def run_pipeline(
     # - On fast 10-minute scans in between: send a clean Delta update ONLY when something new was added (silent otherwise).
     uses_telegram = telegram_target() is not None
     digest_state = state_store.get_telegram_digest_state(now_utc=run_now)
+    reported_o1 = digest_state["reported_output1"]
+    reported_2a = digest_state["reported_track2a"]
+    reported_fail = digest_state["reported_failures"]
     last_full_dt = parse_timestamp_utc(digest_state.get("last_full_digest_at_utc"))
     full_interval_h = float(full_digest_interval_hours)
     full_due = (
-        not telegram_delta_updates
-        or full_interval_h <= 0.0
+        full_interval_h <= 0.0
         or last_full_dt is None
         or (run_now - last_full_dt).total_seconds() >= full_interval_h * 3600.0
     )
 
-    top_out1 = display_trend_dicts[:TELEGRAM_MAX_TRENDS]
-    out1_keys = [_output1_trend_key(tr) for tr in top_out1 if _output1_trend_key(tr)]
-    t2a_keys = [_url_dedup_key(str(m.get("url") or "")) for m in matches if m.get("url")]
-    fail_keys = [_llm_failure_key(f) for f in all_llm_verification_failures if _llm_failure_key(f)]
+    shown_trends = display_trends[:TELEGRAM_MAX_TRENDS]
+    t2a_keys = [_url_dedup_key(str(m.get("url") or "")) for m in matches]
+    fail_keys = [_llm_failure_key(f) for f in all_llm_verification_failures]
 
     if not uses_telegram:
         payload["telegram_notification_mode"] = "disabled"
@@ -569,31 +588,25 @@ def run_pipeline(
             state_store.forget_alerts_since(alerts_started_utc)
         else:
             state_store.record_telegram_digest_state(
-                output1_keys=out1_keys,
-                track2a_keys=t2a_keys,
-                failure_keys=fail_keys,
+                output1_keys=[k for t in shown_trends for k in _output1_trend_keys(t)],
+                track2a_keys=_shown_or_known(t2a_keys, TELEGRAM_MAX_MATCHES, reported_2a),
+                failure_keys=_shown_or_known(fail_keys, TELEGRAM_MAX_FAILURES, reported_fail),
                 mark_full_digest=True,
                 now_utc=run_now,
             )
+    elif not telegram_delta_updates:
+        # Nothing is sent before the next full digest, so alerts found now must stay eligible for it.
+        payload["telegram_notification_mode"] = "silent_until_full_digest"
+        state_store.forget_alerts_since(alerts_started_utc)
     else:
-        reported_o1 = digest_state["reported_output1"]
-        reported_2a = digest_state["reported_track2a"]
-        reported_fail = digest_state["reported_failures"]
-
-        new_output1 = [
-            (rank, tr)
-            for rank, tr in enumerate(top_out1, start=1)
-            if _output1_trend_key(tr) and _output1_trend_key(tr) not in reported_o1
-        ]
+        new_output1 = [(rank, t) for rank, t in enumerate(shown_trends, start=1) if not _is_known_trend(t, reported_o1)]
         new_track2a = [
             (rank, m)
-            for rank, m in enumerate(matches, start=1)
-            if m.get("url") and _url_dedup_key(str(m.get("url") or "")) not in reported_2a
+            for rank, (m, key) in enumerate(zip(matches, t2a_keys), start=1)
+            if key and key not in reported_2a
         ]
         new_failures = [
-            f
-            for f in all_llm_verification_failures
-            if _llm_failure_key(f) and _llm_failure_key(f) not in reported_fail
+            f for f, key in zip(all_llm_verification_failures, fail_keys) if key and key not in reported_fail
         ]
         has_changes = bool(
             new_output1 or new_track2a or catalyst_matches or previral_picks or specialist_conv or new_failures
@@ -607,7 +620,7 @@ def run_pipeline(
                 generated_at_utc=payload["generated_at_utc"],
                 trigger_reason=trigger_reason,
                 llm_chain=payload["llm_chain"],
-                new_output1=new_output1,
+                new_output1=[(rank, t.to_dict()) for rank, t in new_output1],
                 new_track2a=new_track2a,
                 new_catalysts=catalyst_matches,
                 new_previral=previral_picks,
@@ -620,12 +633,11 @@ def run_pipeline(
                 log.error("Telegram did not accept the delta update; its alerts stay eligible for the next run.")
                 state_store.forget_alerts_since(alerts_started_utc)
             else:
+                # Only what the update lists is reported. The rest follows in the next one.
                 state_store.record_telegram_digest_state(
-                    output1_keys=[_output1_trend_key(tr) for _, tr in new_output1 if _output1_trend_key(tr)],
-                    track2a_keys=[
-                        _url_dedup_key(str(m.get("url") or "")) for _, m in new_track2a if m.get("url")
-                    ],
-                    failure_keys=[_llm_failure_key(f) for f in new_failures if _llm_failure_key(f)],
+                    output1_keys=[k for _, t in new_output1 for k in _output1_trend_keys(t)],
+                    track2a_keys=[t2a_keys[rank - 1] for rank, _ in new_track2a[:TELEGRAM_MAX_MATCHES]],
+                    failure_keys=[_llm_failure_key(f) for f in new_failures[:TELEGRAM_MAX_FAILURES]],
                     mark_full_digest=False,
                     now_utc=run_now,
                 )

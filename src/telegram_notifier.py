@@ -18,6 +18,7 @@ log = logging.getLogger(__name__)
 TELEGRAM_MAX_MSG_LEN = 3900
 TELEGRAM_MAX_TRENDS = 8
 TELEGRAM_MAX_MATCHES = 6
+TELEGRAM_MAX_FAILURES = 8
 
 
 def _esc(value: Any) -> str:
@@ -274,10 +275,10 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
             ]
         )
         picked_in_2b = {p.get("url") for p in out2.get("previral_standalone_picks") or []}
-        for fail in llm_failures[:8]:
+        for fail in llm_failures[:TELEGRAM_MAX_FAILURES]:
             lines.extend(_render_llm_failure_lines(fail, picked_in_2b))
-        if len(llm_failures) > 8:
-            lines.append(f"<i>…and {len(llm_failures) - 8} more held verification failure(s) in JSON/Markdown report.</i>")
+        if len(llm_failures) > TELEGRAM_MAX_FAILURES:
+            lines.append(f"<i>…and {len(llm_failures) - TELEGRAM_MAX_FAILURES} more held verification failure(s) in JSON/Markdown report.</i>")
             lines.append("")
 
     previral_picks = out2.get("previral_standalone_picks") or []
@@ -323,13 +324,15 @@ def format_telegram_delta_html(
     new_llm_failures: list[dict[str, Any]] | None = None,
     full_digest_interval_hours: float = 3.0,
 ) -> str:
-    """Format a clean, compact delta Telegram alert listing ONLY what was newly added on this scan."""
-    out1_added = new_output1 or []
-    t2a_added = new_track2a or []
+    """Format a clean, compact delta Telegram alert listing ONLY what the reader has not been shown yet."""
+    out1_added = (new_output1 or [])[:TELEGRAM_MAX_TRENDS]
+    t2a_added = (new_track2a or [])[:TELEGRAM_MAX_MATCHES]
     cat_added = new_catalysts or []
     pv_added = new_previral or []
     conv_added = new_convergence or []
-    fail_added = new_llm_failures or []
+    fail_added = (new_llm_failures or [])[:TELEGRAM_MAX_FAILURES]
+    t2a_waiting = len(new_track2a or []) - len(t2a_added)
+    fail_waiting = len(new_llm_failures or []) - len(fail_added)
 
     total_added = (
         len(out1_added) + len(t2a_added) + len(cat_added) + len(pv_added) + len(conv_added) + len(fail_added)
@@ -347,7 +350,7 @@ def format_telegram_delta_html(
                 "",
             ]
         )
-        for rank, tr in out1_added[:TELEGRAM_MAX_TRENDS]:
+        for rank, tr in out1_added:
             lines.extend(_render_trend_lines(rank, tr, prefix="🆕 "))
 
     if t2a_added:
@@ -357,10 +360,10 @@ def format_telegram_delta_html(
                 "",
             ]
         )
-        for rank, m in t2a_added[:TELEGRAM_MAX_MATCHES]:
+        for rank, m in t2a_added:
             lines.extend(_render_track2a_match_lines(m, rank=rank, icon="🆕"))
-        if len(t2a_added) > TELEGRAM_MAX_MATCHES:
-            lines.append(f"<i>…and {len(t2a_added) - TELEGRAM_MAX_MATCHES} more new match(es) in dashboard/JSON.</i>")
+        if t2a_waiting:
+            lines.append(f"<i>…and {t2a_waiting} more new match(es) follow in the next update.</i>")
             lines.append("")
 
     if cat_added:
@@ -376,8 +379,11 @@ def format_telegram_delta_html(
             ]
         )
         picked_in_2b = {p.get("url") for p in pv_added}
-        for fail in fail_added[:8]:
+        for fail in fail_added:
             lines.extend(_render_llm_failure_lines(fail, picked_in_2b))
+        if fail_waiting:
+            lines.append(f"<i>…and {fail_waiting} more held verification failure(s) follow in the next update.</i>")
+            lines.append("")
 
     if pv_added:
         lines.extend(

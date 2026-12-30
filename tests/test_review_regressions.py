@@ -37,7 +37,7 @@ from src.previral_x import (
     _story_lead,
     select_previral_standalone_picks,
 )
-from src.researcher import run_pipeline
+from src.researcher import _is_known_trend, _output1_trend_keys, run_pipeline
 from src.scoring_backtest import _make_snapshot_signal_id, run_scoring_backtest
 from src.similarity import EmbeddingEngine, compute_tfidf_sparse, weighted_lexical_overlap
 from src.specialist_convergence import detect_specialist_convergence
@@ -787,6 +787,68 @@ def test_dual_cadence_10m_delta_updates_and_periodic_full_ranked_digest(tmp_path
     assert "HBM4 hybrid bonding stack" in tg5.received
     assert "Silicon photonics transceiver" in tg5.received
     assert "Glass interposer warpage" in tg5.received
+
+
+def _scan(tmp_path: Any, rows: list[dict[str, Any]], minute: int, **kw: Any) -> tuple[str, str]:
+    """One scan `minute` minutes from now: what kind of message went out, and its text."""
+    telegram = _Telegram()
+    payload = _run(tmp_path, rows, telegram_session=telegram, now_utc=NOW + timedelta(minutes=minute), **kw)
+    return payload["telegram_notification_mode"], telegram.received
+
+
+@pytest.mark.usefixtures("telegram_on")
+@pytest.mark.parametrize("first_message", ["full_digest", "delta_update"])
+@pytest.mark.parametrize(("llm_answer", "fit"), [(None, 6), ('{"error": "overloaded"}', 8)])
+def test_what_does_not_fit_in_a_message_follows_in_the_next(tmp_path, first_message: str, llm_answer: str | None, fit: int) -> None:
+    """10 articles match at once. A message lists 6 matches, or 8 checks held by an LLM outage."""
+    topics = (
+        "hbm4 bonding", "photonics transceiver", "glass interposer", "qubit surface", "robot gripper",
+        "lithium anode", "fusion magnet", "compiler kernel", "crispr editing", "euv pellicle",
+    )
+    rows = [
+        {"url": f"https://lab{i}.example/{i}", "source": f"RSS / Lab{i}", "title": f"{t} result measured", "specific_tech": t,
+         "published_at": _iso(100), "created_at": _iso(100), "relevance_score": 8.5}
+        for i, t in enumerate(topics)
+    ]
+    threads = [
+        _signal(i, "hacker_news", f"{t} result explained", f"https://n.example/{i}", score=900.0 - 80 * i)
+        for i, t in enumerate(topics)
+    ]
+    kw = {"llm_client": _llm(lambda _p: llm_answer)} if llm_answer else {}
+    if first_message == "delta_update":
+        assert _scan(tmp_path, rows, 0, external_signals_override=[], **kw)[0] == "full_digest"
+    scans = [_scan(tmp_path, rows, minute, external_signals_override=threads, **kw) for minute in (10, 20, 30)]
+    assert [mode for mode, _ in scans] == [first_message, "delta_update", "silent_no_change"]
+    listed = [{t for t in topics if f"{t} result measured" in text} for _, text in scans]
+    assert [len(x) for x in listed] == [fit, 10 - fit, 0]
+    assert listed[0] | listed[1] == set(topics)
+
+
+def test_a_known_story_is_not_announced_again_but_a_new_model_is() -> None:
+    """Threads and articles in a trend are about one story. Models and repositories in one can be unrelated."""
+    thread, article = (_signal(p, p, "Glass core", f"https://{p}.example/glass") for p in ("lobsters", "techmeme"))
+    glm, deepseek = (_signal(m, "hf_trending_models", m, f"https://huggingface.co/{m}") for m in ("z/GLM", "d/V5"))
+
+    def known(shown: list[ExternalSignal], now: list[ExternalSignal]) -> bool:
+        reported = _output1_trend_keys(ExternalTrendCluster("c", shown[0].title, signals=shown))
+        return _is_known_trend(ExternalTrendCluster("c", now[0].title, signals=now), dict.fromkeys(reported, "now"))
+
+    assert known([thread, article], [article, thread])
+    assert known([thread], [article, thread])
+    assert known([glm, thread], [thread, glm])
+    assert not known([glm], [deepseek, glm])
+    assert not known([glm, deepseek], [deepseek, glm])
+
+
+@pytest.mark.usefixtures("telegram_on")
+def test_alerts_wait_for_the_digest_when_updates_are_switched_off(tmp_path) -> None:
+    off = {"telegram_delta_updates": False}
+    assert _scan(tmp_path, [], 0, **off)[0] == "full_digest"
+    (tmp_path / "hw.db").unlink()  # the article arrives after the digest
+    assert _scan(tmp_path, [GLASS], 10, **off) == ("silent_until_full_digest", "")
+    mode, text = _scan(tmp_path, [GLASS], 180, **off)
+    assert mode == "full_digest"
+    assert "Glass Core Interposer" in text
 
 
 def test_a_hanging_llm_cannot_block_the_run_for_hours(monkeypatch) -> None:
