@@ -27,7 +27,10 @@ Multi-database technological discovery & pre-viral X qualification engine built 
        - **Legacy / Paid Social APIs**: Reddit OAuth is retired/disabled by default (`ENABLE_REDDIT_COLLECTOR=false`); X API v2 stays cleanly skipped when `X_BEARER_TOKEN` is blank.
 2. **Read-Only Multi-DB Bridge (`src/db_bridge.py`, `src/time_utils.py`)**:
    - Reads all 3 bot SQLite databases across schema variants (`hardware_domain`/`stack_layer`, `ai_revolution_thesis`/`ai_stack_thesis`) and parses heterogeneous timestamps (RFC 2822 RSS `pubDate`, ISO-8601, scraped human dates, Unix epochs) into UTC.
-   - Works directly with the 3 bots' existing **Docker named volumes** mounted `:ro` via safe temporary WAL snapshots when needed.
+   - Reads the databases **in place** from the 3 bots' existing Docker named volumes mounted `:ro`, whether a bot is running, was killed or was stopped. Only a WAL that cannot be used in place is copied to a private snapshot first, which is checked for a checkpoint during the copy.
+   - Reports per bot what is wrong with its feed in the dashboard and the Telegram digest: `stale:<age>` when a bot has been silent for `BOT_STALE_MINUTES` or writes to another file than the configured one, `llm_down:<age>` when its LLM does not answer (the bots report this, their backlog and failing sources in `bot_state`), and when `MAX_DB_ROWS_PER_BOT` cuts the lookback window short.
+   - Rescans when a bot stores new rows, at most every `DB_CHANGE_MIN_GAP_MINUTES`. Rows count as seen once a scan got through them, so a failed scan is repeated.
+   - Does not take a scraped page without a date for a fresh one: the bots leave `published_at` blank when they cannot tell its age.
 3. **Exact Artifact Linking, Order-Independent UPGMA Clustering & Dependence-Discounted Empirical-Bayes Confidence (`src/similarity.py`, `src/trend_detector.py`)**:
    - Links external signals referencing the **exact same canonical URL or arXiv paper ID** (across `arxiv.org` and `huggingface.co/papers`, plus case-insensitive `github.com`/`huggingface.co` paths) at similarity `1.0` before UPGMA clustering so cross-platform corroboration is never missed due to paraphrased titles.
    - Clusters external signals using **Average-Linkage Agglomerative Clustering (UPGMA)** so merges depend strictly on pairwise similarity rather than arrival speed.

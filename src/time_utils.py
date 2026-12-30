@@ -275,6 +275,8 @@ def resolve_item_freshness_utc(
     - Ages an accepted future stamp (a local time zone read as UTC) from the time the bot stored the item.
     - Fails CLOSED when `published_at` is non-empty and unparseable, or when both
       `published_at` and `created_at` are missing/unparseable.
+    - Fails CLOSED for a scraped web page without `published_at`: the bots leave it blank when a page they
+      see for the first time shows no date, so `created_at` says nothing about its age.
     - Rejects old scraped web pages or re-dated feed items when the URL itself encodes
       a stale exact-day date (allowing a 12h timezone cushion) or stale month/year ID.
     """
@@ -285,6 +287,7 @@ def resolve_item_freshness_utc(
     pub_placeholder = is_placeholder_timestamp(published_at)
     pub_dt = None if pub_placeholder else parse_timestamp_utc(published_at)
     created_dt = parse_timestamp_utc(created_at)
+    is_scraped = (source_type or "").strip().lower() == "scraped_web"
 
     # Non-empty published_at that could not be parsed: fail closed so stale formats never slip through
     if not pub_placeholder and pub_dt is None:
@@ -300,7 +303,7 @@ def resolve_item_freshness_utc(
         effective_dt = min(pub_dt, created_dt) if created_dt and pub_dt > now else pub_dt
     else:
         # published_at was blank/placeholder: allow fallback ONLY to a valid fresh created_at
-        if created_dt is None:
+        if created_dt is None or is_scraped:
             return False, None, None, "missing_timestamp"
         if created_dt > future_cutoff:
             age_h = (now - created_dt).total_seconds() / 3600.0
@@ -313,7 +316,6 @@ def resolve_item_freshness_utc(
     # Guard against scraped webpages or re-dated feeds whose canonical URL encodes a stale date
     url_upper_dt, url_precision = _extract_url_date_upper_bound_with_precision(url)
     if url_upper_dt is not None:
-        is_scraped = (source_type or "").strip().lower() == "scraped_web"
         if (
             (is_scraped and url_upper_dt < cutoff)
             or (url_precision == "day" and url_upper_dt < cutoff - timedelta(hours=12))

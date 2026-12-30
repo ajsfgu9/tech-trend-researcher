@@ -35,10 +35,15 @@ def run_autonomous_daemon(
     db_watch_poll_seconds: int = 15,
     heartbeat_path: str = "/app/data/heartbeat.txt",
     max_cycles: int | None = None,
+    db_change_min_gap_minutes: float = 5.0,
 ) -> None:
-    """Run pipeline on multi-DB changes and fixed time intervals without crashing on transient errors."""
+    """Run pipeline on multi-DB changes and fixed time intervals without crashing on transient errors.
+
+    Three bots store rows every few minutes, so rows that arrive within `db_change_min_gap_minutes` of the
+    last run wait and share the next one. Otherwise every scan would start as soon as the previous one ends."""
     interval_sec = max(10.0, float(schedule_interval_minutes) * 60.0)
     poll_sec = max(1.0, float(db_watch_poll_seconds))
+    change_gap_sec = max(0.0, float(db_change_min_gap_minutes) * 60.0)
     stop_event = threading.Event()
 
     def _handle_signal(signum: int, _frame: object) -> None:
@@ -61,33 +66,39 @@ def run_autonomous_daemon(
             return False
 
     log.info(
-        "Starting autonomous dual-trigger daemon (time_interval=%dm, db_poll=%ds, dbs=%d)",
+        "Starting autonomous dual-trigger daemon (time_interval=%dm, db_poll=%ds, db_change_gap=%gm, dbs=%d)",
         schedule_interval_minutes,
         db_watch_poll_seconds,
+        db_change_min_gap_minutes,
         len(watcher.db_configs),
     )
 
-    watcher.check_and_mark_changed(force_inspect=True)
-    _safe_run("startup")
+    def _run_and_mark(reason: str, watermark: str | None) -> None:
+        # Rows count as seen only once a run got through them.
+        if _safe_run(reason):
+            watcher.mark_processed(watermark)
+
+    _, sig = watcher.detect_change(force_inspect=True)
+    _run_and_mark("startup", sig)
     touch_heartbeat(heartbeat_path)
-    last_scheduled_ts = time.monotonic()
+    last_run_ts = time.monotonic()
 
     cycles = 0
     while not stop_event.is_set() and (max_cycles is None or cycles < max_cycles):
         if stop_event.wait(timeout=poll_sec):
             break
         cycles += 1
-        now_mono = time.monotonic()
+        since_last_run = time.monotonic() - last_run_ts
 
-        changed, sig = watcher.check_and_mark_changed()
-        if changed:
+        changed, sig = watcher.detect_change()
+        if changed and since_last_run >= min(change_gap_sec, interval_sec):
             log.info("Upstream DB change detected (%s); triggering pipeline.", sig)
-            _safe_run(f"db_change:{sig}")
-            last_scheduled_ts = time.monotonic()
-        elif (now_mono - last_scheduled_ts) >= interval_sec:
+            _run_and_mark(f"db_change:{sig}", sig)
+            last_run_ts = time.monotonic()
+        elif since_last_run >= interval_sec:
             log.info("Scheduled timer fired (interval=%dm).", schedule_interval_minutes)
-            _safe_run("scheduled_timer")
-            last_scheduled_ts = time.monotonic()
+            _run_and_mark("scheduled_timer", sig)
+            last_run_ts = time.monotonic()
 
         touch_heartbeat(heartbeat_path)
 

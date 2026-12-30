@@ -15,8 +15,8 @@ services:
     volumes:
       - researcher-data:/app/data
       # Read-only external named volumes from the 3 existing bots.
-      # No need to convert your 3 bots to bind mounts: db_bridge.py safely
-      # snapshots WAL files into private /tmp when a mount is :ro or cross-UID.
+      # No need to convert your 3 bots to bind mounts: db_bridge.py reads the
+      # databases in place, also while a bot writes to them.
       - ai_hardware_bot_data:/data/ai_hardware_bot:ro
       - frontier_deeptech_bot_data:/data/frontier_deeptech_bot:ro
       - ai_software_stack_bot_data:/data/ai_software_stack_quantum_bot:ro

@@ -12,7 +12,13 @@ from typing import Any
 from dotenv import load_dotenv
 
 from src.autonomous_daemon import run_autonomous_daemon, touch_heartbeat
-from src.db_bridge import MultiDBStateWatcher, load_all_bot_databases, parse_source_db_specs
+from src.db_bridge import (
+    DEFAULT_BOT_STALE_MINUTES,
+    DEFAULT_MAX_ROWS_PER_BOT,
+    MultiDBStateWatcher,
+    load_all_bot_databases,
+    parse_source_db_specs,
+)
 from src.external_collectors import collect_all_external_signals
 from src.llm_client import DualLLMClient
 from src.market_catalysts import retrieve_catalyst_db_context
@@ -194,9 +200,10 @@ def _render_dashboard_markdown(payload: dict[str, Any]) -> str:
             f"{st['items_collected']} | {escape_markdown_cell(st.get('detail') or '-', max_len=140)} |"
         )
     for name, info in (health.get("bot_databases") or {}).items():
+        detail = escape_markdown_cell(info.get("detail"), max_len=200)
         lines.append(
             f"| Bot DB | `{escape_markdown_cell(name)}` | `{escape_markdown_cell(info['status'])}` | "
-            f"{info['loaded_items']} | `{escape_markdown_cell(info['configured_path'])}` |"
+            f"{info['loaded_items']} | {f'{detail} · ' if detail else ''}`{escape_markdown_cell(info['configured_path'])}` |"
         )
 
     lines.extend(["", "## Output 1: Live External Trends", ""])
@@ -399,6 +406,8 @@ def run_pipeline(
     external_signals_override: list[ExternalSignal] | None = None,
     market_catalysts_override: list[MarketCatalyst] | None = None,
     auto_detect_single_db: bool = True,
+    max_db_rows_per_bot: int = DEFAULT_MAX_ROWS_PER_BOT,
+    bot_stale_minutes: float = DEFAULT_BOT_STALE_MINUTES,
     trigger_reason: str = "manual",
     telegram_session: Any | None = None,
     now_utc: datetime | None = None,
@@ -447,6 +456,8 @@ def run_pipeline(
         lookback_hours=db_lookback_hours,
         min_relevance=min_db_relevance,
         auto_detect_single_db=auto_detect_single_db,
+        max_rows_per_bot=max_db_rows_per_bot,
+        stale_minutes=bot_stale_minutes,
     )
     log.info(
         "Loaded %d classified DB items across %d bot database(s).",
@@ -813,6 +824,8 @@ def main() -> None:
             llm_client=llm_client,
             embedding_engine=embedder,
             auto_detect_single_db=auto_detect,
+            max_db_rows_per_bot=int(os.getenv("MAX_DB_ROWS_PER_BOT", str(DEFAULT_MAX_ROWS_PER_BOT))),
+            bot_stale_minutes=float(os.getenv("BOT_STALE_MINUTES", str(DEFAULT_BOT_STALE_MINUTES))),
             trigger_reason=reason,
         )
 
@@ -831,6 +844,7 @@ def main() -> None:
         watcher=watcher,
         schedule_interval_minutes=int(os.getenv("SCHEDULE_INTERVAL_MINUTES", "10")),
         db_watch_poll_seconds=int(os.getenv("DB_WATCH_POLL_SECONDS", "15")),
+        db_change_min_gap_minutes=float(os.getenv("DB_CHANGE_MIN_GAP_MINUTES", "5")),
         heartbeat_path=hb_file,
     )
 
