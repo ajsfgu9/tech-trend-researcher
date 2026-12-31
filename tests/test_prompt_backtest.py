@@ -12,7 +12,6 @@ import pytest
 
 from src import prompt_backtest
 from src.llm_client import DualLLMClient
-from src.models import BotDBItem
 from src.state_store import StateStore
 
 TOPICS = [
@@ -57,8 +56,9 @@ def test_both_prompts_and_models_judge_the_same_items_and_nothing_is_saved(bot, 
     calls: list[tuple[str, bool, list[str]]] = []
 
     def answer(self: DualLLMClient, system_prompt: str, user_prompt: str, max_retries: int | None = None) -> dict[str, Any] | None:
-        is_old = "tickers ($NVDA" in system_prompt
-        assert is_old == ("Cashtags: $NVDA" in user_prompt) and is_old != ("Source summary:" in user_prompt)
+        is_old = "Primary research/specialist edge" in system_prompt
+        assert is_old == ("Source: RSS / Lab (rss)" in user_prompt)
+        assert user_prompt.startswith(f"Evaluate these {len(_ids(user_prompt))} fresh") and '"picks": [' in user_prompt
         ids = _ids(user_prompt)
         calls.append((self.openrouter_model, is_old, ids))
         if self.openrouter_model == "older/model" and len(ids) == 2:
@@ -77,27 +77,15 @@ def test_both_prompts_and_models_judge_the_same_items_and_nothing_is_saved(bot, 
 
     out = capsys.readouterr().out
     assert "8 stored items in 2 lists, 8 LLM calls" in out
-    assert "list 2 of 2: left out, no answer for old prompt, OpenRouter (older/model)" in out
+    assert "list 2 of 2: left out, no answer for PR #28 prompt, OpenRouter (older/model)" in out
     rows = {line.split(")")[0]: re.findall(r"\d+ of \d+", line) for line in out.splitlines() if "%" in line and " of " in line}
-    assert rows["old prompt, OpenRouter (live/model"] == ["0 of 3", "2 of 3"]
+    assert rows["PR #28 prompt, OpenRouter (live/model"] == ["0 of 3", "2 of 3"]
     assert rows["today's prompt, OpenRouter (live/model"] == ["3 of 3", "0 of 3"]
-    assert out.index("Picked only by: old prompt") < out.index("GaN traction inverter") < out.index("Picked only by: today's prompt")
+    assert out.index("Picked only by: PR #28 prompt") < out.index("GaN traction inverter") < out.index("Picked only by: today's prompt")
     assert "test-key" not in out
     with bot._connect() as conn:
         for table in ("previral_history", "previral_evaluations", "embedding_cache", "pipeline_state"):
             assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0, table
-
-
-def test_old_ticker_hints_ignore_lookalike_words() -> None:
-    def hints(title: str) -> str:
-        return prompt_backtest._old_tickers(BotDBItem(
-            bot_name="b", item_id=1, composite_id="b:1", url="https://example.com", title=title, source="s", source_type="rss",
-            published_at="", created_at="", domain="", bottleneck_addressed="", specific_tech="", relevance_score=9.0,
-            why_it_matters="", thesis="", raw_summary="",
-        ))
-
-    assert hints("Meta-learning for robot arms with a meta analysis") == "-"
-    assert hints("TSMC CoWoS-L for NVIDIA Rubin; Meta buys Arm-based servers") == "$NVDA $TSM $META $ARM"
 
 
 def test_without_a_key_it_stops_with_a_clear_message(bot, monkeypatch) -> None:

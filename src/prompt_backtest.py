@@ -1,11 +1,13 @@
-"""Track 2B prompt test: is it the prompt or the model that decides how many arXiv papers get through?
+"""Track 2B prompt test: how does a change of the prompt change the picks, for papers and for everything else?
 
-Sends the same stored items through the prompt from before PR #28 and through today's prompt, and compares what the
-LLM picks. Uses the bot's own LLM key, sends no alert and saves no result. Run it next to the live bot:
+Sends the same stored items through the prompt that PR #28 brought and through today's prompt, and compares what the
+LLM picks. The PR #28 prompt showed the source and up to 1,400 characters of its text, so papers came with far more
+proof than a news link; today's prompt gives every item the same room and leaves the source out. Uses the bot's own
+LLM key, sends no alert and saves no result. Run it next to the live bot:
 
     docker compose exec tech-trend-researcher python -m src.prompt_backtest
 
-    # Also run both prompts on the model used before PR #28
+    # Also run both prompts on a second model, such as the one used before PR #28
     docker compose exec tech-trend-researcher python -m src.prompt_backtest --also-model deepseek/deepseek-v4-flash
 
 Same model, different share of arXiv: the prompt did it. Same prompt, different share: the model did it.
@@ -15,62 +17,22 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 from datetime import datetime, timezone
 from typing import Any
 
 from dotenv import load_dotenv
 
 from src.db_bridge import load_all_bot_databases, parse_source_db_specs
-from src.llm_client import DualLLMClient
+from src.llm_client import DualLLMClient, _format_source_summary
 from src.models import BotDBItem
 from src.previral_x import select_previral_standalone_picks
 from src.scoring_backtest import _StoredEmbeddings
+from src.security_utils import sanitize_single_line
 from src.similarity import EmbeddingEngine
 from src.state_store import StateStore
 from src.trend_detector import _extract_arxiv_id
 
 LIST_SIZE = 6  # a list gives at most 3 picks, so longer lists would hide how much a prompt accepts
-
-# The ticker hints of the old prompt, in their old order
-OLD_TICKER_NAMES = {
-    "$NVDA": r"nvidia|blackwell|rubin|cuda|nvlink",
-    "$TSM": r"tsmc|cowos|cowos-l|cowos-s",
-    "$ASML": r"asml|high-na|euv",
-    "$AMD": r"amd|mi350|mi400",
-    "$AVGO": r"broadcom",
-    "$MU": r"micron|hbm4|hbm3e",
-    "$INTC": r"intel",
-    "$GOOG": r"google|deepmind|tpu",
-    "$META": (
-        r"meta(?:'s)?(?![a-z0-9-])(?!\s+(?:learning|analysis|analyses|heuristic|heuristics|model|models|surface|surfaces|"
-        r"material|materials|atom|atoms|data|stable|stability|bolic|bolism|static|stasis|cognitive|programming|language|"
-        r"study|studies|review|reviews)\b)"
-    ),
-    "$MSFT": r"microsoft",
-    "$AMZN": r"amazon|aws|trainium",
-    "$AAPL": r"apple",
-    "$TSLA": r"tesla|optimus",
-    "$ARM": r"arm holdings|arm cortex|arm neoverse|arm64|aarch64|armv9|armv8",
-    "$QCOM": r"qualcomm",
-    "$MRVL": r"marvell",
-    "$ALAB": r"astera",
-    "$SNPS": r"synopsys",
-    "$CDNS": r"cadence",
-    "$AMAT": r"applied materials",
-    "$LRCX": r"lam research",
-    "$IONQ": r"ionq",
-    "$RGTI": r"rigetti",
-    "$OKLO": r"oklo",
-    "$CEG": r"constellation energy",
-    "$BE": r"bloom energy",
-    "$NBIS": r"nebius",
-}
-OLD_ARM_CHIP_RE = re.compile(
-    r"(?<![a-z0-9-])arm(?:'s|-based)?\s+(?:cpu|cpus|core|cores|soc|socs|chip|chips|isa|architecture|processor|"
-    r"processors|server|servers|silicon|foundry|license|licensing|ipo)\b"
-    r"|\b(?:cpu|soc|isa|neoverse|cortex|graviton|grace)\s+arm(?![a-z0-9-])"
-)
 
 OLD_SYSTEM_PROMPT = (
     "You are a ruthless principal technology research scientist and X/Twitter (AI, Semiconductor "
@@ -83,15 +45,19 @@ OLD_SYSTEM_PROMPT = (
     "or unlocks a step-change capability.\n"
     "2. Copy-Link & DM-Share Proof Density (0-25): Concrete numbers, yield/latency/cost deltas, "
     "open weights, or visualizable chart/table proof that engineers & analysts copy-link (+20 in Phoenix), "
-    "DM-share (+5), and read to the end (click/dwell).\n"
+    "DM-share (+5), and read to the end (click/dwell). Prefer proof grounded in the Title or Source "
+    "summary; treat Bot note and Thesis as upstream bot context (discount unsupported hype, but do not "
+    "penalize a substantive technical item solely because an RSS feed provided a short or empty Source summary).\n"
     "3. Substantive Reply & Quote-Tweet Polarity (0-20): Real engineering trade-offs, architectural "
-    "shifts, or supply-chain stakes that spark strong replies (+5 / +20 mutual) and quote-tweets (+5).\n"
-    "4. Out-of-Network X Ecosystem Reach (0-15): Connects a real technical mechanism to major "
-    "ecosystems/tickers ($NVDA, $TSM, $ASML, $AMD, $AVGO, $MU, OpenAI, Anthropic, etc.) — do NOT "
-    "reward empty ticker name-dropping over substantive foundational breakthroughs.\n"
+    "shifts, or supply-chain stakes that spark strong replies (+5 / +20 mutual) and quote-tweets (+7).\n"
+    "4. Downstream Ecosystem & Industry Reach (0-15): Magnitude of real-world impact across compute "
+    "infrastructure, silicon supply chains, open-source stacks, research labs, or scientific fields — "
+    "judge purely on technological leverage, never on public stock tickers or ticker name-dropping.\n"
     "5. Pre-Viral Timing & Anti-PR Rigor (0-10): Primary research/specialist edge ahead of mainstream "
     "X saturation. HARD REJECT corporate PR, partnerships, awards, webinars, literature surveys, "
-    "minor incremental tweaks, or patch notes that trigger X's `not_interested` (-55.72) / `mute` (-58.8).\n"
+    "minor incremental tweaks, or patch notes that trigger X's `not_interested` (-61.8) / `mute` (-58.8).\n"
+    "DEDUP RULE: Never select two candidates covering the exact same underlying story or release; "
+    "pick the single strongest primary source.\n"
     "ABSOLUTE SCORE CALIBRATION (DO NOT GRADE ON A CURVE):\n"
     "- 90-100: World-media shockwave or paradigm-shifting breakthrough engineers will quote all week.\n"
     "- 75-89: High-conviction technical breakthrough with hard empirical proof primed to travel on X.\n"
@@ -103,53 +69,27 @@ OLD_SYSTEM_PROMPT = (
 )
 
 
-def _old_tickers(it: BotDBItem) -> str:
-    text = f"{it.title} {it.specific_tech} {it.bottleneck_addressed} {it.why_it_matters or ''} {it.thesis or ''}".lower()
-    tags = [tag for tag, names in OLD_TICKER_NAMES.items() if re.search(rf"(?<![a-z0-9-])(?:{names})(?![a-z0-9-])", text)]
-    if "$ARM" not in tags and OLD_ARM_CHIP_RE.search(text):
-        tags.append("$ARM")
-    return " ".join(tags[:5]) or "-"
-
-
-def _old_user_prompt(items: list[BotDBItem], context: dict[str, dict[str, Any]], max_picks: int, min_llm_score: float) -> str:
-    lines = []
-    for it in items:
-        ctx = context[it.composite_id]
-        lines.append(
-            f"- ID: {it.composite_id} | DB: {it.bot_name} | Age: {ctx['age_hours']:.1f}h | "
-            f"Source: {it.source} ({it.source_type or 'rss'}) | Rel: {it.relevance_score:.1f} | "
-            f"QuantX: {ctx['quant_previral_score']:.1f} | CohortZ: {ctx['cohort_z_score']:+.2f}σ | "
-            f"Conv: {ctx['convergence_count']}x | Novelty: {ctx['corpus_novelty_pct']}% | Cashtags: {_old_tickers(it)}\n"
-            f"  Title: {it.title}\n"
-            f"  Domain: {it.domain} | Tech: {it.specific_tech}\n"
-            f"  Bottleneck: {it.bottleneck_addressed}\n"
-            f"  Why: {it.why_it_matters[:260]}\n"
-            f"  Thesis: {it.thesis[:180]}"
-        )
-    items_block = "\n".join(lines)
+def _old_item_lines(it: BotDBItem, ctx: dict[str, Any]) -> str:
+    adjacent = str(ctx.get("adjacent_external_trend") or "").strip()
     return (
-        f"Evaluate these {len(items)} fresh (<72h) database items and select ONLY true outlier "
-        f"breakthroughs (0 to {max_picks} items; strictly require score >= {int(round(min_llm_score))}; "
-        f'return {{"picks": []}} if none unmistakably qualify):\n\n'
-        f"{items_block}\n\n"
-        "Return JSON with exact schema:\n"
-        "{\n"
-        '  "picks": [\n'
-        "    {\n"
-        '      "composite_id": "exact ID from above",\n'
-        '      "x_virality_score": 86,\n'
-        '      "target_cashtags": ["$TSM", "$NVDA"],\n'
-        '      "virality_drivers": ["short technical/X driver 1", "short driver 2"]\n'
-        "    }\n"
-        "  ]\n"
-        "}"
+        f"- ID: {it.composite_id} | DB: {it.bot_name} | Age: {ctx['age_hours']:.1f}h | "
+        f"Source: {it.source} ({it.source_type or 'rss'}) | Rel: {it.relevance_score:.1f} | "
+        f"QuantX: {ctx['quant_previral_score']:.1f} | CohortZ: {ctx['cohort_z_score']:+.2f}σ | "
+        f"Conv: {ctx['convergence_count']}x | Novelty: {ctx['corpus_novelty_pct']}%\n"
+        f"  Title: {it.title}\n"
+        f"  Domain: {it.domain} | Tech: {it.specific_tech}\n"
+        f"  Bottleneck: {it.bottleneck_addressed}\n"
+        f"  Source summary: {_format_source_summary(it.raw_summary, max_len=1400)}\n"
+        f"  Bot note (context): {sanitize_single_line(it.why_it_matters, max_len=320) or '-'}\n"
+        f"  Thesis: {sanitize_single_line(it.thesis, max_len=200) or '-'}"
+        + (f"\n  Adjacent Active Wave: {adjacent}" if adjacent else "")
     )
 
 
 class OldPromptClient(DualLLMClient):
-    """Sends the old prompt; the answer is read by today's code, as for today's prompt."""
+    """Sends the PR #28 prompt: its instructions and item texts in today's frame, which has not changed."""
 
-    _old_prompt = ""
+    _old_items = ""
 
     def score_previral_db_items_with_status(
         self,
@@ -158,11 +98,12 @@ class OldPromptClient(DualLLMClient):
         candidate_context: dict[str, dict[str, Any]] | None = None,
         min_llm_score: float = 72.0,
     ) -> tuple[list[dict[str, Any]], bool]:
-        self._old_prompt = _old_user_prompt(db_items, candidate_context or {}, max_picks, min_llm_score)
+        self._old_items = "\n".join(_old_item_lines(it, (candidate_context or {})[it.composite_id]) for it in db_items)
         return super().score_previral_db_items_with_status(db_items, max_picks, candidate_context, min_llm_score)
 
     def generate_json(self, system_prompt: str, user_prompt: str, max_retries: int | None = None) -> dict[str, Any] | None:
-        return super().generate_json(OLD_SYSTEM_PROMPT, self._old_prompt, max_retries)
+        intro, schema = user_prompt.split("\n\n", 1)[0], user_prompt.rsplit("\n\n", 1)[1]
+        return super().generate_json(OLD_SYSTEM_PROMPT, f"{intro}\n\n{self._old_items}\n\n{schema}", max_retries)
 
 
 class _ListRecorder:
@@ -251,14 +192,14 @@ def format_report(judged: list[BotDBItem], picked: dict[str, set[str]]) -> str:
 
 def main() -> None:
     load_dotenv()
-    parser = argparse.ArgumentParser(description="Compare the Track 2B prompt from before PR #28 with today's prompt")
+    parser = argparse.ArgumentParser(description="Compare the Track 2B prompt from PR #28 with today's prompt")
     parser.add_argument("--max-items", type=int, default=120, help="Stored items to send (default: 120)")
     parser.add_argument("--also-model", default="", help="Run both prompts on this OpenRouter model too")
     args = parser.parse_args()
 
     clients: dict[str, DualLLMClient] = {}
     for model in dict.fromkeys(("", args.also_model.strip())):
-        for name, kind in (("old prompt", OldPromptClient), ("today's prompt", DualLLMClient)):
+        for name, kind in (("PR #28 prompt", OldPromptClient), ("today's prompt", DualLLMClient)):
             client = kind(provider="openrouter" if model else None, fallback_provider="none", openrouter_model=model or None)
             if not client.has_available_provider():
                 raise SystemExit("No LLM key found; run this inside the bot's container.")

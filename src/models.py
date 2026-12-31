@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
+
+from src.security_utils import strip_html
 
 # Causal propagation layer mapping for Output 1 external platforms:
 # - L1 (Artifact Ignition): freshly shipped models, Spaces, infra releases, new repos, and research papers
@@ -30,6 +33,16 @@ PLATFORM_CAUSAL_LAYER: dict[str, str] = {
 def get_platform_causal_layer(platform: str) -> str:
     """Return canonical causal propagation layer (`L1` | `L2` | `L3`) for an external platform."""
     return PLATFORM_CAUSAL_LAYER.get((platform or "").strip().lower(), "L2")
+
+
+# What feeds put in front of the text: tags and bylines, or the counters Hacker News shows. A story stored minutes after
+# it was posted always has 1 point, so these counters say nothing about it.
+_FEED_PREFIX_RE = re.compile(
+    r"(?:Tags:[^|]*\|\s*)?(?:Author:[^|]*\|\s*)?Summary:\s*"
+    r"|\w+ Hacker News story\. Points: \d+\. Comments: \d+\.(?:\s*Text:\s*)?"
+    r"|(?:Author:(?:[^.]|(?<=\b[A-Z])\.)*\.\s+)?(?:Tags:(?:[^.]|(?<=\b[A-Z])\.|\.(?=\w))*\.\s+)?"
+)
+_BARE_URL_ONLY_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -61,6 +74,18 @@ class BotDBItem:
     raw_summary: str
     created_at: str = ""
 
+    def summary_text(self) -> str:
+        """The source's own words, without HTML and feed boilerplate; empty when the feed delivered only a link."""
+        text = strip_html(self.raw_summary).strip()
+        for _ in range(3):
+            m = _FEED_PREFIX_RE.match(text)
+            if m is None or m.end() == 0:
+                break
+            text = text[m.end() :].strip()
+        if text.lower() in {"comments", "comment", "n/a", "none", "-"} or _BARE_URL_ONLY_RE.fullmatch(text):
+            return ""
+        return text
+
     def semantic_text(self) -> str:
         parts = [
             self.title,
@@ -78,10 +103,13 @@ class BotDBItem:
 
         Omits verbose editorial thesis/summary boilerplate so dense vectors and
         lexical overlap stay anchored on concrete entities, technologies, and bottlenecks.
+        A title that is only a version number (`v1.108.34`) says nothing, and the topic labels alone would fit
+        any broad trend, so the note on what changed is added.
         """
         parts = [
             self.title,
             self.specific_tech,
+            self.why_it_matters if not re.search(r"[^\W\d_]{4}", self.title or "") else "",
             self.bottleneck_addressed,
             self.domain,
         ]

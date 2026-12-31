@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -35,7 +36,6 @@ from src.previral_x import (
     PARTNERSHIP_NEWS_RE,
     PR_FLUFF_RE,
     QUANT_BENCHMARK_RE,
-    _score_source_asymmetry,
     _story_lead,
     select_previral_standalone_picks,
 )
@@ -584,14 +584,6 @@ def test_a_year_before_us_is_not_a_metric() -> None:
     assert QUANT_BENCHMARK_RE.findall("p99 drops to 40 us") == ["40 us"]
 
 
-def test_only_the_journals_count_as_science_and_nature() -> None:
-    points = {
-        source: _score_source_asymmetry(_item(1, "t", source=source))[0]
-        for source in ("RSS / Ars Technica Science", "RSS / Science Robotics", "Nature")
-    }
-    assert points == {"RSS / Ars Technica Science": 5.0, "RSS / Science Robotics": 9.0, "Nature": 9.0}
-
-
 # --- Track 2B: PR filter ------------------------------------------------------------------------
 
 
@@ -609,7 +601,7 @@ ANNOUNCEMENT = "announced a strategic partnership with TSMC to expand interposer
     ],
 )
 def test_pr_filter_reads_the_story_and_not_the_byline(stored: str) -> None:
-    assert PARTNERSHIP_NEWS_RE.search(_story_lead(stored.format(ANNOUNCEMENT)))
+    assert PARTNERSHIP_NEWS_RE.search(_story_lead(_item(1, "t", raw_summary=stored.format(ANNOUNCEMENT))))
 
 
 def test_pr_filter_spares_footers_and_passing_mentions() -> None:
@@ -618,7 +610,7 @@ def test_pr_filter_spares_footers_and_passing_mentions() -> None:
         "Google released Gemma 5, an open 31B model, and we collaborate with Google on the integration.",
         "The stack ran 41% cooler, the lab said in a press release.",
     ):
-        assert not PARTNERSHIP_NEWS_RE.search(_story_lead(text))
+        assert not PARTNERSHIP_NEWS_RE.search(_story_lead(_item(1, "t", raw_summary=text)))
 
 
 def test_pr_filter_catches_announcements_without_penalizing_technical_co_dev_headlines() -> None:
@@ -939,11 +931,7 @@ def _scan(tmp_path: Any, rows: list[dict[str, Any]], minute: int, **kw: Any) -> 
     return payload["telegram_notification_mode"], telegram.received
 
 
-@pytest.mark.usefixtures("telegram_on")
-@pytest.mark.parametrize("first_message", ["full_digest", "delta_update"])
-@pytest.mark.parametrize(("llm_answer", "fit"), [(None, 6), ('{"error": "overloaded"}', 8)])
-def test_what_does_not_fit_in_a_message_follows_in_the_next(tmp_path, first_message: str, llm_answer: str | None, fit: int) -> None:
-    """10 articles match at once. A message lists 6 matches, or 8 checks held by an LLM outage."""
+def _ten_matches() -> tuple[tuple[str, ...], list[dict[str, Any]], list[ExternalSignal]]:
     topics = (
         "hbm4 bonding", "photonics transceiver", "glass interposer", "qubit surface", "robot gripper",
         "lithium anode", "fusion magnet", "compiler kernel", "crispr editing", "euv pellicle",
@@ -957,6 +945,15 @@ def test_what_does_not_fit_in_a_message_follows_in_the_next(tmp_path, first_mess
         _signal(i, "hacker_news", f"{t} result explained", f"https://n.example/{i}", score=900.0 - 80 * i)
         for i, t in enumerate(topics)
     ]
+    return topics, rows, threads
+
+
+@pytest.mark.usefixtures("telegram_on")
+@pytest.mark.parametrize("first_message", ["full_digest", "delta_update"])
+@pytest.mark.parametrize(("llm_answer", "fit"), [(None, 6), ('{"error": "overloaded"}', 8)])
+def test_what_does_not_fit_in_a_message_follows_in_the_next(tmp_path, first_message: str, llm_answer: str | None, fit: int) -> None:
+    """10 articles match at once. A message lists 6 matches, or 8 checks held by an LLM outage."""
+    topics, rows, threads = _ten_matches()
     kw = {"llm_client": _llm(lambda _p: llm_answer)} if llm_answer else {}
     if first_message == "delta_update":
         assert _scan(tmp_path, rows, 0, external_signals_override=[], **kw)[0] == "full_digest"
@@ -965,6 +962,28 @@ def test_what_does_not_fit_in_a_message_follows_in_the_next(tmp_path, first_mess
     listed = [{t for t in topics if f"{t} result measured" in text} for _, text in scans]
     assert [len(x) for x in listed] == [fit, 10 - fit, 0]
     assert listed[0] | listed[1] == set(topics)
+
+
+@pytest.mark.usefixtures("telegram_on")
+def test_matches_take_turns_in_the_digest(tmp_path) -> None:
+    """The same ten articles match all day. A digest has room for six, and it used to list the same first six every time."""
+    _, rows, threads = _ten_matches()
+    listed = []
+    for minute in (0, 180, 360):
+        telegram = _Telegram()
+        payload = _run(tmp_path, rows, telegram_session=telegram, now_utc=NOW + timedelta(minutes=minute),
+                       external_signals_override=threads, telegram_delta_updates=False)
+        titles = [m["title"] for m in payload["output_2_database_viral_matches"]["matched_database_items"]]
+        assert len(titles) == 10
+        assert "4 more active match(es)" in telegram.received
+        # Every match keeps its rank
+        ranks = [i for i, title in enumerate(titles, 1) if re.search(rf"#{i:02d} \[[^\n]*{re.escape(title)}", telegram.received)]
+        assert ranks == [i for i, title in enumerate(titles, 1) if title in telegram.received]
+        listed.append({titles[i - 1] for i in ranks})
+    first, second, third = listed
+    assert [len(x) for x in listed] == [6, 6, 6]
+    assert first | second == set(titles)
+    assert first - second <= third
 
 
 def test_a_known_story_is_not_announced_again_but_a_new_model_is() -> None:

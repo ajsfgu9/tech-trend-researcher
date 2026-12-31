@@ -54,6 +54,9 @@ DEFAULT_AUTH_COOLDOWN_SECONDS = 3600.0
 OUTAGE_PATIENCE_SECONDS = 300.0
 OUTAGE_COOLDOWN_SECONDS = 600.0
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+# Room for the source's own words in the Track 2B prompt, about what a news feed delivers. With room for a full abstract,
+# papers got five times the text of a Hacker News link, and the LLM is asked to reward proof it can read.
+PREVIRAL_SUMMARY_CHARS = 400
 
 
 def normalize_provider(name: str | None) -> str:
@@ -589,8 +592,9 @@ class DualLLMClient:
           Phoenix replies (+5 / +20 mutual) and quote-tweets (+7).
         - Downstream Ecosystem & Industry Reach (0-15): magnitude of real-world impact across compute,
           silicon supply chains, open-source stacks, labs, or scientific fields (zero stock-ticker bias).
-        - Pre-Viral Timing & Anti-PR Rigor (0-10): primary research/specialist edge ahead of saturation;
+        - Pre-Viral Timing & Anti-PR Rigor (0-10): new substance ahead of saturation;
           hard-rejects corporate PR fluff that triggers `not_interested` (-61.8) or `mute` (-58.8).
+        The LLM judges blind: it gets the same room of text for every item and is not told the source.
         Returns lean scores and concise drivers only (no tweet drafting, no cashtags).
         """
         if not db_items or max_picks <= 0:
@@ -617,10 +621,9 @@ class DualLLMClient:
             nov_str = f"{nov}%" if isinstance(nov, (int, float)) else "n/a"
             adj = str(ctx.get("adjacent_external_trend") or "").strip()
             adj_line = f"\n  Adjacent Active Wave: {adj}" if adj else ""
-            src_summary = _format_source_summary(it.raw_summary, max_len=1400)
+            src_summary = _format_source_summary(it.summary_text(), max_len=PREVIRAL_SUMMARY_CHARS)
             lines.append(
-                f"- ID: {it.composite_id} | DB: {it.bot_name} | Age: {age_str} | "
-                f"Source: {it.source} ({it.source_type or 'rss'}) | Rel: {it.relevance_score:.1f} | "
+                f"- ID: {it.composite_id} | DB: {it.bot_name} | Age: {age_str} | Rel: {it.relevance_score:.1f} | "
                 f"QuantX: {q_str} | CohortZ: {z_str} | Conv: {conv}x | Novelty: {nov_str}\n"
                 f"  Title: {it.title}\n"
                 f"  Domain: {it.domain} | Tech: {it.specific_tech}\n"
@@ -652,11 +655,12 @@ class DualLLMClient:
             "4. Downstream Ecosystem & Industry Reach (0-15): Magnitude of real-world impact across compute "
             "infrastructure, silicon supply chains, open-source stacks, research labs, or scientific fields — "
             "judge purely on technological leverage, never on public stock tickers or ticker name-dropping.\n"
-            "5. Pre-Viral Timing & Anti-PR Rigor (0-10): Primary research/specialist edge ahead of mainstream "
-            "X saturation. HARD REJECT corporate PR, partnerships, awards, webinars, literature surveys, "
+            "5. Pre-Viral Timing & Anti-PR Rigor (0-10): New substance ahead of mainstream X saturation, no matter "
+            "who published it or in what form (paper, release, article, thread). HARD REJECT corporate PR, "
+            "partnerships, awards, webinars, literature surveys, "
             "minor incremental tweaks, or patch notes that trigger X's `not_interested` (-61.8) / `mute` (-58.8).\n"
             "DEDUP RULE: Never select two candidates covering the exact same underlying story or release; "
-            "pick the single strongest primary source.\n"
+            "pick the one with the strongest evidence.\n"
             "ABSOLUTE SCORE CALIBRATION (DO NOT GRADE ON A CURVE):\n"
             "- 90-100: World-media shockwave or paradigm-shifting breakthrough engineers will quote all week.\n"
             "- 75-89: High-conviction technical breakthrough with hard empirical proof primed to travel on X.\n"

@@ -51,7 +51,7 @@ from src.trend_detector import detect_external_trends
 
 log = logging.getLogger("tech-trend-researcher")
 
-DEFAULT_MAX_DISPLAY_HF_MODELS = 2
+DEFAULT_MAX_DISPLAY_HF_MODELS = 0  # no limit: no source is held back unless you ask for it
 DEFAULT_MAX_TRACK2A_MATCHES_PER_CLUSTER = 0  # 0 = no cap
 DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT = 0.85
 DEFAULT_PREVIRAL_DAILY_PACING_TARGET = 0  # 0 = no pacing
@@ -75,8 +75,8 @@ def _select_diverse_display_trends(
     top_n: int,
     max_single_platform_hf_models: int = DEFAULT_MAX_DISPLAY_HF_MODELS,
 ) -> list[ExternalTrendCluster]:
-    """Select Output 1 display trends up to `top_n` while capping single-platform Hugging Face
-    model cards so distinct HF repos cannot crowd out other tech verticals.
+    """Select Output 1 display trends up to `top_n`, on request with a cap on single-platform
+    Hugging Face model cards.
 
     - The full `all_external_trends` pool (e.g. top 60) remains untouched for Track 2A/2B/2C.
     - Any Hugging Face model cluster that breaks out onto a second platform (HN, GitHub,
@@ -611,6 +611,11 @@ def run_pipeline(
         payload["telegram_notification_mode"] = "disabled"
     elif full_due:
         payload["telegram_notification_mode"] = "full_digest"
+        # A match can stay among the best for days. So the digest lists those that were sent longest ago, or never,
+        # instead of the same first places every time. The number next to a match is still its rank.
+        turn = sorted(range(len(matches)), key=lambda i: reported_2a.get(t2a_keys[i], ""))
+        shown_2a = sorted(turn[:TELEGRAM_MAX_MATCHES])
+        db_matches["telegram_digest_ranks"] = [i + 1 for i in shown_2a]
         delivered = duplicate_output_to_telegram(
             payload=payload,
             dashboard_md=dashboard_md,
@@ -623,7 +628,7 @@ def run_pipeline(
         else:
             state_store.record_telegram_digest_state(
                 output1_keys=[k for t in shown_trends for k in _output1_trend_keys(t)],
-                track2a_keys=_shown_or_known(t2a_keys, TELEGRAM_MAX_MATCHES, reported_2a),
+                track2a_keys=[t2a_keys[i] for i in shown_2a],
                 failure_keys=_shown_or_known(fail_keys, TELEGRAM_MAX_FAILURES, reported_fail),
                 mark_full_digest=True,
                 now_utc=run_now,

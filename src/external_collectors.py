@@ -135,11 +135,10 @@ _AUTO_RELEASE_TAG_RE = re.compile(
 )
 
 # Identifies routine repackaged quant mirrors on HF Trending Models so low-traction mirrors
-# don't crowd out original open-weight model drops (high-traction quants still pass).
-_HF_QUANT_MIRROR_RE = re.compile(
-    r"(?:^|/)(?:bartowski|unsloth|lmstudio-community|mradermacher|thebloke)/|(?:-|_)(?:gguf|awq|exl2|gptq|mlx)(?:$|[-_])",
-    re.IGNORECASE,
-)
+# don't crowd out original open-weight model drops (high-traction quants still pass). A model card
+# also says itself that it is one (`base_model:quantized:...`); who uploaded it plays no part.
+_HF_QUANT_MIRROR_RE = re.compile(r"(?:-|_)(?:gguf|awq|exl2|gptq|mlx)(?:$|[-_])", re.IGNORECASE)
+_HF_QUANT_MIRROR_TAG = "base_model:quantized:"
 
 _BSKY_MEDIA_ONLY_HOSTS = frozenset({"bsky.app", "bsky.social", "tenor.com", "giphy.com"})
 
@@ -147,9 +146,8 @@ _TECHMEME_INTERNAL_HOSTS = frozenset(
     {"techmeme.com", "mediagazer.com", "memeorandum.com", "wesmart.com"}
 )
 
-# Repos that publish rolling numeric build tags (e.g. llama.cpp `b13077`): allow only when
-# community reactions confirm a notable build rather than ingesting every automated commit tag.
-_BUILD_TAG_EXEMPT_REPOS = frozenset({"ggml-org/llama.cpp"})
+# Rolling numeric build tags (e.g. llama.cpp `b13077`): allow only when community reactions
+# confirm a notable build rather than ingesting every automated commit tag.
 _ROLLING_BUILD_TAG_RE = re.compile(r"^[br]\d{4,}$", re.IGNORECASE)
 _BSKY_ANTI_AI_FEED_RE = re.compile(
     r"\b(?:anti[\s-]?ai|no[\s-]?ai|ai[\s-]?free|ban[\s-]?ai)\b",
@@ -656,7 +654,6 @@ def collect_github_core_releases(
             payload = resp.json()
             releases = payload if isinstance(payload, list) else []
             repo_short = slug.split("/", 1)[1]
-            slug_low = slug.lower()
 
             for rel in releases:
                 if not isinstance(rel, dict):
@@ -670,11 +667,7 @@ def collect_github_core_releases(
                 reactions = float(reactions_obj.get("total_count") or 0.0)
                 if _AUTO_RELEASE_TAG_RE.search(tag):
                     # Allow rolling build-number tags (e.g. llama.cpp b13077) only when reactions confirm impact
-                    if not (
-                        slug_low in _BUILD_TAG_EXEMPT_REPOS
-                        and _ROLLING_BUILD_TAG_RE.fullmatch(tag)
-                        and reactions >= 5.0
-                    ):
+                    if not (_ROLLING_BUILD_TAG_RE.fullmatch(tag) and reactions >= 5.0):
                         continue
                 pub_dt = _parse_dt_utc(rel.get("published_at") or rel.get("created_at"), now)
                 if pub_dt < cutoff:
@@ -808,7 +801,10 @@ def collect_hf_trending_models(
                 if trending_score < min_trending_score or likes < min_likes:
                     continue
                 # Suppress low-traction repackaged GGUF/quant mirrors while preserving viral quant waves
-                if _HF_QUANT_MIRROR_RE.search(repo_id) and (
+                is_quant_mirror = bool(_HF_QUANT_MIRROR_RE.search(repo_id)) or any(
+                    str(t).lower().startswith(_HF_QUANT_MIRROR_TAG) for t in (entry.get("tags") or [])
+                )
+                if is_quant_mirror and (
                     trending_score < max(10.0, min_trending_score * 5.0)
                     or likes < max(40.0, min_likes * 4.0)
                 ):

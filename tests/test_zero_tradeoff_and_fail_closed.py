@@ -18,10 +18,7 @@ from src.market_catalysts import _match_catalyst_entities_in_item, retrieve_cata
 from src.market_taxonomy import _is_amd_company_mention, _is_nvidia_rubin_mention
 from src.matcher import match_db_items_to_external_trends
 from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, MarketCatalyst, SourceDBConfig
-from src.previral_x import (
-    _score_source_asymmetry,
-    select_previral_standalone_picks,
-)
+from src.previral_x import select_previral_standalone_picks
 from src.researcher import _select_diverse_display_trends, run_pipeline
 from src.similarity import EmbeddingEngine, tokenize_technical
 from src.specialist_convergence import detect_specialist_convergence
@@ -164,36 +161,6 @@ def test_future_dates_rejected_by_freshness_gate_and_excluded_from_archive() -> 
     assert ok_skew is True
     assert reason_skew == "ok"
     assert age_skew == 0.0
-
-
-def test_source_asymmetry_matches_url_host_not_path_substrings() -> None:
-    """A Verge link with 'signature' in the URL must score 1.5 (not 9.0 for 'nature')."""
-    verge_sig = _make_item(
-        1,
-        url="https://www.theverge.com/2026/12/29/apple-digital-signature-patch",
-        source="The Verge",
-        source_type="rss",
-    )
-    pts_verge, _ = _score_source_asymmetry(verge_sig)
-    assert pts_verge == 1.5
-
-    nature_item = _make_item(
-        2,
-        url="https://www.nature.com/articles/s41586-026-01234-5",
-        source="RSS",
-        source_type="rss",
-    )
-    pts_nature, _ = _score_source_asymmetry(nature_item)
-    assert pts_nature == 9.0
-
-    semi_item = _make_item(
-        3,
-        url="https://semiengineering.com/glass-core-warpage",
-        source="RSS",
-        source_type="rss",
-    )
-    pts_semi, _ = _score_source_asymmetry(semi_item)
-    assert pts_semi == 7.5
 
 
 def test_amd_and_rubin_context_guards_block_eye_disease_and_observatory() -> None:

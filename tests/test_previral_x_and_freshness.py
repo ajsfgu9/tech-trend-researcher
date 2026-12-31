@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from json import dumps  # the stubs' `json` argument hides the module
@@ -19,7 +20,6 @@ from src.previral_x import (
     _compute_semantic_margin_scale,
     _is_already_on_x_url,
     _is_automated_release_tag_url,
-    _score_source_asymmetry,
     _url_dedup_key,
     select_previral_standalone_picks,
 )
@@ -568,8 +568,7 @@ def test_previral_substance_gate_blocks_pr_fluff_dollars_and_allows_non_numeric_
 
 def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_and_partners_pr() -> None:
     """Automated GitHub CI/nightly/RC tags and live X/Twitter status URLs must be excluded,
-    Techmeme must calibrate as an aggregator, `/index.html` variants must collapse,
-    and `partners with` PR must be penalized."""
+    `/index.html` variants must collapse, and `partners with` PR must be penalized."""
     assert _is_automated_release_tag_url("https://github.com/pytorch/pytorch/releases/tag/ciflow%2Fxpu%2F207464") is True
     assert _is_automated_release_tag_url("https://github.com/pytorch/pytorch/releases/tag/viable%2Fstrict%2F1796633409") is True
     assert _is_automated_release_tag_url("https://github.com/pytorch/pytorch/releases/tag/trunk%2F5956ee9f0ec") is True
@@ -581,9 +580,6 @@ def test_track2b_filters_automated_github_ci_tags_live_tweets_index_html_dups_an
     assert _is_already_on_x_url("https://twitter.com/ethereumfndn/status/2129579712187949567") is True
     assert _is_already_on_x_url("https://x.com/redp314/status/2130027338125721705") is True
     assert _is_already_on_x_url("https://semiengineering.com/cowos-l") is False
-
-    techmeme_item = _make_item(1, url="https://www.techmeme.com/261208/p17", source="Techmeme")
-    assert _score_source_asymmetry(techmeme_item)[0] == 2.5
 
     assert _url_dedup_key("https://www.math.ias.edu/~bhatt/resolutions/") == _url_dedup_key(
         "https://www.math.ias.edu/~bhatt/resolutions/index.html"
@@ -1001,10 +997,11 @@ def test_evaluated_rejected_items_not_resubmitted_until_convergence_increases(tm
             llm_calls += 1
             if llm_calls == 1:
                 return _DummyResponse(200, {"choices": [{"message": {"content": '{"picks": []}'}}]})
+            shown = re.findall(r"^- ID: (\S+)", json["messages"][1]["content"], flags=re.M)
             payload = {
                 "picks": [
                     {
-                        "composite_id": "ai_hardware:41",
+                        "composite_id": shown[0],
                         "x_virality_score": 88,
                         "virality_drivers": ["2-source convergence", "28% lower glass-core loss"],
                     }

@@ -660,7 +660,7 @@ def _verify_catalyst_context_with_status(
             "constraint, major product/model/architecture release, benchmark leap, customer win/loss, "
             "export control, or clinical/regulatory milestone directly tied to the moving company or "
             "prediction-market question.\n"
-            "REJECT (false) routine academic background papers, unrelated company divisions, generic "
+            "REJECT (false) general background without a link to this move, unrelated company divisions, generic "
             "mentions of the company name, or superficial keyword coincidences.\n"
             "Return strict JSON only."
         )
@@ -673,7 +673,7 @@ def _verify_catalyst_context_with_status(
             f"- Key Entities & Domain: {catalyst.entity_aliases[:6]} | {catalyst.domain_keywords[:6]}\n"
             f"- Live Context / Summary: {catalyst.summary}\n\n"
             "BOT DATABASE RESEARCH ITEM:\n"
-            f"- Bot Source DB: {item.bot_name} | Age: {age_h:.1f}h | Source: {item.source}\n"
+            f"- Bot Source DB: {item.bot_name} | Age: {age_h:.1f}h\n"
             f"- Title: {item.title}\n"
             f"- Domain: {item.domain}\n"
             f"- Specific Tech: {item.specific_tech}\n"

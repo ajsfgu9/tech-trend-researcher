@@ -16,7 +16,6 @@ import numpy as np
 from src.llm_client import DualLLMClient
 from src.matcher import match_db_items_to_external_trends
 from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster
-from src.previral_x import _score_source_asymmetry
 from src.state_store import StateStore
 from src.trend_detector import detect_external_trends
 
@@ -1193,45 +1192,3 @@ def test_mmr_stops_when_active_llm_verification_budget_is_exhausted() -> None:
     assert llm_calls == 5
     assert res["matched_count"] == 5
     assert all(m["llm_verified"] is True for m in res["matched_database_items"])
-
-
-def test_previral_soft_hn_source_asymmetry_calibration() -> None:
-    """HN items remain eligible in Track 2B but carry softer asymmetry than primary/specialist sources."""
-    release_item = _make_db_item(
-        0,
-        title="GLM-5.4 Open-Weight Release",
-        url="https://huggingface.co/zai-org/GLM-5.4",
-        source="Hugging Face",
-    )
-    hn_item = _make_db_item(
-        1,
-        title="Show HN: New CUDA FP4 runtime",
-        url="https://news.ycombinator.com/item?id=99",
-        source="Hacker News",
-    )
-    arxiv_item = _make_db_item(
-        2,
-        title="Sub-4-Bit KV-Cache Paper",
-        url="https://arxiv.org/abs/2612.01234",
-        source="arXiv / cs.AR",
-        source_type="research",
-    )
-    semi_item = _make_db_item(
-        3,
-        title="CoWoS-L Warpage Analysis",
-        url="https://semiengineering.com/cowos-l",
-        source="Semiconductor Engineering",
-        source_type="specialist_rss",
-    )
-    mainstream_item = _make_db_item(
-        4,
-        title="Big Tech AI Roundup",
-        url="https://techcrunch.com/ai-roundup",
-        source="TechCrunch",
-    )
-
-    assert _score_source_asymmetry(release_item)[0] == 9.0
-    assert _score_source_asymmetry(arxiv_item)[0] == 9.0
-    assert _score_source_asymmetry(semi_item)[0] == 7.5
-    assert _score_source_asymmetry(hn_item)[0] == 2.5
-    assert _score_source_asymmetry(mainstream_item)[0] == 1.5

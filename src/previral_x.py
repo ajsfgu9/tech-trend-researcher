@@ -38,11 +38,9 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      dedup strictly above convergence so distinct breakthroughs in narrow verticals are never
      silenced while Stage 2 LLM avoids duplicate-story picks. One publisher counts as one source,
      and a confirmation between two outlets is paid once, to the stronger item.
-   - Host-Aware Primary Research & Specialist Source Asymmetry (0-9): primary engineering and
-     research venues (`9.0`, including arXiv, IACR ePrint, IEEE/ACM journals, Nature/Science,
-     GitHub, Hugging Face — zero hardcoded company allowlist), specialist trade press (`7.5`,
-     including IEEE Spectrum), independent blogs (`5.0`), public aggregators (`2.5`), and
-     mainstream press (`1.5`).
+   - No points for or against a source: every item starts with the same base (`9.0`). Feeds deliver
+     anything from a full abstract to a bare link, and the evidence score reads that text, so an item
+     gets up to `6.0` points for the part of a full abstract that its feed left out.
    - X-Aligned Freshness Decay (0-11, H = 24h) + External-Saturation Disqualification
      (drops stories already viral in Output 1; no inverted `0.34-0.58` adjacent-wave bonus) +
      Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22, scoped to the headline and to a
@@ -50,14 +48,11 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      only when a PR/financing fluff signal is present, never penalizing terse real releases) +
      Routine Academic/Survey Dampener (-12 unless converged or refuted by dense breakthrough margin).
 
-3. Fixed-Reference 72h Statistical Outlier Gate + Source-Neutral Shortlist Balancing + No-Backfill Cooldown:
+3. Fixed-Reference 72h Statistical Outlier Gate + No-Backfill Cooldown:
    - Computes robust cohort median + MAD z-scores across the FULL deduplicated 72h pool
      before removing surfaced/rejected items.
-   - When more than `shortlist_size` (12) candidates clear the outlier gate, selects the Stage 2
-     audition shortlist with a source-neutral diminishing-returns publisher schedule so no single
-     high-volume feed (preprint archive, repo firehose, or trade RSS) can crowd out qualifying
-     breakthroughs from other sources before Stage 2 LLM sees them — without altering scores,
-     hard-capping any publisher, or favoring specific vendors.
+   - When more than `shortlist_size` (12) candidates clear the outlier gate, the best-scored go first and
+     the rest waits for the next scan, whoever published it.
    - Never backfills from already-surfaced cooldown items; enforces calibrated topic-level
      cooldown dedup and `previral_evaluations` rejection memory.
    - Optional cap-free rolling 24h dynamic conviction pacing (`PREVIRAL_DAILY_PACING_TARGET`,
@@ -89,15 +84,15 @@ import numpy as np
 from src.external_collectors import canonicalize_url
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, ExternalTrendCluster, PreViralPick
-from src.security_utils import strip_html
 from src.similarity import (
     EmbeddingEngine,
     compute_tfidf_sparse,
     sparse_cosine_similarity_matrix,
 )
+from src.specialist_convergence import _publisher_name
 from src.state_store import StateStore
 from src.time_utils import parse_timestamp_utc, resolve_item_freshness_utc
-from src.trend_detector import _artifact_key, _publisher_origin_key
+from src.trend_detector import _artifact_key
 
 log = logging.getLogger(__name__)
 
@@ -273,12 +268,6 @@ PR_FLUFF_RE = re.compile(
 
 # What the upstream bots store in front of the article text: `Tags: .. | Author: .. | Summary: ..`,
 # `Author: J. Smith. Tags: a, b. ..` or `Newest Hacker News story. Points: 5. Comments: 2. Text: ..`.
-_FEED_PREFIX_RE = re.compile(
-    r"(?:Tags:[^|]*\|\s*)?(?:Author:[^|]*\|\s*)?Summary:\s*"
-    r"|\w+ Hacker News story\. Points: \d+\. Comments: \d+\.(?:\s*Text:\s*)?"
-    r"|(?:Author:(?:[^.]|(?<=\b[A-Z])\.)*\.\s+)?(?:Tags:(?:[^.]|(?<=\b[A-Z])\.|\.(?=\w))*\.\s+)?"
-)
-_BARE_URL_ONLY_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
 # A capital must follow, so `Inc. today` and `Dec. 30` do not end a sentence.
 _SENTENCE_END_RE = re.compile(r"[.!?][\"')\]”’]*\s+(?=[\"'“(\[]?[A-Z])|\n")
 
@@ -335,145 +324,19 @@ _GENERIC_BOTTLENECK_ENUMS = frozenset(
     }
 )
 
-# Neutral primary research & open-engineering venues (9.0 pts; zero hardcoded company/vendor allowlist).
-PRIMARY_HIGH_ASYMMETRY_SOURCES: tuple[str, ...] = (
-    "arxiv",
-    "biorxiv",
-    "medrxiv",
-    "github",
-    "huggingface",
-    "hugging face",
-    "nature",
-    "science",
-    "ieee",
-    "acm",
-    "openreview",
-)
-PRIMARY_HIGH_ASYMMETRY_DOMAINS: frozenset[str] = frozenset(
-    {
-        "arxiv.org",
-        "biorxiv.org",
-        "medrxiv.org",
-        "eprint.iacr.org",
-        "github.com",
-        "huggingface.co",
-        "nature.com",
-        "science.org",
-        "ieee.org",
-        "acm.org",
-        "openreview.net",
-    }
-)
-
-SPECIALIST_TRADE_SOURCES: tuple[str, ...] = (
-    "semiconductor engineering",
-    "semiengineering",
-    "semianalysis",
-    "servethehome",
-    "chips and cheese",
-    "trendforce",
-    "digitimes",
-    "eetimes",
-    "tom's hardware",
-    "nextplatform",
-    "next platform",
-    "hpcwire",
-    "world nuclear",
-    "quantum insider",
-    "quantum computing report",
-    "fierce biotech",
-    "endpoints news",
-    "therobotreport",
-    "robot report",
-    "spacenews",
-    "payload",
-    "blocks and files",
-)
-SPECIALIST_TRADE_DOMAINS: frozenset[str] = frozenset(
-    {
-        "semiengineering.com",
-        "semianalysis.com",
-        "servethehome.com",
-        "chipsandcheese.com",
-        "trendforce.com",
-        "digitimes.com",
-        "eetimes.com",
-        "tomshardware.com",
-        "nextplatform.com",
-        "hpcwire.com",
-        "world-nuclear-news.org",
-        "thequantuminsider.com",
-        "quantumcomputingreport.com",
-        "fiercebiotech.com",
-        "endpts.com",
-        "therobotreport.com",
-        "spacenews.com",
-        "payloadspace.com",
-        "blocksandfiles.com",
-        "spectrum.ieee.org",
-    }
-)
-
-MAINSTREAM_SATURATED_SOURCES: tuple[str, ...] = (
-    "the verge",
-    "techcrunch",
-    "cnet",
-    "engadget",
-    "zdnet",
-    "wired",
-    "reuters",
-    "bloomberg",
-    "cnbc",
-    "forbes",
-    "business insider",
-    "yahoo",
-    "mashable",
-    "gizmodo",
-)
-MAINSTREAM_SATURATED_DOMAINS: frozenset[str] = frozenset(
-    {
-        "theverge.com",
-        "techcrunch.com",
-        "cnet.com",
-        "engadget.com",
-        "zdnet.com",
-        "wired.com",
-        "reuters.com",
-        "bloomberg.com",
-        "cnbc.com",
-        "forbes.com",
-        "businessinsider.com",
-        "yahoo.com",
-        "mashable.com",
-        "gizmodo.com",
-    }
-)
-
-# Already-public social/aggregator feeds (lower pre-viral edge, softly calibrated rather than banned)
-AGGREGATOR_PUBLIC_SOURCES: tuple[str, ...] = (
-    "hacker news",
-    "hackernews",
-    "ycombinator",
-    "show hn",
-    "ask hn",
-    "techmeme",
-)
-AGGREGATOR_PUBLIC_DOMAINS: frozenset[str] = frozenset(
-    {
-        "news.ycombinator.com",
-        "ycombinator.com",
-        "techmeme.com",
-    }
-)
-
-_HN_PREFIX_RE = re.compile(r"^(?:show|ask|tell)\s+hn\b", re.IGNORECASE)
+# Every item starts with the same points, whoever published it. The start keeps PREVIRAL_MIN_QUANT_SCORE on its scale.
+BASE_POINTS = 9.0
+# One feed delivers a full abstract, the next a teaser or only a link, and the evidence score counts what it finds in
+# that text. Measured on 2,135 abstracts, the same paper loses about 7 of its evidence points without the text and about
+# 5 when it is cut to a teaser. So an item gets points for the part of a full abstract that its feed left out.
+FULL_SUMMARY_CHARS = 1400
+MISSING_TEXT_POINTS = 6.0
 
 FRESHNESS_HALF_LIFE_HOURS = 24.0
 MIN_BOTTLENECK_FINDING_CHARS = 24
 MIN_SUBSTANTIVE_SUMMARY_CHARS = 30
 COHORT_OUTLIER_MIN_POOL = 8
 COHORT_FLOOR_CAP = 68.0
-SHORTLIST_PUBLISHER_REPEAT_STEP = 4.0
 REEVAL_QUANT_JUMP_DELTA = 8.0
 DEFAULT_SEMANTIC_MARGIN_SCALE = 0.15
 MIN_SEMANTIC_MARGIN_SCALE = 0.10
@@ -607,73 +470,6 @@ def _is_already_on_x_url(url: str) -> bool:
     """Return True when a DB item points directly to an already-live X/Twitter post."""
     host = urlsplit((url or "").strip()).netloc.lower().removeprefix("www.")
     return host in _ALREADY_ON_X_HOSTS
-
-
-def _publisher_key(item: BotDBItem) -> str:
-    """One key per publisher: its website, or the feed name on shared hosts (`arXiv / cs.AR` -> `arxiv`)."""
-    kind, _, label = (item.source or "").strip().lower().partition(" / ")
-    feed = (label if label and kind in {"rss", "web"} else kind) or item.bot_name
-    return _publisher_origin_key(item.url) or feed
-
-
-def _host_matches_domains(host: str, domains: frozenset[str]) -> bool:
-    if not host:
-        return False
-    return host in domains or any(host.endswith(f".{d}") for d in domains)
-
-
-def _text_matches_source_names(src_meta: str, names: tuple[str, ...]) -> bool:
-    if not src_meta:
-        return False
-    for name in names:
-        # Journal names double as common words: `Science Robotics` counts, `Ars Technica Science` does not.
-        start = r"(?:^|/ )" if name in {"nature", "science"} else r"(?<![a-z0-9])"
-        if re.search(rf"{start}{re.escape(name)}(?![a-z0-9])", src_meta):
-            return True
-    return False
-
-
-def _score_source_asymmetry(item: BotDBItem) -> tuple[float, str]:
-    """Score source information asymmetry strictly on URL host + source metadata (never URL path substrings).
-
-    Source-neutral across vendors: primary engineering/research venues (`9.0`), specialist
-    trade press (`7.5`, including IEEE Spectrum magazine), independent/company/institutional
-    blogs (`5.0`), public aggregators (`2.5`), and mainstream saturated press (`1.5`).
-    """
-    host = urlsplit((item.url or "").strip()).netloc.lower().removeprefix("www.")
-    src_only = (item.source or "").strip().lower()
-    src_type = (item.source_type or "").strip().lower()
-    src_meta = f"{src_only} {src_type}".strip()
-
-    # Softly calibrate HN/Techmeme-sourced DB items (already visible on aggregators, still allowed on merit)
-    if (
-        _host_matches_domains(host, AGGREGATOR_PUBLIC_DOMAINS)
-        or _text_matches_source_names(src_meta, AGGREGATOR_PUBLIC_SOURCES)
-        or src_only in {"hn", "hn_algolia"}
-        or bool(_HN_PREFIX_RE.match((item.title or "").strip()))
-    ):
-        return 2.5, ""
-    # IEEE Spectrum is a trade magazine (7.5), distinct from peer-reviewed IEEE journals (9.0).
-    if host == "spectrum.ieee.org" or "ieee spectrum" in src_meta:
-        return 7.5, "Specialist trade intelligence"
-    if (
-        _host_matches_domains(host, PRIMARY_HIGH_ASYMMETRY_DOMAINS)
-        or _text_matches_source_names(src_meta, PRIMARY_HIGH_ASYMMETRY_SOURCES)
-        or src_type in {"research", "preprint", "github_release"}
-    ):
-        return 9.0, "Primary engineering/research source"
-    if (
-        _host_matches_domains(host, SPECIALIST_TRADE_DOMAINS)
-        or _text_matches_source_names(src_meta, SPECIALIST_TRADE_SOURCES)
-        or "specialist" in src_type
-    ):
-        return 7.5, "Specialist trade intelligence"
-    if (
-        _host_matches_domains(host, MAINSTREAM_SATURATED_DOMAINS)
-        or _text_matches_source_names(src_meta, MAINSTREAM_SATURATED_SOURCES)
-    ):
-        return 1.5, ""
-    return 5.0, ""
 
 
 def _select_balanced_archive_items(
@@ -852,27 +648,9 @@ def _resolve_dense_convergence_threshold(
     ).convergence
 
 
-def _clean_raw_summary_body(raw_summary: str) -> str:
-    """Strip HTML and upstream feed metadata wrappers (`Newest Hacker News story. Points: ...`,
-    `Tags: ... | Author: ... | Summary: `) so stub summaries are detected cleanly."""
-    text = strip_html(raw_summary).strip()
-    if not text:
-        return ""
-    for _ in range(3):
-        m = _FEED_PREFIX_RE.match(text)
-        if m is None or m.end() == 0:
-            break
-        text = text[m.end() :].strip()
-    if not text:
-        return ""
-    if text.lower() in {"comments", "comment", "n/a", "none", "-"} or _BARE_URL_ONLY_RE.fullmatch(text):
-        return ""
-    return text
-
-
-def _story_lead(raw_summary: str) -> str:
+def _story_lead(item: BotDBItem) -> str:
     """First sentence of the story itself, without the byline and tags stored in front of it."""
-    text = _clean_raw_summary_body(raw_summary)
+    text = item.summary_text()
     if not text:
         return ""
     # Anything shorter than 30 characters is a dateline or an abbreviation (`SAN JOSE, Calif. Acme ..`).
@@ -895,7 +673,7 @@ def _build_primary_evidence_text(item: BotDBItem) -> str:
         item.title,
         item.specific_tech,
         substantive_bottleneck,
-        _clean_raw_summary_body(item.raw_summary),
+        item.summary_text(),
     ]
     return " ".join(p.strip() for p in parts if p and p.strip())
 
@@ -907,7 +685,7 @@ def _build_semantic_eval_text(item: BotDBItem) -> str:
     (`why_it_matters`, `thesis`) whenever a real summary body exists (`>= 30` chars), falling
     back to `why_it_matters` only when the feed provided no summary or a link-only HN stub.
     """
-    raw_sum = _clean_raw_summary_body(item.raw_summary)
+    raw_sum = item.summary_text()
     body = raw_sum[:400] if len(raw_sum) >= MIN_SUBSTANTIVE_SUMMARY_CHARS else (item.why_it_matters or "")[:240]
     parts = [
         item.title,
@@ -1131,11 +909,11 @@ def _score_candidate(
 
     # Precompute independent multi-source / cross-bot convergence so survey gating stays consistent
     conv_thresh = dt.convergence if is_dense else SPARSE_CONVERGENCE_THRESHOLD
-    distinct_sources = {_publisher_key(item)}
+    distinct_sources = {_publisher_name(item)}
     distinct_bots = {item.bot_name}
     for j in np.flatnonzero(fresh_vs_fresh[idx] >= conv_thresh):
         if j != idx:
-            distinct_sources.add(_publisher_key(all_fresh[j].item))
+            distinct_sources.add(_publisher_name(all_fresh[j].item))
             distinct_bots.add(all_fresh[j].item.bot_name)
     cand.convergence_count = len(distinct_sources)
     cand.convergence_bots = len(distinct_bots)
@@ -1220,6 +998,8 @@ def _score_candidate(
             else 0.0
         )
     evidence_pts = min(19.0, metric_pts + step_change_bonus + rigor_pts + artifact_bonus)
+    missing_share = max(0.0, 1.0 - len(item.summary_text()) / FULL_SUMMARY_CHARS)
+    missing_text_pts = min(19.0 - evidence_pts, MISSING_TEXT_POINTS * missing_share)
     if metrics:
         drivers.append(f"Copy-link metric: {', '.join(metrics[:2])}")
 
@@ -1247,12 +1027,7 @@ def _score_candidate(
     if novelty >= 0.78 and fresh_vs_arch is not None and fresh_vs_arch.shape[1] > 0:
         drivers.append(f"High novelty ({int(round(novelty * 100))}% vs archive)")
 
-    # --- 6. Primary Research & Specialist Source Asymmetry (0-9 pts) ---
-    asym_pts, asym_label = _score_source_asymmetry(item)
-    if asym_label:
-        drivers.append(asym_label)
-
-    # --- 7. X-Aligned Freshness Decay (0-11 pts, H = 24h for X's 48h For-You cutoff) ---
+    # --- 6. X-Aligned Freshness Decay (0-11 pts, H = 24h for X's 48h For-You cutoff) ---
     decay = math.exp(-math.log(2.0) * (cand.age_hours / FRESHNESS_HALF_LIFE_HOURS))
     freshness_pts = round(11.0 * decay, 2)
     if cand.age_hours <= 12.0:
@@ -1260,7 +1035,7 @@ def _score_candidate(
     elif cand.age_hours <= 24.0:
         drivers.append(f"Fresh ({int(round(cand.age_hours))}h old)")
 
-    # --- 8. Hard External Saturation Guard (inverted 0.34-0.58 adjacent-wave bonus removed) ---
+    # --- 7. Hard External Saturation Guard (inverted 0.34-0.58 adjacent-wave bonus removed) ---
     wave_pts = 0.0
     cand.is_externally_saturated = False
     if fresh_vs_ext is not None and external_trends and fresh_vs_ext.shape[1] > 0:
@@ -1282,12 +1057,12 @@ def _score_candidate(
             elif best_ext_sim >= 0.55:
                 wave_pts = -4.0
 
-    # --- 9. Smooth Hybrid Semantic + Lexical PR-Fluff Guard (up to -22) & Survey Dampener (-12) ---
+    # --- 8. Smooth Hybrid Semantic + Lexical PR-Fluff Guard (up to -22) & Survey Dampener (-12) ---
     # PR wording counts in the headline fields. In the story's first sentence only an outright partnership
     # announcement does: real releases also say "we collaborate with X" or "according to a press release",
     # and later sentences are often feed boilerplate ("Register for our webinar").
     fluff_hits = PR_FLUFF_RE.findall(f"{item.title} {item.specific_tech} {item.bottleneck_addressed}")
-    fluff_hits += PARTNERSHIP_NEWS_RE.findall(_story_lead(item.raw_summary))
+    fluff_hits += PARTNERSHIP_NEWS_RE.findall(_story_lead(item))
     has_engineering_metric = any(not m.lstrip().startswith("$") for m in metrics)
     survey_text = f"{item.title} {item.specific_tech}"
     lex_survey_hit = bool(ROUTINE_ACADEMIC_NOISE_RE.search(survey_text))
@@ -1334,12 +1109,13 @@ def _score_candidate(
         0.0,
         min(
             100.0,
-            mech_pts
+            BASE_POINTS
+            + mech_pts
             + evidence_pts
+            + missing_text_pts
             + db_conv_pts
             + conv_pts
             + novelty_pts
-            + asym_pts
             + freshness_pts
             + wave_pts
             - fluff_penalty
@@ -1360,12 +1136,13 @@ def _score_candidate(
     cand.metrics = metrics[:5]
     cand.mechanism_hits = mech_hits[:5]
     cand.breakdown = {
+        "base": BASE_POINTS,
         "semantic_breakthrough_depth": round(mech_pts, 1),
         "copy_link_empirical_density": round(evidence_pts, 1),
+        "missing_text": round(missing_text_pts, 1),
         "db_conviction": round(db_conv_pts, 1),
         "convergence": round(conv_pts, 1),
         "corpus_novelty": round(novelty_pts, 1),
-        "source_asymmetry": round(asym_pts, 1),
         "freshness_decay": round(freshness_pts, 1),
         "wave_adjacency": round(wave_pts, 1),
         "pr_fluff_penalty": round(-fluff_penalty, 1),
@@ -1476,41 +1253,9 @@ def _should_skip_previously_evaluated(cand: _FreshCandidate) -> bool:
 
 
 def _build_merit_shortlist(candidates: list[_FreshCandidate], limit: int = 12) -> list[_FreshCandidate]:
-    """Select up to `limit` qualifying breakthroughs for Stage 2 evaluation without source bias.
-
-    When all qualifying candidates fit within `limit`, returns them in pure merit order.
-    When more than `limit` candidates clear the outlier gate (e.g. during a high-volume
-    preprint or repo release wave), applies a publisher-neutral diminishing-returns schedule
-    (`quant_score - 4.0 * same_publisher_count`) strictly for shortlist admission — never
-    altering any item's score, never hard-capping any publisher, and returning the selected
-    shortlist sorted back into pure merit order so the Stage 2 LLM judges every item equally.
-    """
-    if limit <= 0 or not candidates:
-        return []
+    """Select the top distinct fresh technological developments strictly on merit (no artificial quotas)."""
     ordered = sorted(candidates, key=_merit_key, reverse=True)
-    if len(ordered) <= limit:
-        return ordered
-
-    remaining = list(ordered)
-    pub_counts: dict[str, int] = defaultdict(int)
-    selected: list[_FreshCandidate] = []
-
-    while remaining and len(selected) < limit:
-        best_idx = 0
-        best_key: tuple[float, float, float, float] | None = None
-        for i, cand in enumerate(remaining):
-            pub = _publisher_key(cand.item)
-            eff_priority = cand.quant_score - SHORTLIST_PUBLISHER_REPEAT_STEP * pub_counts[pub]
-            key = (eff_priority, cand.quant_score, cand.item.relevance_score, -cand.age_hours)
-            if best_key is None or key > best_key:
-                best_key = key
-                best_idx = i
-        chosen = remaining.pop(best_idx)
-        pub_counts[_publisher_key(chosen.item)] += 1
-        selected.append(chosen)
-
-    selected.sort(key=_merit_key, reverse=True)
-    return selected
+    return ordered[:limit]
 
 
 def select_previral_standalone_picks(

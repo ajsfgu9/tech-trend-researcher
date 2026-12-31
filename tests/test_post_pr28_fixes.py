@@ -1,13 +1,14 @@
 """Regression tests for post-PR #28 live diagnostic fixes:
-1. Track 2B source-neutral asymmetry (no hardcoded lab allowlist or preprint/IEEE/ACM downgrade),
-   stub-summary fallback, removal of phantom -8 PR surcharge on clean terse releases,
-   source-neutral shortlist balancing, and optional rolling 24h pacing.
+1. Track 2B without points for or against a source: same base for every item, points for text that a feed
+   left out, a shortlist in pure score order and an LLM that judges blind. Also stub-summary fallback, no
+   phantom -8 PR surcharge on clean terse releases, and optional rolling 24h pacing.
 2. Yahoo Finance HTML/RSS headline company-relevance guard (blocks US sidebar stories on Asian tickers).
 3. SQLite `embedding_cache` compact float32 BLOB storage, legacy JSON fallback, 30d pruning & compaction.
 4. Track 2A automated GitHub CI build tag exclusion and optional per-cluster accepted match cap.
 5. Output 1 Bluesky authenticated `min_engagement` enforcement and HF Space / model L1 isolation
    (including short-name versioned models like GLM-5.4, Phi-4, Yi-1.5).
-6. Catalyst Polymarket event-level sibling-market cooldown and Track 2C dual-preprint + HN aggregator fixes.
+6. Catalyst Polymarket event-level sibling-market cooldown. Track 2C counts the sites that published a story,
+   not the channels that delivered it, and one text printed in two places only once.
 7. Daemon sleep clamping and `db_watch_enabled=False` support.
 8. Loopholes found when these fixes were replayed on live data and in the real container.
 """
@@ -36,7 +37,6 @@ from src.previral_x import (
     _FreshCandidate,
     _build_merit_shortlist,
     _build_semantic_eval_text,
-    _score_source_asymmetry,
     select_previral_standalone_picks,
 )
 from src.specialist_convergence import detect_specialist_convergence
@@ -83,13 +83,58 @@ class _DummyResp:
         return self._payload
 
 
-# --- 1. Track 2B neutral asymmetry, stub summary, PR surcharge, shortlist balance & pacing -----
+# --- 1. Track 2B: no source points, missing text, blind LLM, stub summary, PR surcharge & pacing -
 
 
-def test_track2b_source_asymmetry_is_vendor_neutral_and_stops_phantom_pr_surcharge() -> None:
-    """Primary research/engineering venues score 9.0 equally (no hardcoded big-tech allowlist,
-    no static arXiv/IEEE/ACM downgrade), terse releases with HN stub summaries fall back to
-    `why_it_matters` in semantic eval, and incur 0.0 PR penalty."""
+def _score(item: BotDBItem) -> dict[str, Any]:
+    return select_previral_standalone_picks(
+        db_items=[item], llm_client=None, min_quant_score=0.0, cohort_z_min=0.0, now_utc=NOW
+    )[0]
+
+
+def test_track2b_scores_an_item_the_same_wherever_it_was_published() -> None:
+    places = [
+        ("https://arxiv.org/abs/2612.40001", "arXiv / cs.AR", "research"),
+        ("https://eprint.iacr.org/2026/3703", "RSS / IACR Cryptology ePrint", "specialist_media"),
+        ("https://openai.com/index/story", "RSS / OpenAI News", "ecosystem_release"),
+        ("https://www.nature.com/articles/story", "Nature", "research"),
+        ("https://semiengineering.com/story", "RSS / Semiconductor Engineering", "specialist_media"),
+        ("https://www.techmeme.com/261231/p1", "RSS / Techmeme", "technology_news"),
+        ("https://news.ycombinator.com/item?id=1", "Hacker News / newest", "community"),
+        ("https://www.theverge.com/story", "RSS / The Verge", "technology_news"),
+        ("https://nobody.example/story", "Web / Nobody", "scraped_web"),
+    ]
+    scores = {
+        source: _score(_item(
+            1, "Glass core interposer cuts CoWoS-L warpage 35%", url, source=source, source_type=source_type,
+            specific_tech="Glass core interposer", raw_summary="Test vehicles verify 35% lower warpage at 510 mm panel size.",
+        ))["quant_previral_score"]
+        for url, source, source_type in places
+    }
+    assert len(set(scores.values())) == 1, scores
+
+
+def test_track2b_gives_points_for_the_text_that_a_feed_left_out() -> None:
+    """The evidence score counts what it finds in the delivered text, so a link without text lost about 7 points
+    to the same story with a full abstract. Real evidence still counts more, and it stays the upper limit."""
+    abstract = "Warpage falls 35% at 510 mm panel size. Vias reach a 40 um pitch at 99.2% yield. " + "We explain the process. " * 60
+    full, teaser, link = (
+        _score(_item(1, "Glass core interposers for large packages", "https://lab.example/1", raw_summary=text))
+        for text in (abstract, abstract[:160], "")
+    )
+    points = [p["x_signal_breakdown"] for p in (full, teaser, link)]
+    assert [b["missing_text"] for b in points] == [0.0, pytest.approx(5.3, abs=0.1), 6.0]
+    dense = "Cuts latency 41% and cost 3.2x at 1.1 pJ/bit, 99.2% yield and 3.2 Tbps in an ablation on tape-out silicon; code is open source."
+    best = _score(_item(1, "Glass core interposers for large packages", "https://lab.example/1", raw_summary=dense))["x_signal_breakdown"]
+    assert best["copy_link_empirical_density"] + best["missing_text"] == pytest.approx(19.0, abs=0.1)
+    assert full["quant_previral_score"] > link["quant_previral_score"]
+    # Counters and bare links are no text
+    for stub in ("Newest Hacker News story. Points: 1. Comments: 0. Text: ", "<p>https://lab.example/1</p>", "Comments"):
+        assert _score(_item(1, "Glass core interposers for large packages", "https://lab.example/1", raw_summary=stub)) == link
+
+
+def test_track2b_stub_summaries_use_the_note_and_get_no_phantom_pr_surcharge() -> None:
+    """Terse releases with HN stub summaries fall back to `why_it_matters` in semantic eval, and incur 0.0 PR penalty."""
     glm = _item(
         1,
         title="GLM-5.4 Weights Released",
@@ -110,68 +155,52 @@ def test_track2b_source_asymmetry_is_vendor_neutral_and_stops_phantom_pr_surchar
         why_it_matters="NSA and USG agencies issued an updated post-quantum cryptography migration deadline.",
         relevance_score=9.0,
     )
-    arxiv = _item(
-        3,
-        title="Routine Empirical Analysis of Matrix Scaling",
-        url="https://arxiv.org/abs/2612.49999",
-        source="arXiv / cs.LG",
-        source_type="research",
-        raw_summary="We evaluate standard scaling heuristics on synthetic benchmarks.",
-        relevance_score=8.0,
-    )
-    ieee_journal = _item(4, "IEEE Transactions on Electron Devices", "https://ieeexplore.ieee.org/document/999", source="IEEE", source_type="research")
-    openai_blog = _item(5, "Model architecture post", "https://openai.com/index/model-post", source="RSS / Blog")
-    tsmc_blog = _item(6, "Foundry packaging note", "https://tsmc.com/english/news/packaging", source="RSS / Blog")
-    mistral_blog = _item(7, "Model weights note", "https://mistral.ai/news/weights", source="RSS / Blog")
-
-    assert _score_source_asymmetry(glm)[0] == 9.0
-    assert _score_source_asymmetry(arxiv)[0] == 9.0
-    assert _score_source_asymmetry(ieee_journal)[0] == 9.0
-    # Zero hardcoded vendor favoritism: company blogs score identically regardless of brand
-    assert _score_source_asymmetry(openai_blog)[0] == _score_source_asymmetry(tsmc_blog)[0] == _score_source_asymmetry(mistral_blog)[0] == 5.0
-
     # Stub HN wrapper in raw_summary must fall back cleanly to why_it_matters in semantic eval text
     eval_txt = _build_semantic_eval_text(glm)
     assert "Newest Hacker News story" not in eval_txt
     assert "open-weight GLM-5.4 checkpoints" in eval_txt
-
-    picks = select_previral_standalone_picks(
-        db_items=[glm, nsa],
-        llm_client=None,
-        min_quant_score=0.0,
-        cohort_z_min=0.0,
-        max_picks=5,
-        now_utc=NOW,
-    )
-    by_id = {p["db_item_id"]: p for p in picks}
-    assert by_id[1]["x_signal_breakdown"]["pr_fluff_penalty"] == 0.0
-    assert by_id[2]["x_signal_breakdown"]["pr_fluff_penalty"] == 0.0
+    for item in (glm, nsa):
+        assert _score(item)["x_signal_breakdown"]["pr_fluff_penalty"] == 0.0
 
 
-def test_track2b_shortlist_balances_high_volume_firehose_without_capping_single_source() -> None:
-    """When >12 candidates clear the outlier gate, `_build_merit_shortlist` gives qualifying
-    non-firehose sources fair Stage 2 auditions without altering scores or hard-capping any source."""
+def test_track2b_shortlist_is_in_pure_score_order_whoever_published_it() -> None:
     def _cand(idx: int, url: str, source: str, qscore: float) -> _FreshCandidate:
         it = _item(idx, f"Breakthrough {idx}", url, source=source)
         return _FreshCandidate(item=it, dedup_key=f"k:{idx}", effective_dt=NOW, age_hours=2.0, quant_score=qscore)
 
-    arxiv_flood = [_cand(i, f"https://arxiv.org/abs/2612.{40000 + i}", "arXiv / cs.LG", 72.0 - 0.5 * i) for i in range(15)]
-    non_arxiv = [
-        _cand(101, "https://huggingface.co/zai-org/GLM-5.4", "Hugging Face", 61.0),
-        _cand(102, "https://semiengineering.com/cowos-warpage", "Semiconductor Engineering", 60.0),
-        _cand(103, "https://tsmc.com/english/news/a14", "RSS / TSMC", 59.0),
+    papers = [_cand(i, f"https://arxiv.org/abs/2612.{40000 + i}", "arXiv / cs.LG", 72.0 - i) for i in range(15)]
+    others = [
+        _cand(101, "https://huggingface.co/zai-org/GLM-5.4", "Hugging Face", 61.5),
+        _cand(102, "https://tsmc.com/english/news/a14", "RSS / TSMC", 59.5),
     ]
+    assert [c.item.item_id for c in _build_merit_shortlist(others + papers, limit=12)] == [*range(11), 101]
+    assert [c.item.item_id for c in _build_merit_shortlist(papers, limit=12)] == list(range(12))
 
-    shortlist = _build_merit_shortlist(arxiv_flood + non_arxiv, limit=12)
-    ids = [c.item.item_id for c in shortlist]
-    assert len(shortlist) == 12
-    assert {101, 102, 103}.issubset(set(ids))
-    # Returned shortlist preserves unmodified quant_score descending order
-    assert [c.quant_score for c in shortlist] == sorted((c.quant_score for c in shortlist), reverse=True)
 
-    # Zero hard cap: if arXiv is the only qualifying source, all 12 slots go to arXiv
-    arxiv_only = _build_merit_shortlist(arxiv_flood, limit=12)
-    assert [c.item.item_id for c in arxiv_only] == list(range(12))
+def test_track2b_llm_judges_blind_and_reads_the_same_room_of_text_for_every_item() -> None:
+    """The prompt asks for proof. A paper came with up to 1,400 characters of it, a Hacker News link with
+    `Points: 1. Comments: 0.`, which only says that the bot stored it minutes after it was posted."""
+    prompts: list[str] = []
+
+    class CaptureSession:
+        def post(self, url: str, headers: Any = None, json: Any = None, timeout: int = 60) -> _DummyResp:
+            prompts.append(json["messages"][1]["content"])
+            return _DummyResp(200, {"choices": [{"message": {"content": '{"picks": []}'}}]})
+
+    llm = DualLLMClient(provider="openrouter", openrouter_api_key="k", session=CaptureSession(), max_retries=1)
+    llm.score_previral_db_items_with_status([
+        _item(1, "A paper", "https://arxiv.org/abs/2612.40001", source="arXiv / cs.AR", source_type="research",
+              raw_summary="Warpage falls 35% on glass. " * 80),
+        _item(2, "A link", "https://lab.example/2", source="Hacker News / newest", source_type="community",
+              raw_summary="Newest Hacker News story. Points: 1. Comments: 0."),
+        _item(3, "A post", "https://lab.example/3", source="Hacker News / newest", source_type="community",
+              raw_summary="Newest Hacker News story. Points: 1. Comments: 0. Text: Our kernel runs 41% faster."),
+    ])
+    texts = [line.removeprefix("  Source summary: ") for line in prompts[0].splitlines() if line.startswith("  Source summary:")]
+    assert 300 < len(texts[0]) < 410
+    assert texts[1:] == ["-", "Our kernel runs 41% faster."]
+    for label in ("Source: ", "arXiv", "Hacker News", "Points:"):
+        assert label not in prompts[0]
 
 
 def test_track2b_llm_prompt_uses_positive_scope_without_hardcoded_field_blacklists() -> None:
@@ -407,6 +436,14 @@ def test_track2a_drops_llamacpp_build_tags_and_enforces_per_cluster_cap() -> Non
     assert hub_count == 2
 
 
+def test_track2a_reads_the_note_when_a_title_is_only_a_version_number() -> None:
+    """`v1.108.34` says nothing, and its topic labels alone (`LLM inference`) would fit any broad trend."""
+    note = "Fixes a race in the router that dropped streaming tool calls."
+    for title, reads_note in (("v1.108.34", True), ("b13667", True), ("vLLM v0.36.0", False), ("推理引擎发布", False)):
+        item = _item(1, title, "https://github.com/lab/router/releases/tag/1", specific_tech="LLM inference", why_it_matters=note)
+        assert (note in item.match_text()) is reads_note, title
+
+
 # --- 5. Output 1 Bluesky min_engagement & HF Space / Model L1 isolation ------------------------
 
 
@@ -517,54 +554,97 @@ def test_catalyst_polymarket_event_cooldown_stops_sibling_market_repeat_alerts(t
     assert m2 == []
 
 
-def test_track2c_blocks_dual_preprint_in_078_082_gap_and_excludes_hacker_news() -> None:
-    """1) Dual uploads across `arxiv` + `eprint.iacr.org` at 0.79 cosine must collapse (not alert).
-    2) `hacker_news` must not count as a second independent specialist venue."""
-    arxiv_item = _item(
-        1,
-        title="Auditorus: Zero-Knowledge Verification of Post-Quantum Circuits",
-        url="https://arxiv.org/abs/2612.48001",
-        source="arXiv / cs.CR",
-        specific_tech="Auditorus ZK post-quantum",
+class _AllSimilar:
+    """Every text is 0.85 similar to every other one."""
+
+    enabled = True
+
+    def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+        n = len(texts)
+        own = np.eye(n, n + 1, k=1) * np.sqrt(0.15)
+        own[:, 0] = np.sqrt(0.85)
+        return own.astype(np.float32), "fake"
+
+
+def _confirming_publishers(*items: BotDBItem) -> list[str]:
+    found = detect_specialist_convergence(db_items=list(items), embedding_engine=_AllSimilar(), now_utc=NOW)  # type: ignore[arg-type]
+    return found[0]["publishers"] if found else []
+
+
+def _techmeme(idx: int, title: str, text: str) -> BotDBItem:
+    return _item(idx, title, f"https://www.techmeme.com/261231/p{idx}", source="RSS / Techmeme", raw_summary=text)
+
+
+def _hn(idx: int, title: str, url: str) -> BotDBItem:
+    return _item(idx, title, url, source="Hacker News / newest", source_type="community",
+                 raw_summary="Newest Hacker News story. Points: 1. Comments: 0.")
+
+
+def test_track2c_counts_the_site_that_published_a_story_and_not_the_channel() -> None:
+    """Hacker News and Techmeme pass on stories. Two sites confirm each other through them, one site never confirms itself."""
+    own = _item(1, "GPT Live gets full-duplex video", "https://openai.com/index/gpt-live", source="RSS / OpenAI News")
+    linked = '<A HREF="http://www.techmeme.com/261231/p2#a1"><IMG></A> <A HREF="{}">{}</A>'
+
+    assert _confirming_publishers(own, _hn(2, "Hands on with the new voice model", "https://lab.example/voice")) == ["lab.example", "openai.com"]
+    assert _confirming_publishers(own, _hn(2, "Hands on with the new voice model", "https://openai.com/index/voice-tour")) == []
+    assert _confirming_publishers(_hn(1, "Voice models compared", "https://a.example/1"), _hn(2, "A look at live video", "https://b.example/2")) == ["a.example", "b.example"]
+
+    reuters = _techmeme(2, "Voice assistants learn to watch", linked.format("https://www.reuters.com/tech/1", "Reuters"))
+    assert _confirming_publishers(own, reuters) == ["openai.com", "reuters.com"]
+    assert _confirming_publishers(own, _techmeme(2, "Voice assistants learn to watch", linked.format("https://openai.com/index/gpt-live", "OpenAI"))) == []
+
+
+@pytest.mark.parametrize(
+    ("byline", "own_site", "confirms"),
+    [
+        ("OpenAI : OpenAI launches a voice model", "https://openai.com/index/gpt-live", False),
+        ("METR : Report on agent oversight", "https://metr.org/blog/oversight", False),
+        ("Richard Lawler / The Verge : OpenAI launches a voice model", "https://www.theverge.com/voice", False),
+        ("Richard Lawler / The Verge : OpenAI launches a voice model", "https://openai.com/index/gpt-live", True),
+        ('Someone <A HREF="http://[broken">link</A>', "https://openai.com/index/gpt-live", True),
+    ],
+)
+def test_track2c_knows_a_techmeme_story_by_its_byline_when_the_links_are_gone(byline: str, own_site: str, confirms: bool) -> None:
+    pair = (_item(1, "Full-duplex video arrives", own_site), _techmeme(2, "Voice assistants learn to watch", byline))
+    assert bool(_confirming_publishers(*pair)) is confirms
+
+
+def test_track2c_counts_one_text_in_two_places_once_and_treats_all_sites_alike() -> None:
+    """A magazine that reprints an abstract confirms nothing, and neither does a second archive with the same paper.
+    Two different texts are two sources, also when both sites are archives."""
+    abstract = (
+        "Reticle-scale packages warp when an organic core and silicon expand at different rates. We build glass core "
+        "interposers for an accelerator package and measure them on 48 test vehicles. Warpage falls 35% at 510 mm."
     )
-    iacr_item = _item(
-        2,
-        title="Auditorus: Formal Proofs for Lattice-Based Circuits",
-        url="https://eprint.iacr.org/2026/3710",
-        source="IACR ePrint",
-        specific_tech="Auditorus lattice ZK",
+    other = (
+        "Attention caches fill the memory of a server long before its compute is used. We store cold entries on a flash "
+        "tier and fetch them ahead of time, which doubles the number of users that one node can serve at equal delay."
+    )
+    paper = _item(1, "Glass cores for reticle-scale packages", "https://arxiv.org/abs/2612.40001", source="arXiv / cs.AR", raw_summary=abstract)
+    for site in ("https://eprint.iacr.org/2026/3703", "https://semiengineering.com/flat-panels", "https://huggingface.co/blog/glass"):
+        reprint = _item(2, "Keeping large panels flat (UW-Madison)", site, source="RSS / Second place", raw_summary=f"<p>A new technical paper: {abstract}</p>")
+        assert _confirming_publishers(paper, reprint) == [], site
+        assert len(_confirming_publishers(paper, _item(2, "Keeping large panels flat", site, source="RSS / Second place", raw_summary=other))) == 2, site
+
+
+def test_track2c_does_not_repeat_an_alert_that_was_stored_with_the_channel_name(tmp_path) -> None:
+    """Older alerts name Hacker News as publisher where the linked site is named today. That alone is no news."""
+    store = StateStore(str(tmp_path / "s.db"))
+    keys = ["arxiv:2612.40001", "url:lab.example/panels"]
+    store.record_convergence_alerts(
+        [{"cluster_key": keys[0], "member_keys": keys, "independent_publishers": 2, "publishers": ["arxiv", "hacker_news"]}],
+        surfaced_at_utc=_iso(5.0),
     )
 
-    v1 = np.array([1.0, 0.0], dtype=np.float32)
-    v2 = np.array([0.79, float(np.sqrt(1.0 - 0.79**2))], dtype=np.float32)
+    def alerts(*items: BotDBItem) -> list[list[str]]:
+        found = detect_specialist_convergence(db_items=list(items), embedding_engine=_AllSimilar(), state_store=store, now_utc=NOW)  # type: ignore[arg-type]
+        return [c["publishers"] for c in found]
 
-    class GapEmbedder:
-        enabled = True
-
-        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
-            return np.asarray([v1 if "verification" in t.lower() else v2 for t in texts], dtype=np.float32), "fake"
-
-    assert detect_specialist_convergence(
-        db_items=[arxiv_item, iacr_item],
-        embedding_engine=GapEmbedder(),  # type: ignore[arg-type]
-        now_utc=NOW,
-    ) == []
-
-    hn_item = _item(
-        3,
-        title="TSMC CoWoS-L interposer warpage yield study hits HN",
-        url="https://news.ycombinator.com/item?id=99999",
-        source="Hacker News",
-        specific_tech="TSMC CoWoS-L interposer warpage",
-    )
-    semi_item = _item(
-        4,
-        title="TSMC CoWoS-L interposer warpage yield study",
-        url="https://semiengineering.com/cowos-l-warpage",
-        source="Semiconductor Engineering",
-        specific_tech="TSMC CoWoS-L interposer warpage",
-    )
-    assert detect_specialist_convergence(db_items=[hn_item, semi_item], now_utc=NOW) == []
+    paper = _item(1, "Glass cores for packages", "https://arxiv.org/abs/2612.40001", source="arXiv / cs.AR")
+    link = _hn(2, "Keeping large panels flat", "https://lab.example/panels")
+    assert alerts(paper, link) == []
+    third = _item(3, "Stiff substrates without a ring", "https://other.example/stiff", source="RSS / Other")
+    assert alerts(paper, link, third) == [["arxiv", "lab.example", "other.example"]]
 
 
 # --- 7. Daemon sleep clamping & DB_WATCH_ENABLED=false -----------------------------------------
@@ -821,17 +901,6 @@ def test_unrelated_model_never_joins_a_github_repo_but_its_own_repo_and_short_na
     assert out[6, 7] == pytest.approx(0.85)  # Phi-4 model vs Phi 4 paper
     assert out[6, 8] == 0.0  # Phi-4 model vs unrelated golden ratio phi repo
     assert out[9, 10] == pytest.approx(0.85)  # Yi-1.5 model vs SGLang Yi 1.5 release
-
-
-def test_iacr_eprint_counts_as_primary_research_and_ieee_spectrum_as_trade_press() -> None:
-    """IACR ePrint gets primary research credit (9.0, same as arXiv) even when filed as `specialist_media`,
-    while IEEE Spectrum magazine gets trade press credit (7.5, distinct from IEEE journals at 9.0)."""
-    paper = _item(1, "Feistel networks", "https://eprint.iacr.org/2026/3703", source="RSS / IACR ePrint", source_type="specialist_media")
-    magazine = _item(2, "Robot hands", "https://spectrum.ieee.org/robot-hands", source="Web / IEEE Spectrum Robotics", source_type="scraped_web")
-    journal = _item(3, "3D Stacked CMOS", "https://ieeexplore.ieee.org/document/99999", source="IEEE", source_type="research")
-    assert _score_source_asymmetry(paper)[0] == 9.0
-    assert _score_source_asymmetry(magazine)[0] == 7.5
-    assert _score_source_asymmetry(journal)[0] == 9.0
 
 
 def test_heartbeat_stays_fresh_on_a_long_schedule_without_db_watch(monkeypatch, tmp_path) -> None:
