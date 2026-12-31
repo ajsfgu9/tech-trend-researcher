@@ -17,8 +17,7 @@ Key guarantees:
   corroboration is never missed due to paraphrased titles.
 - Isolates distinct `hf_trending_models` and `hf_trending_spaces` repositories structurally so
   unrelated open-weight releases or demo Spaces never collapse into a single mega-cluster
-  with unrelated repos/papers while repackaged/resized variants of one release (and short-named
-  model families such as `GLM-5.4`, `Phi-4`, `Yi-1.5`) still merge cleanly with their own releases/papers.
+  with unrelated repos/papers while repackaged/resized variants of one release still merge cleanly.
 - Applies dependence-discounted Empirical-Bayes Noisy-OR evidence confidence:
       C = 1 - prod((1 - c_i) ** w_i),   N_eff = sum(w_i),
       P_eff = sum_p max_{i in p} w_i,   L_eff = sum_L max_{i in L} w_i
@@ -114,14 +113,6 @@ _GENERIC_L1_NAME_TOKENS = frozenset(
         "llm", "ai", "ml", "image", "video", "audio", "speech", "text", "code",
         "agent", "agents", "eval", "evals", "bench", "benchmark", "train", "training",
         "lora", "gguf", "fp8", "fp4", "int4", "v1", "v2", "v3", "v4",
-    }
-)
-_VER_NUM_RE = re.compile(r"^\d+(?:\.\d+)*$")
-_ALPHA_VER_TOKEN_RE = re.compile(r"^[a-z]{2,}\d+(?:\.\d+)*$")
-_SHORT_GENERIC_PREFIXES = frozenset(
-    {
-        "ai", "ml", "dl", "rl", "ui", "ux", "cv", "os", "db", "io",
-        "go", "js", "py", "ts", "qa", "it", "hf", "pt", "tf", "fp", "bf",
     }
 )
 
@@ -220,6 +211,7 @@ _HF_VARIANT_TOKENS = frozenset(
     }
 )
 _HF_SIZE_TOKEN_RE = re.compile(r"a?\d+(?:\.\d+)?[bme]")
+_SHORT_VERSIONED_TOKEN_RE = re.compile(r"^([a-z]{2,})(\d+(?:\.\d+)*)$")
 
 
 def _is_same_hf_release(sig_a: ExternalSignal, sig_b: ExternalSignal) -> bool:
@@ -251,45 +243,63 @@ def _is_same_hf_release(sig_a: ExternalSignal, sig_b: ExternalSignal) -> bool:
 def _shares_distinctive_repo_token(repo_id: str, other: ExternalSignal) -> bool:
     """Check whether a repo's distinctive project/model name appears in another signal's text.
 
-    Supports both longer project tokens (`qwen4`, `deepseek`, `wan22`) and short-name versioned
-    model families (`GLM-5.4`, `Phi-4-mini-instruct`, `Yi-1.5-34B-Chat`) across hyphen/underscore/
-    space variants so short-named models are never penalized in L1 clustering.
+    Handles both multi-character project names (`qwen4`, `deepseek`, `mistral`) and short
+    versioned model families (`GLM-5.4` / `GLM 5.4`, `Phi-4` / `Phi 4`, `Yi-1.5` / `Yi 1.5`)
+    without matching unrelated generic words (`phi` alone, `model`, `image`, `flash`).
     """
     _org, _, repo_name = (repo_id or "").partition("/")
     if not repo_name:
         return False
-    tags_text = " ".join(str(t) for t in (other.tags or []) if t)
-    haystack = f"{other.title} {other.summary} {other.url} {tags_text}".lower()
+    haystack = f"{other.title} {other.summary} {other.url}".lower()
     if repo_name in haystack:
         return True
 
+    # Preserve dotted version numbers (`5.4`, `1.5`, `4.1`) while splitting repo separators
     raw_parts = [p for p in re.split(r"[-_/]+", repo_name) if p]
-    patterns: list[str] = []
+    core_parts = [
+        p
+        for p in raw_parts
+        if p not in _HF_VARIANT_TOKENS and not _HF_SIZE_TOKEN_RE.fullmatch(p)
+    ]
 
-    # 1. Adjacent (family name, version number) pairs, e.g. `glm-5.4` -> matches `glm-5.4`, `glm 5.4`, `glm5.4`
-    for prev, nxt in zip(raw_parts, raw_parts[1:]):
+    # 1. Adjacent short-name + version pair (e.g. `glm` + `5.4`, `phi` + `4`, `yi` + `1.5`)
+    for first, second in zip(core_parts, core_parts[1:]):
         if (
-            prev.isalpha()
-            and len(prev) >= 2
-            and prev not in _GENERIC_L1_NAME_TOKENS
-            and prev not in _HF_VARIANT_TOKENS
-            and prev not in _SHORT_GENERIC_PREFIXES
-            and _VER_NUM_RE.fullmatch(nxt)
+            len(first) >= 2
+            and first.isalpha()
+            and first not in _GENERIC_L1_NAME_TOKENS
+            and re.match(r"^\d+(?:\.\d+)*$", second)
         ):
-            patterns.append(rf"(?<![a-z0-9]){re.escape(prev)}[-_\s]?{re.escape(nxt)}(?![a-z0-9])")
+            if re.search(
+                rf"(?<![a-z0-9]){re.escape(first)}[-_\s.]?{re.escape(second)}(?![a-z0-9])",
+                haystack,
+            ):
+                return True
 
-    # 2. Distinctive single tokens (`len >= 4`, or alphanumeric family+version like `hy4.1`)
-    for part in raw_parts:
-        if (
-            part in _HF_VARIANT_TOKENS
-            or part in _GENERIC_L1_NAME_TOKENS
-            or _HF_SIZE_TOKEN_RE.fullmatch(part)
-        ):
+    # 2. Compact alpha+version tokens (`qwen4`, `hy4.1`, `wan22`) and >=4-char distinctive names
+    for tok in core_parts:
+        if tok in _GENERIC_L1_NAME_TOKENS:
             continue
-        if len(part) >= 4 or _ALPHA_VER_TOKEN_RE.fullmatch(part):
-            patterns.append(rf"(?<![a-z0-9]){re.escape(part)}(?![a-z0-9])")
-
-    return any(re.search(pat, haystack) for pat in patterns)
+        m_ver = _SHORT_VERSIONED_TOKEN_RE.fullmatch(tok)
+        if m_ver:
+            alpha, ver = m_ver.group(1), m_ver.group(2)
+            if alpha not in _GENERIC_L1_NAME_TOKENS:
+                if re.search(
+                    rf"(?<![a-z0-9]){re.escape(alpha)}[-_\s.]?{re.escape(ver)}(?![a-z0-9])",
+                    haystack,
+                ):
+                    return True
+            continue
+        for sub in tok.split("."):
+            if (
+                len(sub) >= 4
+                and sub not in _HF_VARIANT_TOKENS
+                and sub not in _GENERIC_L1_NAME_TOKENS
+                and not _HF_SIZE_TOKEN_RE.fullmatch(sub)
+            ):
+                if re.search(rf"(?<![a-z0-9]){re.escape(sub)}(?![a-z0-9])", haystack):
+                    return True
+    return False
 
 
 def _artifact_key(url: str) -> str:
@@ -476,8 +486,7 @@ def _apply_hf_model_isolation(
        models, GitHub repos, HF Daily Papers) unless they share an exact URL/arXiv link (`>= 0.999`)
        or a distinctive project/model name token.
     3. `hf_trending_models` vs `hf_daily_papers` or GitHub pairs without an exact link (`>= 0.999`) require a
-       shared distinctive model-name token (including short versioned families like `GLM-5.4` or `Phi-4`)
-       so unrelated models cannot hijack a paper or repository cluster.
+       shared distinctive model-name token so unrelated models cannot hijack a paper or repository cluster.
     """
     n = len(signals)
     if n < 2:
