@@ -589,8 +589,9 @@ class DualLLMClient:
           Phoenix replies (+5 / +20 mutual) and quote-tweets (+7).
         - Downstream Ecosystem & Industry Reach (0-15): magnitude of real-world impact across compute,
           silicon supply chains, open-source stacks, labs, or scientific fields (zero stock-ticker bias).
-        - Pre-Viral Timing & Anti-PR Rigor (0-10): primary research/specialist edge ahead of saturation;
-          hard-rejects corporate PR fluff, routine incremental papers, and off-domain pure astronomy/civil studies.
+        - Pre-Viral Timing, Domain Fit & Anti-PR Rigor (0-10): primary research/specialist edge ahead
+          of saturation with actionable technological/engineering relevance; hard-rejects corporate PR
+          fluff and purely descriptive non-technological studies.
         Returns lean scores and concise drivers only (no tweet drafting, no cashtags).
         """
         if not db_items or max_picks <= 0:
@@ -650,18 +651,19 @@ class DualLLMClient:
             "4. Downstream Ecosystem & Industry Reach (0-15): Magnitude of real-world impact across compute "
             "infrastructure, silicon supply chains, open-source stacks, research labs, or scientific fields — "
             "judge purely on technological leverage, never on public stock tickers or ticker name-dropping.\n"
-            "5. Pre-Viral Timing & Anti-PR Rigor (0-10): Primary research/specialist edge ahead of mainstream "
-            "X saturation. HARD REJECT pure observational astronomy/astrophysics, civil/urban building studies, "
-            "classical fluid/elastic mechanics without engineering/compute/biotech/energy/robotics impact, "
-            "narrow academic ablations, corporate PR, partnerships, awards, webinars, literature surveys, "
-            "minor incremental tweaks, or patch notes that trigger X's `not_interested` (-61.8) / `mute` (-58.8).\n"
+            "5. Pre-Viral Timing, Domain Fit & Anti-PR Rigor (0-10): Primary research/specialist edge ahead of "
+            "mainstream X saturation, grounded in actionable technology, computing, hardware, energy, materials, "
+            "robotics, quantum, or biotech/clinical impact (reject purely descriptive or observational studies "
+            "with no engineering or technological application). HARD REJECT corporate PR, partnerships, awards, "
+            "webinars, literature surveys, minor incremental tweaks, or patch notes that trigger X's "
+            "`not_interested` (-61.8) / `mute` (-58.8).\n"
             "DEDUP RULE: Never select two candidates covering the exact same underlying story or release; "
             "pick the single strongest primary source.\n"
             "ABSOLUTE SCORE CALIBRATION (DO NOT GRADE ON A CURVE):\n"
             "- 90-100: World-media shockwave or paradigm-shifting breakthrough engineers will quote all week.\n"
             "- 75-89: High-conviction technical breakthrough with hard empirical proof primed to travel on X.\n"
             "- 55-74: Solid routine research, survey, or incremental improvement — DO NOT SELECT.\n"
-            "- <55: Off-domain study, routine news, PR fluff, or commentary — REJECT.\n"
+            "- <55: Off-scope study, routine news, PR fluff, or commentary — REJECT.\n"
             'SILENCE-BY-DEFAULT EDITORIAL RULE: Returning {"picks": []} is the expected, preferred '
             "outcome on quiet cycles. NEVER pad up to max_picks with mediocre items.\n"
             "Return strict JSON only. Do NOT write tweets or drafts."
