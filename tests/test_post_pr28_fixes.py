@@ -181,9 +181,40 @@ def test_track2b_rolling_24h_pacing_raises_stage2_conviction_bar_without_hard_ca
             now_utc=NOW,
         )
 
-    # 4 recent vs target 3 -> +4.0 bump -> min_llm = 86.0 -> score 84 rejected, score 92 accepted
+    # 4 recent vs target 3 -> +4.0 bump -> min_llm = 86.0 -> score 84 rejected
     assert _run_with_llm_score(84) == []
-    accepted = _run_with_llm_score(92)
+    # Use a fresh candidate URL for the 92-score check so rejection memory for cand#10 does not short-circuit Stage 2
+    cand_breakout = _item(
+        11,
+        title="Co-Packaged Silicon Photonics Cuts Switch Power 48% at 3.2 Tbps (Foundry Tape-Out)",
+        url="https://semiengineering.com/cpo-48-power-breakout",
+        source="Semiconductor Engineering",
+        specific_tech="3.2 Tbps co-packaged silicon photonics",
+        bottleneck_addressed="Datacenter optical interconnect power wall",
+        raw_summary="Tape-out silicon confirms 48% power reduction at 1.1 pJ/bit and 3.2 Tbps.",
+        relevance_score=9.5,
+    )
+
+    class BreakoutLLM:
+        def has_available_provider(self) -> bool:
+            return True
+
+        def score_previral_db_items_with_status(
+            self, items: list[BotDBItem], max_picks: int = 3, candidate_context: Any = None, min_llm_score: float = 72.0
+        ) -> tuple[list[dict[str, Any]], bool]:
+            return [{"composite_id": items[0].composite_id, "x_virality_score": 92, "virality_drivers": ["48% cut"]}], True
+
+    accepted = select_previral_standalone_picks(
+        db_items=[cand_breakout],
+        llm_client=BreakoutLLM(),  # type: ignore[arg-type]
+        state_store=store,
+        min_quant_score=40.0,
+        min_llm_score=82.0,
+        min_blended_score=79.0,
+        llm_blend_weight=0.85,
+        daily_pacing_target=3,
+        now_utc=NOW,
+    )
     assert len(accepted) == 1 and accepted[0]["x_virality_score"] == 92.0
 
 
@@ -533,3 +564,19 @@ def test_daemon_clamps_sleep_to_schedule_interval_and_respects_db_watch_disabled
     )
     assert watcher_calls == 2  # startup force_inspect + 1 loop cycle
     assert len(waits) == 1 and waits[0] <= 600.0
+
+
+def test_state_store_needs_embedding_compaction_detects_legacy_json(tmp_path) -> None:
+    """Auto-compaction detector returns True when legacy JSON vectors exist and False after compaction."""
+    store = StateStore(str(tmp_path / "auto_compact.db"))
+    assert store.needs_embedding_compaction() is False
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with store._connect() as conn:
+        conn.execute(
+            "INSERT INTO embedding_cache (cache_key, model_name, vector_json, vector_blob, created_at_utc) VALUES (?, ?, ?, NULL, ?)",
+            ("legacy_k", "qwen/qwen3-embedding-8b", "[0.1, 0.2, 0.3, 0.4]", now_iso),
+        )
+    assert store.needs_embedding_compaction() is True
+    stats = store.compact_embedding_cache(retain_days=30, vacuum=True)
+    assert stats["converted"] == 1
+    assert store.needs_embedding_compaction() is False
