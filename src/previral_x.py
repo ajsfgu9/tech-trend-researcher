@@ -1523,6 +1523,7 @@ def select_previral_standalone_picks(
     dense_convergence_threshold: float | None = None,
     llm_blend_weight: float | None = None,
     daily_pacing_target: int | None = None,
+    shortlist_size: int = 12,
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Track 2B: Surface ONLY genuine outlier fresh (<=72h) tech breakthroughs primed for X.
@@ -1865,7 +1866,7 @@ def select_previral_standalone_picks(
                 eff_min_blended,
             )
 
-    shortlist = _build_merit_shortlist(qualifying_pool, limit=12)
+    shortlist = _build_merit_shortlist(qualifying_pool, limit=shortlist_size)
     by_cid = {c.item.composite_id: c for c in shortlist}
     shortlist_items = [c.item for c in shortlist]
     candidate_context: dict[str, dict[str, Any]] = {
