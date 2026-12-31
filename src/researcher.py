@@ -52,7 +52,9 @@ from src.trend_detector import detect_external_trends
 log = logging.getLogger("tech-trend-researcher")
 
 DEFAULT_MAX_DISPLAY_HF_MODELS = 2
+DEFAULT_MAX_TRACK2A_MATCHES_PER_CLUSTER = 3
 DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT = 0.85
+DEFAULT_PREVIRAL_DAILY_PACING_TARGET = 8
 DEFAULT_FULL_DIGEST_INTERVAL_HOURS = 3.0
 TREND_SUMMARY_REUSE_HOURS = 24.0
 TREND_SUMMARY_STATE_KEY = "trend_summaries"
@@ -369,6 +371,7 @@ def run_pipeline(
     min_dense_match_fit: float | None = None,
     match_mmr_lambda: float = 0.72,
     max_track2a_matches: int = 15,
+    max_track2a_matches_per_cluster: int | None = None,
     track2a_verdict_cache_hours: float | None = None,
     llm_verify_max_retries: int | None = None,
     catalyst_lookback_hours: int = 168,
@@ -384,6 +387,7 @@ def run_pipeline(
     previral_llm_blend_weight: float = DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT,
     previral_min_blended_score: float = 65.0,
     previral_cohort_z_min: float = 1.0,
+    previral_daily_pacing_target: int | None = None,
     previral_dense_convergence_threshold: float | None = None,
     convergence_lookback_hours: int = 48,
     convergence_min_relevance: float = 7.5,
@@ -482,6 +486,7 @@ def run_pipeline(
         dense_match_threshold=dense_match_threshold,
         max_llm_verifications=max_llm_match_verifications,
         max_matches=max_track2a_matches,
+        max_matches_per_cluster=max_track2a_matches_per_cluster,
         min_match_utility=min_match_utility,
         min_dense_match_fit=min_dense_match_fit,
         mmr_lambda=match_mmr_lambda,
@@ -544,6 +549,7 @@ def run_pipeline(
         cohort_z_min=previral_cohort_z_min,
         dense_convergence_threshold=previral_dense_convergence_threshold,
         llm_blend_weight=previral_llm_blend_weight,
+        daily_pacing_target=previral_daily_pacing_target,
         now_utc=run_now,
     )
     db_matches["previral_standalone_picks"] = previral_picks
@@ -729,13 +735,32 @@ def main() -> None:
     )
     parser.add_argument("--no-llm", action="store_true", help="Disable LLM calls for this run")
     parser.add_argument("--once", action="store_true", help="Run once and exit instead of daemon mode")
+    parser.add_argument(
+        "--compact-embeddings",
+        action="store_true",
+        help="Convert legacy JSON embedding_cache rows to compact float32 BLOBs, prune >30d rows, VACUUM, and exit",
+    )
     args = parser.parse_args()
+
+    state_db = os.getenv("STATE_DB_PATH", "./data/researcher_state.db")
+    if args.compact_embeddings:
+        store = StateStore(state_db)
+        before_mb = os.path.getsize(state_db) / (1024 * 1024) if os.path.exists(state_db) else 0.0
+        stats = store.compact_embedding_cache(retain_days=30, vacuum=True)
+        after_mb = os.path.getsize(state_db) / (1024 * 1024) if os.path.exists(state_db) else 0.0
+        log.info(
+            "Embedding cache compacted: converted=%d, pruned=%d, db_size=%.1f MB -> %.1f MB.",
+            stats["converted"],
+            stats["pruned"],
+            before_mb,
+            after_mb,
+        )
+        return
 
     db_configs = parse_source_db_specs(
         specs_raw=os.getenv("SOURCE_DB_SPECS"),
         legacy_single_path=os.getenv("AI_HARDWARE_DB_PATH"),
     )
-    state_db = os.getenv("STATE_DB_PATH", "./data/researcher_state.db")
     out_json = os.getenv("OUTPUT_JSON_PATH", "./data/trend_report.json")
     dash_md = os.getenv("DASHBOARD_MD_PATH", "./data/dashboard.md")
     hb_file = os.getenv("HEALTHCHECK_FILE", "./data/heartbeat.txt")
@@ -781,6 +806,9 @@ def main() -> None:
             min_dense_match_fit=min_dense_fit,
             match_mmr_lambda=float(os.getenv("MATCH_MMR_LAMBDA", "0.72")),
             max_track2a_matches=int(os.getenv("MAX_TRACK2A_MATCHES", "15")),
+            max_track2a_matches_per_cluster=int(
+                os.getenv("MAX_TRACK2A_MATCHES_PER_CLUSTER", str(DEFAULT_MAX_TRACK2A_MATCHES_PER_CLUSTER))
+            ),
             track2a_verdict_cache_hours=float(os.getenv("TRACK2A_VERDICT_CACHE_HOURS", "6")),
             llm_verify_max_retries=verify_retries,
             catalyst_lookback_hours=int(os.getenv("CATALYST_LOOKBACK_HOURS", "168")),
@@ -792,12 +820,15 @@ def main() -> None:
             max_previral_picks=int(os.getenv("MAX_PREVIRAL_PICKS", "3")),
             previral_cooldown_hours=int(os.getenv("PREVIRAL_COOLDOWN_HOURS", "72")),
             previral_min_quant_score=float(os.getenv("PREVIRAL_MIN_QUANT_SCORE", "48.0")),
-            previral_min_llm_score=float(os.getenv("PREVIRAL_MIN_LLM_SCORE", "72.0")),
+            previral_min_llm_score=float(os.getenv("PREVIRAL_MIN_LLM_SCORE", "82.0")),
             previral_llm_blend_weight=float(
                 os.getenv("PREVIRAL_LLM_BLEND_WEIGHT", str(DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT))
             ),
-            previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "65.0")),
-            previral_cohort_z_min=float(os.getenv("PREVIRAL_COHORT_Z_MIN", "1.0")),
+            previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "76.0")),
+            previral_cohort_z_min=float(os.getenv("PREVIRAL_COHORT_Z_MIN", "1.5")),
+            previral_daily_pacing_target=int(
+                os.getenv("PREVIRAL_DAILY_PACING_TARGET", str(DEFAULT_PREVIRAL_DAILY_PACING_TARGET))
+            ),
             previral_dense_convergence_threshold=pv_conv_thresh,
             convergence_lookback_hours=int(os.getenv("CONVERGENCE_LOOKBACK_HOURS", "48")),
             convergence_min_relevance=float(os.getenv("CONVERGENCE_MIN_RELEVANCE", "7.5")),
@@ -826,11 +857,13 @@ def main() -> None:
         state_store=StateStore(state_db),
         auto_detect_single_db=auto_detect,
     )
+    db_watch_enabled = os.getenv("DB_WATCH_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
     run_autonomous_daemon(
         pipeline_callback=_execute,
         watcher=watcher,
         schedule_interval_minutes=int(os.getenv("SCHEDULE_INTERVAL_MINUTES", "10")),
         db_watch_poll_seconds=int(os.getenv("DB_WATCH_POLL_SECONDS", "15")),
+        db_watch_enabled=db_watch_enabled,
         heartbeat_path=hb_file,
     )
 
