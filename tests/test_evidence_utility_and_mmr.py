@@ -1196,7 +1196,7 @@ def test_mmr_stops_when_active_llm_verification_budget_is_exhausted() -> None:
 
 
 def test_previral_soft_hn_source_asymmetry_calibration() -> None:
-    """Primary research/releases (9.0) > specialist trade (7.5) > HN (2.5) > mainstream (1.5)."""
+    """HN items remain eligible in Track 2B but carry softer asymmetry than primary/specialist sources."""
     release_item = _make_db_item(
         0,
         title="GLM-5.4 Open-Weight Release",
