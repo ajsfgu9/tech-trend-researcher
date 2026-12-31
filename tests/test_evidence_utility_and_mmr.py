@@ -1196,7 +1196,7 @@ def test_mmr_stops_when_active_llm_verification_budget_is_exhausted() -> None:
 
 
 def test_previral_soft_hn_source_asymmetry_calibration() -> None:
-    """Official releases/journals (9.0) > specialist trade (7.5) > preprints (6.0) > HN (2.5) > mainstream (1.5)."""
+    """Primary research/releases (9.0) > specialist trade (7.5) > HN (2.5) > mainstream (1.5)."""
     release_item = _make_db_item(
         0,
         title="GLM-5.4 Open-Weight Release",
@@ -1231,7 +1231,7 @@ def test_previral_soft_hn_source_asymmetry_calibration() -> None:
     )
 
     assert _score_source_asymmetry(release_item)[0] == 9.0
+    assert _score_source_asymmetry(arxiv_item)[0] == 9.0
     assert _score_source_asymmetry(semi_item)[0] == 7.5
-    assert _score_source_asymmetry(arxiv_item)[0] == 6.0
     assert _score_source_asymmetry(hn_item)[0] == 2.5
     assert _score_source_asymmetry(mainstream_item)[0] == 1.5

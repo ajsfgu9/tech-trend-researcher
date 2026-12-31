@@ -1,10 +1,12 @@
 """Regression tests for post-PR #28 live diagnostic fixes:
-1. Track 2B arXiv asymmetry rebalancing, stub-summary fallback, removal of phantom -8 PR surcharge
-   on clean terse releases, and cap-free rolling 24h pacing.
+1. Track 2B source-neutral primary asymmetry (no hardcoded lab allowlist or static preprint penalty),
+   stub-summary fallback, removal of phantom -8 PR surcharge, smooth source-neutral shortlist diversity,
+   positive LLM scope alignment, and optional cap-free rolling 24h pacing.
 2. Yahoo Finance HTML/RSS headline company-relevance guard (blocks US sidebar stories on Asian tickers).
 3. SQLite `embedding_cache` compact float32 BLOB storage, legacy JSON fallback, 30d pruning & compaction.
-4. Track 2A automated GitHub CI build tag exclusion and per-cluster accepted match cap.
-5. Output 1 Bluesky authenticated `min_engagement` enforcement and HF Space / model L1 isolation.
+4. Track 2A automated GitHub CI build tag exclusion and optional per-cluster accepted match cap.
+5. Output 1 Bluesky authenticated `min_engagement` enforcement and HF Space / model L1 isolation
+   (preserving short-name versioned models like `GLM-5.4`, `Phi-4`, `Yi-1.5`).
 6. Catalyst Polymarket event-level sibling-market cooldown and Track 2C dual-preprint + HN aggregator fixes.
 7. Daemon sleep clamping and `db_watch_enabled=False` support.
 8. Loopholes found when these fixes were replayed on live data and in the real container.
@@ -31,6 +33,8 @@ from src.matcher import match_db_items_to_external_trends
 from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, MarketCatalyst
 from src.polymarket_and_catalyst import retrieve_catalyst_db_context
 from src.previral_x import (
+    _FreshCandidate,
+    _build_merit_shortlist,
     _build_semantic_eval_text,
     _score_source_asymmetry,
     select_previral_standalone_picks,
@@ -79,12 +83,13 @@ class _DummyResp:
         return self._payload
 
 
-# --- 1. Track 2B rebalancing, stub summary, PR surcharge & rolling 24h pacing ------------------
+# --- 1. Track 2B source-neutral asymmetry, stub summary, PR surcharge, shortlist diversity & pacing ---
 
 
-def test_track2b_rebalances_arxiv_below_official_releases_and_stops_phantom_pr_surcharge() -> None:
-    """Official lab/model/policy releases outscore routine arXiv preprints, terse releases with
-    HN stub summaries fall back to `why_it_matters` in semantic eval and incur 0.0 PR penalty."""
+def test_track2b_source_asymmetry_is_brand_neutral_and_stops_phantom_pr_surcharge() -> None:
+    """No hardcoded big-lab allowlist (`openai.com` == `mistral.ai`), primary research/journals/
+    releases/`.gov` agencies share `9.0`, terse releases with HN stub summaries fall back to
+    `why_it_matters` in semantic eval and incur 0.0 PR penalty."""
     glm = _item(
         1,
         title="GLM-5.4 Weights Released",
@@ -114,10 +119,17 @@ def test_track2b_rebalances_arxiv_below_official_releases_and_stops_phantom_pr_s
         raw_summary="We evaluate standard scaling heuristics on synthetic benchmarks.",
         relevance_score=8.0,
     )
+    ieee_paper = _item(4, "IEEE Transactions on Electron Devices", "https://ieeexplore.ieee.org/document/999", source="IEEE")
+    acm_paper = _item(5, "ACM SIGPLAN Kernel Study", "https://dl.acm.org/doi/10.1145/999", source="ACM")
+    openai_blog = _item(6, "Lab Engineering Post", "https://openai.com/index/foo", source="RSS / Blog")
+    mistral_blog = _item(7, "Lab Engineering Post", "https://mistral.ai/news/foo", source="RSS / Blog")
 
     assert _score_source_asymmetry(glm)[0] == 9.0
-    assert _score_source_asymmetry(nsa)[0] == 9.0
-    assert _score_source_asymmetry(arxiv)[0] == 6.0
+    assert _score_source_asymmetry(nsa)[0] == 9.0  # structural .gov TLD
+    assert _score_source_asymmetry(arxiv)[0] == 9.0
+    assert _score_source_asymmetry(ieee_paper)[0] == 9.0
+    assert _score_source_asymmetry(acm_paper)[0] == 9.0
+    assert _score_source_asymmetry(openai_blog)[0] == _score_source_asymmetry(mistral_blog)[0] == 5.0
 
     # Stub HN wrapper in raw_summary must fall back cleanly to why_it_matters in semantic eval text
     eval_txt = _build_semantic_eval_text(glm)
@@ -135,6 +147,60 @@ def test_track2b_rebalances_arxiv_below_official_releases_and_stops_phantom_pr_s
     by_id = {p["db_item_id"]: p for p in picks}
     assert by_id[1]["x_signal_breakdown"]["pr_fluff_penalty"] == 0.0
     assert by_id[2]["x_signal_breakdown"]["pr_fluff_penalty"] == 0.0
+
+
+def test_track2b_shortlist_prevents_single_publisher_monopoly_without_hard_cap_or_score_mutation() -> None:
+    """Smooth publisher-neutral diminishing returns in `_build_merit_shortlist` lets close qualifying
+    outliers from other venues enter the 12-item Stage 2 shortlist without mutating any candidate's
+    `quant_score` or hard-capping a publisher whose 12 items are genuinely far ahead."""
+
+    def _cand(idx: int, url: str, source: str, qscore: float) -> _FreshCandidate:
+        it = _item(idx, f"Breakthrough {idx}", url, source=source)
+        return _FreshCandidate(item=it, dedup_key=f"k:{idx}", effective_dt=NOW, age_hours=2.0, quant_score=qscore)
+
+    # Case A: 12 arXiv items (65.0..59.5) + 3 close non-arXiv outliers (58.5..57.5) -> non-arXiv gets shortlisted
+    close_pool = [
+        _cand(i, f"https://arxiv.org/abs/2612.100{i:02d}", "arXiv / cs.AR", 65.0 - 0.5 * i)
+        for i in range(12)
+    ] + [
+        _cand(20, "https://huggingface.co/zai-org/GLM-5.4", "Hugging Face", 58.5),
+        _cand(21, "https://www.nsa.gov/pqc", "NSA", 58.0),
+        _cand(22, "https://semiengineering.com/cowos-yield", "Semiconductor Engineering", 57.5),
+    ]
+    shortlist_a = _build_merit_shortlist(close_pool, limit=12)
+    ids_a = {c.item.item_id for c in shortlist_a}
+    assert {20, 21, 22}.issubset(ids_a)
+    assert len(shortlist_a) == 12
+    # Returned shortlist stays sorted strictly by pure quant_score (zero score mutation)
+    assert [c.quant_score for c in shortlist_a] == sorted((c.quant_score for c in shortlist_a), reverse=True)
+
+    # Case B: 12 unmistakable arXiv breakthroughs (80.0) vs mediocre 52.0 others -> NO hard cap (all 12 win)
+    dominant_pool = [
+        _cand(i, f"https://arxiv.org/abs/2612.200{i:02d}", "arXiv / cs.AR", 80.0)
+        for i in range(12)
+    ] + [
+        _cand(30, "https://semiengineering.com/minor", "Semiconductor Engineering", 52.0),
+        _cand(31, "https://github.com/org/minor", "GitHub", 52.0),
+    ]
+    shortlist_b = _build_merit_shortlist(dominant_pool, limit=12)
+    assert {c.item.item_id for c in shortlist_b} == set(range(12))
+
+
+def test_track2b_llm_prompt_uses_positive_scope_alignment_without_hardcoded_field_denylist() -> None:
+    """Stage 2 prompt avoids hardcoded scientific field blacklists and anti-academic phrases."""
+    captured: list[str] = []
+
+    class CaptureSession:
+        def post(self, url: str, headers: Any = None, json: Any = None, timeout: int = 60) -> _DummyResp:
+            captured.append(json["messages"][0]["content"])
+            return _DummyResp(200, {"choices": [{"message": {"content": '{"picks": []}'}}]})
+
+    llm = DualLLMClient(provider="openrouter", openrouter_api_key="k", session=CaptureSession(), max_retries=1)
+    llm.score_previral_db_items_with_status([_item(1, "Test", "https://example.com/1")])
+    sys_prompt = captured[0]
+    assert "observational astronomy" not in sys_prompt.lower()
+    assert "narrow academic ablations" not in sys_prompt.lower()
+    assert "score low regardless of source" in sys_prompt.lower()
 
 
 def test_track2b_rolling_24h_pacing_raises_stage2_conviction_bar_without_hard_cap(tmp_path) -> None:
@@ -185,9 +251,8 @@ def test_track2b_rolling_24h_pacing_raises_stage2_conviction_bar_without_hard_ca
             now_utc=NOW,
         )
 
-    # 4 recent vs target 3 -> +4.0 bump -> min_llm = 86.0 -> score 84 rejected
+    # 4 recent vs target 3 -> +4.0 bump -> min_llm = 86.0 -> score 84 held back
     assert _run_with_llm_score(84) == []
-    # Use a fresh candidate URL for the 92-score check so rejection memory for cand#10 does not short-circuit Stage 2
     cand_breakout = _item(
         11,
         title="Co-Packaged Silicon Photonics Cuts Switch Power 48% at 3.2 Tbps (Foundry Tape-Out)",
@@ -410,6 +475,27 @@ def test_bluesky_authenticated_enforces_min_engagement_and_hf_l1_isolation_block
     isolated = _apply_hf_model_isolation(sim, l1_sigs)
     assert isolated[0, 1] == 0.0  # gflow4ai vs unrelated Wan 2.2 Space
     assert isolated[2, 3] == 0.0  # tencent/Hy4.1-flash vs HyperCLOVA X OMNI paper
+
+
+def test_short_name_versioned_models_merge_with_matching_github_releases_and_stay_isolated_from_unrelated() -> None:
+    """Short-name versioned models (`GLM-5.4`, `Phi-4`, `Yi-1.5`) still merge with matching GitHub
+    releases even when punctuation differs (`GLM 5.4`, `Phi 4`), while generic capability words
+    (`vision`, `coder`) never cause unrelated cross-model merges."""
+
+    def sig(platform: str, url: str, title: str) -> ExternalSignal:
+        return ExternalSignal(url, platform, platform, url, title, "", _iso(3), NOW.isoformat())
+
+    signals = [
+        sig("hf_trending_models", "https://huggingface.co/zai-org/GLM-5.4-Vision", "HF Model zai-org/GLM-5.4-Vision"),
+        sig("github_releases", "https://github.com/vllm-project/vllm/releases/tag/v0.9.0", "vLLM v0.9.0 adds GLM 5.4 FP8 serving"),
+        sig("hf_trending_models", "https://huggingface.co/microsoft/Phi-4-mini-instruct", "HF Model microsoft/Phi-4-mini-instruct"),
+        sig("github_releases", "https://github.com/ggml-org/llama.cpp/releases/tag/v2.0", "llama.cpp v2.0 adds Phi 4 quantization"),
+        sig("hf_daily_papers", "https://huggingface.co/papers/2612.99999", "HyperCLOVA Vision: Unrelated Vision Benchmark"),
+    ]
+    out = _apply_hf_model_isolation(np.full((5, 5), 0.85, dtype=np.float32), signals)
+    assert out[0, 1] == pytest.approx(0.85)  # GLM-5.4-Vision <-> vLLM "GLM 5.4"
+    assert out[2, 3] == pytest.approx(0.85)  # Phi-4-mini-instruct <-> llama.cpp "Phi 4"
+    assert out[0, 4] == 0.0  # GLM-5.4-Vision does NOT merge on generic "vision" with HyperCLOVA Vision
 
 
 # --- 6. Catalyst Polymarket event-level cooldown & Track 2C dual-preprint / HN fixes -----------
@@ -755,11 +841,12 @@ def test_unrelated_model_never_joins_a_github_repo_but_its_own_repo_does() -> No
     assert out[2, 3] == pytest.approx(0.85)
 
 
-def test_crypto_paper_archive_counts_as_an_archive_and_ieee_spectrum_as_press() -> None:
-    """The bot files the IACR ePrint feed as `specialist_media`, which kept it at 7.5 points."""
+def test_crypto_paper_archive_matches_primary_research_and_ieee_spectrum_stays_trade_press() -> None:
+    """IACR ePrint is a primary research archive (`9.0`, equal to arXiv/IEEE), while IEEE Spectrum
+    is trade press (`7.5`, never promoted to `9.0` via its parent `ieee.org` domain)."""
     paper = _item(1, "Feistel networks", "https://eprint.iacr.org/2026/3703", source="RSS / IACR ePrint", source_type="specialist_media")
     magazine = _item(2, "Robot hands", "https://spectrum.ieee.org/robot-hands", source="Web / IEEE Spectrum Robotics", source_type="scraped_web")
-    assert _score_source_asymmetry(paper)[0] == 6.0
+    assert _score_source_asymmetry(paper)[0] == 9.0
     assert _score_source_asymmetry(magazine)[0] == 7.5
 
 
