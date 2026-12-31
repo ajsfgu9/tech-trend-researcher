@@ -46,7 +46,7 @@ Discovery-first architectural guarantees (zero arbitrary caps/quotas, zero circu
   - `self_echo` (`0.22..0.58`): exact same URL/title on a single-platform cluster from its own origin.
 - Time-Limited LLM Verdict Cache (`StateStore` `track2a_verdict_cache`):
   Caches verified (`True`/`False`) verdicts keyed by `(article_key, lead_trend_url)` —
-  never `cluster_id` — with a configurable TTL (`TRACK2A_VERDICT_CACHE_HOURS`, default 6h)
+  never `cluster_id` — with a configurable TTL (`TRACK2A_VERDICT_CACHE_HOURS`, default 24h)
   so recurring daemon runs do not re-burn LLM budget on unchanged pairs while still
   re-evaluating once a cluster accumulates fresh context after the TTL expires.
 - Fail-Closed LLM Verification with Retries & Direct Telegram Alerting:
@@ -110,7 +110,7 @@ CALIBRATION_EMA_ALPHA = 0.25
 RESIDUAL_LEXICAL_BONUS_WEIGHT = 0.15
 SPECIFIC_LEXICAL_DENOM_PRIOR = 2.0
 DEFAULT_MIN_DENSE_MATCH_FIT = 0.25
-DEFAULT_TRACK2A_VERDICT_CACHE_HOURS = 6.0
+DEFAULT_TRACK2A_VERDICT_CACHE_HOURS = 24.0
 
 # Generic domain-wide tokens that appear across unrelated AI/hardware/software records and
 # must NOT satisfy the specific-term lexical overlap guard in dense embedding mode.
