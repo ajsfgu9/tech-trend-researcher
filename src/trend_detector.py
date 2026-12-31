@@ -470,13 +470,14 @@ def _apply_hf_model_isolation(
             pj = plats[j]
             if pj not in _L1_ARTIFACT_PLATFORMS:
                 continue
-            if float(sim_matrix[i, j]) >= 0.999:
-                continue
-
-            # 1. Model vs Model
+            # 1. Model vs Model: ALWAYS enforce release-level isolation even if embeddings
+            # are identical (>= 0.999) or boilerplate model-card arXiv tags triggered an exact link.
             if model_ids[i] and model_ids[j]:
                 if not _is_same_hf_release(signals[i], signals[j]):
                     _zero_pair(i, j)
+                continue
+
+            if float(sim_matrix[i, j]) >= 0.999:
                 continue
 
             # 2. Space vs any L1 artifact (other Space, Model, GitHub repo, HF Daily Paper)
