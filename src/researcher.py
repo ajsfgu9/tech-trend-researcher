@@ -757,6 +757,19 @@ def main() -> None:
         )
         return
 
+    startup_store = StateStore(state_db)
+    if startup_store.needs_embedding_compaction():
+        before_mb = os.path.getsize(state_db) / (1024 * 1024) if os.path.exists(state_db) else 0.0
+        stats = startup_store.compact_embedding_cache(retain_days=30, vacuum=True)
+        after_mb = os.path.getsize(state_db) / (1024 * 1024) if os.path.exists(state_db) else 0.0
+        log.info(
+            "Auto-compacted legacy/bloated state DB on startup: converted=%d, pruned=%d, db_size=%.1f MB -> %.1f MB.",
+            stats["converted"],
+            stats["pruned"],
+            before_mb,
+            after_mb,
+        )
+
     db_configs = parse_source_db_specs(
         specs_raw=os.getenv("SOURCE_DB_SPECS"),
         legacy_single_path=os.getenv("AI_HARDWARE_DB_PATH"),
@@ -809,7 +822,7 @@ def main() -> None:
             max_track2a_matches_per_cluster=int(
                 os.getenv("MAX_TRACK2A_MATCHES_PER_CLUSTER", str(DEFAULT_MAX_TRACK2A_MATCHES_PER_CLUSTER))
             ),
-            track2a_verdict_cache_hours=float(os.getenv("TRACK2A_VERDICT_CACHE_HOURS", "6")),
+            track2a_verdict_cache_hours=float(os.getenv("TRACK2A_VERDICT_CACHE_HOURS", "24")),
             llm_verify_max_retries=verify_retries,
             catalyst_lookback_hours=int(os.getenv("CATALYST_LOOKBACK_HOURS", "168")),
             catalyst_min_relevance=float(os.getenv("CATALYST_MIN_RELEVANCE", "7.5")),
@@ -824,7 +837,7 @@ def main() -> None:
             previral_llm_blend_weight=float(
                 os.getenv("PREVIRAL_LLM_BLEND_WEIGHT", str(DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT))
             ),
-            previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "76.0")),
+            previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "79.0")),
             previral_cohort_z_min=float(os.getenv("PREVIRAL_COHORT_Z_MIN", "1.5")),
             previral_daily_pacing_target=int(
                 os.getenv("PREVIRAL_DAILY_PACING_TARGET", str(DEFAULT_PREVIRAL_DAILY_PACING_TARGET))

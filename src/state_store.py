@@ -1107,6 +1107,24 @@ class StateStore:
             )
             return cur.rowcount
 
+    def needs_embedding_compaction(self, freelist_mb_threshold: float = 100.0) -> bool:
+        """Return True when legacy JSON `embedding_cache` rows remain or SQLite freelist exceeds threshold."""
+        with self._connect() as conn:
+            legacy = conn.execute(
+                """
+                SELECT 1
+                FROM embedding_cache
+                WHERE (vector_blob IS NULL OR length(vector_blob) = 0)
+                  AND vector_json != ''
+                LIMIT 1
+                """
+            ).fetchone()
+            if legacy is not None:
+                return True
+            free_pages = int((conn.execute("PRAGMA freelist_count").fetchone() or [0])[0] or 0)
+            page_size = int((conn.execute("PRAGMA page_size").fetchone() or [4096])[0] or 4096)
+            return (free_pages * page_size) >= int(max(1.0, float(freelist_mb_threshold)) * 1024 * 1024)
+
     def compact_embedding_cache(
         self,
         retain_days: int = 30,
