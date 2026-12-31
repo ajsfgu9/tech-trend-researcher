@@ -42,8 +42,8 @@ Discovery-first architectural guarantees (zero arbitrary caps/quotas, zero circu
   while `I_gain` performs factual corroboration accounting:
   - `cross_source` (`1.00`): independent external validation.
   - `same_platform_related` (`0.68..0.85`): distinct story on the same origin platform.
-  - `paper_mirror` (`0.45..0.75`): exact same arXiv ID mirrored onto `hf_daily_papers` only.
   - `self_echo` (`0.22..0.58`): exact same URL/title on a single-platform cluster from its own origin.
+  The same rule holds for every site.
 - Time-Limited LLM Verdict Cache (`StateStore` `track2a_verdict_cache`):
   Caches verified (`True`/`False`) verdicts keyed by `(article_key, lead_trend_url)` —
   never `cluster_id` — with a configurable TTL (`TRACK2A_VERDICT_CACHE_HOURS`, default 24h)
@@ -480,27 +480,29 @@ def _infer_db_origin_platform(item: BotDBItem) -> str | None:
     return None
 
 
+# Two names for one place: what one of them shows is no second source for the other.
+_SAME_PLATFORM_FAMILIES: tuple[set[str], ...] = (
+    {"github", "github_releases"},
+    {"hf_trending_models", "hf_trending_spaces"},
+    {"arxiv", "hf_daily_papers"},  # Hugging Face Daily Papers lists papers from arXiv
+)
+
+
 def _compute_information_gain(
     db_origin: str | None,
     canon_db_url: str,
     db_artifact: str,
     norm_db_title: str,
-    db_arxiv_id: str,
     trend: ExternalTrendCluster,
     cluster_urls: set[str],
     cluster_artifacts: set[str],
     cluster_titles: set[str],
-    cluster_arxiv_ids: set[str],
     cluster_platforms: set[str],
 ) -> tuple[float, str]:
-    """Compute factual corroboration Information Gain in [0.22, 1.00] without platform bans.
+    """Compute factual corroboration Information Gain in [0.22, 1.00] without platform bans or exceptions.
 
     - Independent cross-source validation (specialist DB -> HN, arXiv -> HN/GitHub, or HN -> multi-platform):
       `1.00` (`cross_source`).
-    - Exact arXiv <-> Hugging Face Daily Papers mirror (same arXiv ID or exact title on an
-      `hf_daily_papers`-only cluster): `0.45 .. 0.75` scaled by cluster confidence (`paper_mirror`).
-      Prevents counting one mirrored preprint as two independent sources while keeping high-confidence
-      papers eligible on merit.
     - Same-platform related (different URL & title on single-platform cluster):
       `0.68 .. 0.85` scaled by cluster confidence (`same_platform_related`).
     - Exact same-origin self-echo (same URL or title on single-platform cluster from own origin):
@@ -508,31 +510,8 @@ def _compute_information_gain(
     """
     conf = max(0.0, min(1.0, float(trend.evidence_confidence)))
 
-    if db_origin == "arxiv" and cluster_platforms == {"hf_daily_papers"}:
-        is_same_paper = (
-            (bool(db_arxiv_id) and db_arxiv_id in cluster_arxiv_ids)
-            or (bool(norm_db_title) and norm_db_title in cluster_titles)
-        )
-        if is_same_paper:
-            gain = 0.45 + 0.30 * conf
-            return round(gain, 3), "paper_mirror"
-        return 1.0, "cross_source"
-
-    same_origin_family = (
-        (
-            db_origin in {"github", "github_releases"}
-            and bool(cluster_platforms)
-            and cluster_platforms <= {"github", "github_releases"}
-        )
-        or (
-            db_origin in {"hf_trending_models", "hf_trending_spaces"}
-            and bool(cluster_platforms)
-            and cluster_platforms <= {"hf_trending_models", "hf_trending_spaces"}
-        )
-        or (db_origin is not None and cluster_platforms == {db_origin})
-    )
-
-    if not same_origin_family:
+    family = next((f for f in _SAME_PLATFORM_FAMILIES if db_origin in f), {db_origin})
+    if not cluster_platforms or not cluster_platforms <= family:
         return 1.0, "cross_source"
 
     is_exact_self = (
@@ -933,12 +912,10 @@ def match_db_items_to_external_trends(
                 canon_db_url=canon_db_url,
                 db_artifact=db_artifact,
                 norm_db_title=norm_db_title,
-                db_arxiv_id=db_arxiv_id,
                 trend=trend,
                 cluster_urls=cluster_urls[t_idx],
                 cluster_artifacts=cluster_artifacts[t_idx],
                 cluster_titles=cluster_titles[t_idx],
-                cluster_arxiv_ids=cluster_arxiv_ids[t_idx],
                 cluster_platforms=cluster_platforms[t_idx],
             )
             utility, pair_quality = _compute_match_utility(
