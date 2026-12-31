@@ -24,11 +24,13 @@ Zero extra pip dependencies (pure `requests` + stdlib):
      is skipped and reported.
 2. Resilient Step 6 News Headline Waterfall (strict `<= 72h` freshness, XXE-hardened):
    - Tier 1: Yahoo `/quote/{sym}/` SSR HTML (company/sector/industry metadata + legacy stream),
-     then the ticker's own `/quote/{sym}/news/` page when the quote page has no headlines.
+     then the ticker's own `/quote/{sym}/news/` page when the quote page has no headlines,
+     filtered to verify each headline actually mentions the company or ticker (blocking generic
+     US homepage/sidebar stories injected onto Asian/non-US quote pages).
    - Tier 2: Finnhub Official REST API (`GET /api/v1/company-news`, `X-Finnhub-Token` header)
      when `FINNHUB_API_KEY` is configured (covering US + 37 dual-listed non-US ADRs).
    - Tier 3: Yahoo Finance RSS (`feeds.finance.yahoo.com/rss/2.0/headline?s={sym}`), zero-auth
-     XML feed supporting both US and international Yahoo tickers.
+     XML feed supporting both US and international Yahoo tickers (company/ticker verified).
    - Tier 4: Google News RSS (`news.google.com/rss/search`), zero-auth universal fallback with
      company-name relevance verification covering non-ADR Asian/European bellwethers as well.
      A headline must contain the full company name or an unmistakable ticker form (`NYSE:SNAP`).
@@ -735,6 +737,79 @@ _EVERYDAY_ONE_WORD_NAMES = (_AMBIGUOUS_SINGLE_WORD_ALIASES - {"meta"}) | {
     "cadence", "canon", "coherent", "disco", "fuji", "glory", "go", "ly", "m3", "max", "olympus", "shibuya", "siemens",
     "sphere",
 }
+
+# Generic geographic / corporate words that alone cannot prove a scraped Yahoo headline belongs to a ticker.
+_GENERIC_COMPANY_HEADLINE_WORDS = frozenset(
+    {
+        "china", "chinese", "hong", "kong", "taiwan", "japan", "japanese", "korea", "korean",
+        "america", "american", "united", "states", "global", "world", "international", "national",
+        "general", "first", "pacific", "asia", "asian", "europe", "european", "beijing", "shanghai",
+        "shenzhen", "guangzhou", "hangzhou", "suzhou", "tokyo", "seoul", "taipei", "singapore",
+        "group", "holding", "holdings", "industry", "industries", "industrial", "enterprise",
+        "enterprises", "capital", "venture", "ventures", "partners", "digital", "tech", "technology",
+        "technologies", "system", "systems", "semiconductor", "semiconductors", "microelectronics",
+        "electronic", "electronics", "electric", "electrical", "energy", "power", "advanced",
+        "materials", "scientific", "medical", "pharma", "pharmaceutical", "pharmaceuticals",
+        "biotech", "biotechnology", "communications", "telecom", "software", "solutions",
+        "network", "networks", "device", "devices", "component", "components", "optics", "optical",
+        "photonics", "precision", "robotics", "automation", "aerospace", "defense", "aviation",
+        "instrument", "instruments", "equipment", "manufacturing", "research", "laboratory", "labs",
+        "data", "cloud", "computing", "computer", "computers", "intelligence", "intelligent",
+        "information", "security", "services", "products", "corporation", "company", "limited",
+    }
+)
+
+
+def _filter_company_relevant_headlines(
+    titles: list[str],
+    sym: str,
+    company_name: str,
+) -> list[str]:
+    """Filter scraped Yahoo HTML/RSS headlines so generic US homepage/sidebar stories
+    (e.g. OpenAI/CrowdStrike/Bitcoin cards on Asian quote pages like `6727.HK`) are dropped."""
+    if not titles:
+        return []
+    clean_sym = str(sym or "").strip().upper()
+    base_sym = clean_sym.split(".", 1)[0]
+    _query, base_terms = _build_google_news_query_and_terms(clean_sym, company_name)
+    terms: list[str] = list(base_terms)
+
+    if clean_sym:
+        terms.append(clean_sym.lower())
+    if base_sym:
+        if base_sym.isdigit():
+            terms.extend([f"({base_sym})", f":{base_sym}", f"{base_sym}."])
+            unpadded = base_sym.lstrip("0")
+            if unpadded and len(unpadded) >= 3:
+                terms.extend([f"({unpadded})", f":{unpadded}"])
+        elif len(base_sym) >= 3 and base_sym.lower() not in _EVERYDAY_ONE_WORD_NAMES:
+            terms.append(base_sym.lower())
+
+    full_name = " ".join(str(company_name or "").split())
+    short_name = _LEGAL_NAME_TAIL_RE.sub("", full_name).strip(" ,.-") or full_name
+    # Strip parenthetical city/region qualifiers like "Transwarp Technology (Shanghai)"
+    no_paren = re.sub(r"\([^)]*\)", " ", short_name)
+    clean_words = [w.strip(" ,.-") for w in re.split(r"[\s/]+", no_paren) if w.strip(" ,.-")]
+    for w in clean_words:
+        wl = w.lower()
+        if (
+            len(wl) >= 5
+            and wl.isalpha()
+            and wl not in _EVERYDAY_ONE_WORD_NAMES
+            and wl not in _GENERIC_COMPANY_HEADLINE_WORDS
+        ):
+            terms.append(wl)
+            break  # Anchor on the leading distinctive brand token (e.g. "photonix", "transwarp", "deepzero")
+
+    uniq_terms = tuple(dict.fromkeys(t for t in terms if t))
+    if not uniq_terms:
+        return []
+
+    patterns = [
+        re.compile(rf"{'(?<![a-z0-9])' if t[0].isalnum() else ''}{re.escape(t)}(?![a-z0-9])", re.IGNORECASE)
+        for t in uniq_terms
+    ]
+    return [t for t in titles if any(p.search(t) for p in patterns)]
 
 
 def _build_google_news_query_and_terms(sym: str, company_name: str) -> tuple[str, tuple[str, ...]]:
@@ -1635,13 +1710,14 @@ def _collect_market_anomalies_via_tradingview(
             html_enrich_calls += 1
             if not cand["is_us"]:
                 intl_html_calls += 1
-            q_meta, news_titles, s_rl = enrich_yahoo_html_fn(session, sym, now_utc)
+            q_meta, raw_yahoo_titles, s_rl = enrich_yahoo_html_fn(session, sym, now_utc)
             if s_rl:
                 html_rate_limited = True
             # Kept even when rate-limited: the quote page may have loaded and only the news page been refused
             company_name = q_meta.get("company_name") or company_name
             sector = q_meta.get("sector") or sector
             industry = q_meta.get("industry") or industry
+            news_titles = _filter_company_relevant_headlines(raw_yahoo_titles, sym, company_name)
 
         # Tier 2: Finnhub official JSON API (when FINNHUB_API_KEY is configured)
         if not news_titles and fh_key and not finnhub_rate_limited:
@@ -1667,8 +1743,10 @@ def _collect_market_anomalies_via_tradingview(
             if yrss_rl:
                 yahoo_rss_rate_limited = True
             elif yrss_titles:
-                news_titles = yrss_titles
-                _note_fallback("yahoo_rss")
+                filtered_yrss = _filter_company_relevant_headlines(yrss_titles, sym, company_name)
+                if filtered_yrss:
+                    news_titles = filtered_yrss
+                    _note_fallback("yahoo_rss")
 
         # Tier 4: Google News RSS search (universal zero-auth fallback with relevance check)
         if not news_titles and not gnews_rate_limited:
