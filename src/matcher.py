@@ -4,6 +4,8 @@ Discovery-first architectural guarantees (zero arbitrary caps/quotas, zero circu
 - Track 2A compares upstream bot DB items strictly against live external trend clusters
   using focused `match_text()` representations, dense centroid reuse, exact canonical
   URL / arXiv ID artifact linking, and Szymkiewicz–Simpson lexical overlap.
+- Filters automated GitHub CI/nightly/rolling build tags (`ciflow/*`, `viable/strict/*`,
+  `b13xxx`, `-rc2`) before matching so per-commit tags never flood Track 2A.
 - Model-Aware Dense Auto-Calibration (`StateStore` `similarity_calibration`):
   Estimates the empirical background cosine distribution `(mu, sigma)` via robust
   `median` and `1.4826 * MAD` directly from the unclipped cross-similarity matrix when
@@ -53,11 +55,12 @@ Discovery-first architectural guarantees (zero arbitrary caps/quotas, zero circu
   pair is NEVER auto-published as verified and NEVER silently discarded or cached — it is
   recorded in `llm_verification_failures` for direct reporting via Telegram and remains
   eligible on the next cycle.
-- Full-Corpus Exact On-the-Fly MMR + Empirical-Bayes Cluster Precision Discounting:
-  Evaluates 100% of candidates clearing `min_match_utility` (no 150-item truncation, no
-  25% per-source quota, and no hard per-cluster rejection bans) using on-the-fly vectorized
+- Full-Corpus Exact On-the-Fly MMR + Empirical-Bayes Cluster Precision Discounting +
+  Optional Per-Cluster Diversity Cap (`MAX_TRACK2A_MATCHES_PER_CLUSTER`):
+  Evaluates 100% of candidates clearing `min_match_utility` using on-the-fly vectorized
   dot products (`cand_vecs @ cand_vecs[ci]` in dense mode; inverted postings in sparse mode —
-  avoiding any MxM similarity matrix allocation with O(M) working buffers).
+  avoiding any MxM similarity matrix allocation with O(M) working buffers), while preventing
+  one mega-cluster from consuming the entire Track 2A digest.
 - If Output 1 is empty, Track 2A strictly returns `has_viral_db_matches: "NO"` with 0 matches.
 - Track 2B (`src/previral_x.py`) scores strictly fresh (<=72h fail-closed) high-conviction
   DB items using a Tech Breakthrough × Dec 2026 X Phoenix pre-viral engine.
@@ -80,7 +83,7 @@ import numpy as np
 from src.external_collectors import DEFAULT_MASTODON_INSTANCES, canonicalize_url
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, DBViralMatch, ExternalTrendCluster
-from src.previral_x import select_previral_standalone_picks
+from src.previral_x import _is_automated_release_tag_url, select_previral_standalone_picks
 from src.security_utils import validate_mastodon_instance
 from src.similarity import (
     EmbeddingEngine,
@@ -609,6 +612,7 @@ def match_db_items_to_external_trends(
     dense_match_threshold: float = 0.58,
     max_llm_verifications: int = 15,
     max_matches: int = 15,
+    max_matches_per_cluster: int | None = None,
     min_match_utility: float = 32.0,
     min_dense_match_fit: float | None = None,
     mmr_lambda: float = 0.72,
@@ -657,6 +661,18 @@ def match_db_items_to_external_trends(
     else:
         eff_min_dense_fit = float(min_dense_match_fit)
     eff_min_dense_fit = max(0.0, min(0.95, eff_min_dense_fit))
+
+    if max_matches_per_cluster is None:
+        raw_mpc = os.getenv("MAX_TRACK2A_MATCHES_PER_CLUSTER", "").strip()
+        if raw_mpc:
+            try:
+                eff_max_per_cluster = max(0, int(raw_mpc))
+            except ValueError:
+                eff_max_per_cluster = 0
+        else:
+            eff_max_per_cluster = 0
+    else:
+        eff_max_per_cluster = max(0, int(max_matches_per_cluster))
 
     eff_verify_retries: int | None = verify_max_retries
     if eff_verify_retries is None:
@@ -820,10 +836,14 @@ def match_db_items_to_external_trends(
     llm_configured = llm_client is not None and bool(llm_client.provider_chain())
     below_fit_floor = 0
     below_utility_floor = 0
+    filtered_ci_tags = 0
 
     for db_idx, item in enumerate(db_items):
         canon_db_url = canonicalize_url(item.url)
         if not canon_db_url:
+            continue
+        if _is_automated_release_tag_url(item.url):
+            filtered_ci_tags += 1
             continue
 
         db_origin = _infer_db_origin_platform(item)
@@ -997,6 +1017,12 @@ def match_db_items_to_external_trends(
             elif any_above_sim:
                 below_utility_floor += 1
 
+    if filtered_ci_tags:
+        log.info(
+            "Track 2A filtered %d automated GitHub CI/rolling-build tag item(s).",
+            filtered_ci_tags,
+        )
+
     if below_fit_floor:
         log.info(
             "Track 2A dense fit gate (min_fit=%.2f) filtered %d weak/zero-fit pair(s) before utility scoring.",
@@ -1021,9 +1047,10 @@ def match_db_items_to_external_trends(
     m = len(candidates)
     if m:
         log.info(
-            "Track 2A full-corpus MMR: evaluating all %d candidate(s) above utility floor (max_matches=%d).",
+            "Track 2A full-corpus MMR: evaluating all %d candidate(s) above utility floor (max_matches=%d, max_per_cluster=%s).",
             m,
             max_matches,
+            eff_max_per_cluster if eff_max_per_cluster > 0 else "unlimited",
         )
 
     # Load unexpired Track 2A LLM verdicts (keyed by article + lead trend URL, never cluster_id)
@@ -1107,6 +1134,8 @@ def match_db_items_to_external_trends(
         pair_key, article_key, trend_url = cand_pair_meta[ci]
         if article_key in accepted_articles:
             continue  # its other pair was already accepted
+        if eff_max_per_cluster > 0 and cluster_accepts[cid] >= eff_max_per_cluster:
+            continue
 
         llm_verified: bool | None = None
         match_type = "direct"

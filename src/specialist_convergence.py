@@ -10,12 +10,14 @@ Architectural guarantees:
 - Reuses `EmbeddingEngine` (100% SQLite cache hits after Track 2A -> zero extra embedding cost)
   with transparent sparse TF-IDF fallback.
 - Enforces strict fail-closed freshness (`resolve_item_freshness_utc`) and excludes automated
-  GitHub CI/nightly/RC tags (sharing `_AUTO_RELEASE_TAG_RE` from `external_collectors`).
+  GitHub CI/nightly/RC tags (sharing `_AUTO_RELEASE_TAG_RE` from `external_collectors`) and
+  general social aggregators (`hacker_news`, `techmeme`) so aggregators never count as a
+  second independent specialist publisher.
 - Collapses exact artifact variants (`/abs/` vs `/pdf/`, `http`/`www`, `/index.html`),
   LaTeX-formatted duplicate titles (`$\\mathsf{AC}^0$` vs `AC^0`, `$\\mathbb{Z}_q$`),
   high-overlap title mirrors, and dual preprint archive uploads (`arxiv` + `eprint.iacr.org`
-  / `openreview.net` / `ssrn.com`) BEFORE counting independent publishers, so one paper
-  uploaded to two archives NEVER triggers a false 2-source convergence alert.
+  / `openreview.net` / `ssrn.com`) across the full clustering range BEFORE counting independent
+  publishers, so one paper uploaded to two archives NEVER triggers a false 2-source convergence alert.
 - Uses `StateStore` cooldown persistence tracked across ALL cluster member artifact keys so
   recurring daemon cycles do not re-alert unchanged convergence clusters even when the same
   publisher posts a higher-relevance follow-up that changes the lead story.
@@ -73,6 +75,8 @@ _PREPRINT_ARCHIVE_VENUES = frozenset(
         "huggingface",
     }
 )
+# General social aggregators are not independent specialist reporting venues.
+_AGGREGATOR_NON_SPECIALIST_VENUES = frozenset({"hacker_news", "techmeme"})
 
 
 def _normalize_convergence_title(title: str) -> str:
@@ -125,6 +129,8 @@ def _publisher_family_key(item: BotDBItem) -> str:
         return "huggingface"
     if host == "news.ycombinator.com" or "hacker news" in src or src in {"hn", "hn_algolia"}:
         return "hacker_news"
+    if host == "techmeme.com" or "techmeme" in src:
+        return "techmeme"
     if host:
         return host
     return src or item.bot_name
@@ -173,6 +179,8 @@ def detect_specialist_convergence(
         if not item.url or item.relevance_score < float(min_relevance):
             continue
         if _is_automated_ci_release_url(item.url):
+            continue
+        if _publisher_family_key(item) in _AGGREGATOR_NON_SPECIALIST_VENUES:
             continue
         is_fresh, _eff_dt, age_h, _reason = resolve_item_freshness_utc(
             published_at=item.published_at,
@@ -268,9 +276,10 @@ def detect_specialist_convergence(
     ext_sat_thresh = 0.78 if (is_dense and ext_dense is not None) else 0.45
     # Keep non-preprint near-duplicate collapse at 0.93 dense so genuinely independent venues
     # covering the exact same tight yield bottleneck (0.88-0.92 cosine) still surface cleanly,
-    # while dual-preprint mirrors stay strictly guarded by `preprint_mirror_thresh` + title Jaccard.
+    # while dual-preprint mirrors stay aligned with `eff_thresh` so [0.78, 0.82) arXiv+ePrint
+    # uploads never slip through as 2 independent specialist publishers.
     near_dup_thresh = 0.93 if is_dense else 0.84
-    preprint_mirror_thresh = 0.82 if is_dense else 0.60
+    preprint_mirror_thresh = min(eff_thresh, 0.76) if is_dense else min(eff_thresh, 0.55)
 
     clusters: list[tuple[str, list[str], SpecialistConvergenceCluster]] = []
     for members in cluster_indices:
