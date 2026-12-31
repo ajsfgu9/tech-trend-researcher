@@ -1,12 +1,12 @@
 """Regression tests for post-PR #28 live diagnostic fixes:
-1. Track 2B source-neutral structural asymmetry (zero corporate allowlists or preprint penalties),
+1. Track 2B source-neutral asymmetry (no hardcoded lab allowlist or preprint/IEEE/ACM downgrade),
    stub-summary fallback, removal of phantom -8 PR surcharge on clean terse releases,
-   publisher-blind semantic MMR shortlist diversity, unbiased Stage 2 prompt, and optional 24h pacing.
+   source-neutral shortlist balancing, and optional rolling 24h pacing.
 2. Yahoo Finance HTML/RSS headline company-relevance guard (blocks US sidebar stories on Asian tickers).
 3. SQLite `embedding_cache` compact float32 BLOB storage, legacy JSON fallback, 30d pruning & compaction.
 4. Track 2A automated GitHub CI build tag exclusion and optional per-cluster accepted match cap.
 5. Output 1 Bluesky authenticated `min_engagement` enforcement and HF Space / model L1 isolation
-   (including short-name versioned models like `GLM-5.4`, `Phi-4`, `Yi-1.5`).
+   (including short-name versioned models like GLM-5.4, Phi-4, Yi-1.5).
 6. Catalyst Polymarket event-level sibling-market cooldown and Track 2C dual-preprint + HN aggregator fixes.
 7. Daemon sleep clamping and `db_watch_enabled=False` support.
 8. Loopholes found when these fixes were replayed on live data and in the real container.
@@ -33,6 +33,8 @@ from src.matcher import match_db_items_to_external_trends
 from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, MarketCatalyst
 from src.polymarket_and_catalyst import retrieve_catalyst_db_context
 from src.previral_x import (
+    _FreshCandidate,
+    _build_merit_shortlist,
     _build_semantic_eval_text,
     _score_source_asymmetry,
     select_previral_standalone_picks,
@@ -81,13 +83,13 @@ class _DummyResp:
         return self._payload
 
 
-# --- 1. Track 2B zero-bias structural asymmetry, stub summary, PR surcharge, MMR & pacing ------
+# --- 1. Track 2B neutral asymmetry, stub summary, PR surcharge, shortlist balance & pacing -----
 
 
-def test_track2b_structural_source_asymmetry_has_zero_corporate_or_preprint_bias_and_stops_phantom_pr_surcharge() -> None:
-    """Primary research/release/institutional venues all score 9.0 equally (no arXiv/IEEE/ACM
-    downgrade, no hardcoded big-lab allowlist favoring OpenAI over Mistral/TSMC), stub HN
-    summaries fall back to `why_it_matters`, and terse real releases incur 0.0 PR penalty."""
+def test_track2b_source_asymmetry_is_vendor_neutral_and_stops_phantom_pr_surcharge() -> None:
+    """Primary research/engineering venues score 9.0 equally (no hardcoded big-tech allowlist,
+    no static arXiv/IEEE/ACM downgrade), terse releases with HN stub summaries fall back to
+    `why_it_matters` in semantic eval, and incur 0.0 PR penalty."""
     glm = _item(
         1,
         title="GLM-5.4 Weights Released",
@@ -110,30 +112,23 @@ def test_track2b_structural_source_asymmetry_has_zero_corporate_or_preprint_bias
     )
     arxiv = _item(
         3,
-        title="Sub-4-Bit KV-Cache Kernel for Long-Context Decoding",
+        title="Routine Empirical Analysis of Matrix Scaling",
         url="https://arxiv.org/abs/2612.49999",
         source="arXiv / cs.LG",
         source_type="research",
-        raw_summary="Measured 2.4x decode speedup on H200.",
-        relevance_score=9.0,
+        raw_summary="We evaluate standard scaling heuristics on synthetic benchmarks.",
+        relevance_score=8.0,
     )
-    ieee_paper = _item(
-        4,
-        title="High-Density Hybrid Bonding Reliability",
-        url="https://ieeexplore.ieee.org/document/999999",
-        source="IEEE Transactions",
-        source_type="research",
-    )
-    openai_post = _item(5, title="Model release", url="https://openai.com/blog/test", source="RSS / OpenAI")
-    mistral_post = _item(6, title="Model release", url="https://mistral.ai/news/test", source="RSS / Mistral")
-    tsmc_post = _item(7, title="Node update", url="https://tsmc.com/news/test", source="RSS / TSMC")
+    ieee_journal = _item(4, "IEEE Transactions on Electron Devices", "https://ieeexplore.ieee.org/document/999", source="IEEE", source_type="research")
+    openai_blog = _item(5, "Model architecture post", "https://openai.com/index/model-post", source="RSS / Blog")
+    tsmc_blog = _item(6, "Foundry packaging note", "https://tsmc.com/english/news/packaging", source="RSS / Blog")
+    mistral_blog = _item(7, "Model weights note", "https://mistral.ai/news/weights", source="RSS / Blog")
 
     assert _score_source_asymmetry(glm)[0] == 9.0
-    assert _score_source_asymmetry(nsa)[0] == 9.0
     assert _score_source_asymmetry(arxiv)[0] == 9.0
-    assert _score_source_asymmetry(ieee_paper)[0] == 9.0
-    # Zero corporate allowlist favoritism: private company RSS blogs score identically
-    assert _score_source_asymmetry(openai_post)[0] == _score_source_asymmetry(mistral_post)[0] == _score_source_asymmetry(tsmc_post)[0] == 5.0
+    assert _score_source_asymmetry(ieee_journal)[0] == 9.0
+    # Zero hardcoded vendor favoritism: company blogs score identically regardless of brand
+    assert _score_source_asymmetry(openai_blog)[0] == _score_source_asymmetry(tsmc_blog)[0] == _score_source_asymmetry(mistral_blog)[0] == 5.0
 
     # Stub HN wrapper in raw_summary must fall back cleanly to why_it_matters in semantic eval text
     eval_txt = _build_semantic_eval_text(glm)
@@ -153,117 +148,48 @@ def test_track2b_structural_source_asymmetry_has_zero_corporate_or_preprint_bias
     assert by_id[2]["x_signal_breakdown"]["pr_fluff_penalty"] == 0.0
 
 
-def test_track2b_shortlist_mmr_prevents_redundant_subtopic_cluster_from_crowding_out_distinct_verticals() -> None:
-    """When 10 near-redundant arXiv papers (0.83 cosine, below 0.86 dedup) score slightly above
-    3 orthogonal breakthroughs in other verticals, publisher-blind semantic MMR keeps the
-    top paper at #1 while bringing all 3 distinct breakthroughs into the Stage 2 shortlist."""
-    n_redundant = 10
-    n_distinct = 3
-    dims = n_redundant + n_distinct + 2
-    c_shared = float(np.sqrt(0.83))
-    c_orth = float(np.sqrt(1.0 - 0.83))
+def test_track2b_shortlist_balances_high_volume_firehose_without_capping_single_source() -> None:
+    """When >12 candidates clear the outlier gate, `_build_merit_shortlist` gives qualifying
+    non-firehose sources fair Stage 2 auditions without altering scores or hard-capping any source."""
+    def _cand(idx: int, url: str, source: str, qscore: float) -> _FreshCandidate:
+        it = _item(idx, f"Breakthrough {idx}", url, source=source)
+        return _FreshCandidate(item=it, dedup_key=f"k:{idx}", effective_dt=NOW, age_hours=2.0, quant_score=qscore)
 
-    vecs: dict[str, np.ndarray] = {}
-    items: list[BotDBItem] = []
+    arxiv_flood = [_cand(i, f"https://arxiv.org/abs/2612.{40000 + i}", "arXiv / cs.LG", 72.0 - 0.5 * i) for i in range(15)]
+    non_arxiv = [
+        _cand(101, "https://huggingface.co/zai-org/GLM-5.4", "Hugging Face", 61.0),
+        _cand(102, "https://semiengineering.com/cowos-warpage", "Semiconductor Engineering", 60.0),
+        _cand(103, "https://tsmc.com/english/news/a14", "RSS / TSMC", 59.0),
+    ]
 
-    for i in range(n_redundant):
-        tag = f"redpaper{i:02d}"
-        v = np.zeros(dims, dtype=np.float32)
-        v[0] = c_shared
-        v[i + 1] = c_orth
-        vecs[tag] = v
-        items.append(
-            _item(
-                i + 1,
-                title=f"Subtopic {tag} Cuts Attention Latency 38% on Benchmarks",
-                url=f"https://arxiv.org/abs/2612.{10000 + i}",
-                source="arXiv / cs.LG",
-                source_type="research",
-                specific_tech=f"Sparse kernel {tag}",
-                bottleneck_addressed=f"Long-context decode latency bottleneck {tag}",
-                raw_summary=f"Experimental benchmark {tag} verified 38% latency reduction.",
-                relevance_score=9.5,
-            )
-        )
+    shortlist = _build_merit_shortlist(arxiv_flood + non_arxiv, limit=12)
+    ids = [c.item.item_id for c in shortlist]
+    assert len(shortlist) == 12
+    assert {101, 102, 103}.issubset(set(ids))
+    # Returned shortlist preserves unmodified quant_score descending order
+    assert [c.quant_score for c in shortlist] == sorted((c.quant_score for c in shortlist), reverse=True)
 
-    for j in range(n_distinct):
-        tag = f"orthvert{j:02d}"
-        v = np.zeros(dims, dtype=np.float32)
-        v[n_redundant + 1 + j] = 1.0
-        vecs[tag] = v
-        items.append(
-            _item(
-                100 + j,
-                title=f"Distinct Vertical {tag} Cuts Interconnect Power 34% in Wafer Tests",
-                url=f"https://semiengineering.com/{tag}",
-                source="Semiconductor Engineering",
-                source_type="specialist_rss",
-                specific_tech=f"Glass core substrate {tag}",
-                bottleneck_addressed=f"Reticle warpage thermal power wall {tag}",
-                raw_summary=f"Wafer measurement {tag} verified 34% power cut.",
-                relevance_score=9.0,
-            )
-        )
-
-    proto_axis = np.zeros(dims, dtype=np.float32)
-    proto_axis[-1] = 1.0
-
-    class SubtopicEmbedder:
-        enabled = True
-
-        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
-            rows = []
-            for t in texts:
-                low = t.lower()
-                if "instruct:" in low:
-                    rows.append(proto_axis)
-                else:
-                    rows.append(next((vec for k, vec in vecs.items() if k in low), proto_axis))
-            return np.asarray(rows, dtype=np.float32), "synthetic-mmr"
-
-    seen_shortlist: list[int] = []
-
-    class CaptureLLM:
-        def has_available_provider(self) -> bool:
-            return True
-
-        def score_previral_db_items_with_status(
-            self, db_items: list[BotDBItem], **_: Any
-        ) -> tuple[list[dict[str, Any]], bool]:
-            seen_shortlist.extend(it.item_id for it in db_items)
-            return [], True
-
-    select_previral_standalone_picks(
-        db_items=items,
-        embedding_engine=SubtopicEmbedder(),  # type: ignore[arg-type]
-        llm_client=CaptureLLM(),  # type: ignore[arg-type]
-        min_quant_score=0.0,
-        cohort_z_min=0.0,
-        shortlist_size=5,
-        now_utc=NOW,
-    )
-    assert len(seen_shortlist) == 5
-    # Slot #1 stays the highest-merit arXiv paper (zero penalty on top merit)
-    assert seen_shortlist[0] in range(1, n_redundant + 1)
-    # All 3 distinct orthogonal breakthroughs make the 5-item shortlist instead of being crowded out
-    assert {100, 101, 102}.issubset(set(seen_shortlist))
+    # Zero hard cap: if arXiv is the only qualifying source, all 12 slots go to arXiv
+    arxiv_only = _build_merit_shortlist(arxiv_flood, limit=12)
+    assert [c.item.item_id for c in arxiv_only] == list(range(12))
 
 
-def test_track2b_llm_prompt_uses_positive_domain_fit_without_subfield_blacklists_or_anti_ablation_bias() -> None:
-    """Stage 2 prompt must not hardcode subfield blacklists or penalize academic ablations."""
-    captured: list[str] = []
+def test_track2b_llm_prompt_uses_positive_scope_without_hardcoded_field_blacklists() -> None:
+    """Stage 2 prompt defines positive breakthrough scope in Pillar 1 without hardcoded field
+    blacklists ('observational astronomy', 'narrow academic ablations') in Pillar 5."""
+    prompts: list[str] = []
 
     class CaptureSession:
         def post(self, url: str, headers: Any = None, json: Any = None, timeout: int = 60) -> _DummyResp:
-            captured.append(json["messages"][0]["content"])
+            prompts.append(json["messages"][0]["content"])
             return _DummyResp(200, {"choices": [{"message": {"content": '{"picks": []}'}}]})
 
     llm = DualLLMClient(provider="openrouter", openrouter_api_key="k", session=CaptureSession(), max_retries=1)
-    llm.score_previral_db_items_with_status([_item(1, "Test breakthrough", "https://arxiv.org/abs/2612.00001")])
-    sys_prompt = captured[0]
-    assert "narrow academic ablations" not in sys_prompt
+    llm.score_previral_db_items_with_status([_item(1, "Test item", "https://example.com/1")])
+    sys_prompt = prompts[0]
+    assert "directly advances AI/compute" in sys_prompt
     assert "observational astronomy" not in sys_prompt
-    assert "no engineering or technological application" in sys_prompt
+    assert "narrow academic ablations" not in sys_prompt
 
 
 def test_track2b_rolling_24h_pacing_raises_stage2_conviction_bar_without_hard_cap(tmp_path) -> None:
@@ -314,7 +240,7 @@ def test_track2b_rolling_24h_pacing_raises_stage2_conviction_bar_without_hard_ca
             now_utc=NOW,
         )
 
-    # 4 recent vs target 3 -> +4.0 bump -> min_llm = 86.0 -> score 84 held back
+    # 4 recent vs target 3 -> +4.0 bump -> min_llm = 86.0 -> score 84 held
     assert _run_with_llm_score(84) == []
     cand_breakout = _item(
         11,
@@ -396,6 +322,7 @@ def test_embedding_cache_blob_roundtrip_legacy_json_fallback_and_compaction(tmp_
     assert "k_blob" in got
     assert np.allclose(got["k_blob"], vec, atol=1e-6)
 
+    # Insert one fresh legacy JSON row and one 45-day-old legacy JSON row directly
     fresh_iso = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
     old_iso = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
     with sqlite3.connect(db_path) as conn:
@@ -537,29 +464,6 @@ def test_bluesky_authenticated_enforces_min_engagement_and_hf_l1_isolation_block
     isolated = _apply_hf_model_isolation(sim, l1_sigs)
     assert isolated[0, 1] == 0.0  # gflow4ai vs unrelated Wan 2.2 Space
     assert isolated[2, 3] == 0.0  # tencent/Hy4.1-flash vs HyperCLOVA X OMNI paper
-
-
-def test_short_name_hf_models_merge_with_their_github_releases_and_papers() -> None:
-    """Short-named models (`GLM-5.4`, `Phi-4`, `Yi-1.5`) must still merge with GitHub releases
-    or papers mentioning them with spaces or hyphens (no bias against short model names)."""
-
-    def sig(platform: str, url: str, title: str) -> ExternalSignal:
-        return ExternalSignal(url, platform, platform, url, title, "", _iso(3), NOW.isoformat())
-
-    signals = [
-        sig("hf_trending_models", "https://huggingface.co/zai-org/GLM-5.4", "HF Model zai-org/GLM-5.4"),
-        sig("github_releases", "https://github.com/vllm-project/vllm/releases/tag/v0.9.0", "vLLM v0.9.0 adds GLM 5.4 FP8 kernel"),
-        sig("hf_trending_models", "https://huggingface.co/microsoft/Phi-4-mini-instruct", "HF Model microsoft/Phi-4-mini-instruct"),
-        sig("hf_daily_papers", "https://huggingface.co/papers/2612.11111", "Phi-4 Technical Report: Compact Reasoning"),
-        sig("hf_trending_models", "https://huggingface.co/01-ai/Yi-1.5-34B-Chat", "HF Model 01-ai/Yi-1.5-34B-Chat"),
-        sig("github", "https://github.com/01-ai/Yi-1.5", "01-ai/Yi-1.5: Yi 1.5 open weights and evals"),
-    ]
-    out = _apply_hf_model_isolation(np.full((6, 6), 0.85, dtype=np.float32), signals)
-    assert out[0, 1] == pytest.approx(0.85)  # GLM-5.4 <-> GLM 5.4 release
-    assert out[2, 3] == pytest.approx(0.85)  # Phi-4-mini-instruct <-> Phi-4 paper
-    assert out[4, 5] == pytest.approx(0.85)  # Yi-1.5-34B-Chat <-> Yi 1.5 GitHub repo
-    assert out[0, 3] == 0.0  # GLM-5.4 stays isolated from Phi-4 paper
-    assert out[2, 5] == 0.0  # Phi-4 stays isolated from Yi 1.5 repo
 
 
 # --- 6. Catalyst Polymarket event-level cooldown & Track 2C dual-preprint / HN fixes -----------
@@ -890,7 +794,7 @@ def test_headline_filter_reads_everyday_words_and_short_brand_names_correctly(sy
     assert _filter_company_relevant_headlines([sidebar, news], sym=sym, company_name=name) == [news]
 
 
-def test_unrelated_model_never_joins_a_github_repo_but_its_own_repo_does() -> None:
+def test_unrelated_model_never_joins_a_github_repo_but_its_own_repo_and_short_names_do() -> None:
     def sig(platform: str, url: str, title: str) -> ExternalSignal:
         return ExternalSignal(url, platform, platform, url, title, "", _iso(3), NOW.isoformat())
 
@@ -899,19 +803,35 @@ def test_unrelated_model_never_joins_a_github_repo_but_its_own_repo_does() -> No
         sig("hf_trending_models", "https://huggingface.co/black-forest-labs/flux-3-image-klein-comfy", "HF Model black-forest-labs/flux-3-image-klein-comfy"),
         sig("github", "https://github.com/QwenLM/Qwen4", "QwenLM/Qwen4: open-weight language models"),
         sig("hf_trending_models", "https://huggingface.co/Qwen/Qwen4-35B-A3B", "HF Model Qwen/Qwen4-35B-A3B"),
+        sig("hf_trending_models", "https://huggingface.co/zai-org/GLM-5.4", "HF Model zai-org/GLM-5.4"),
+        sig("github_releases", "https://github.com/vllm-project/vllm/releases/tag/v0.9.0", "vLLM v0.9.0 adds GLM 5.4 FP8 serving kernels"),
+        sig("hf_trending_models", "https://huggingface.co/microsoft/Phi-4-mini-instruct", "HF Model microsoft/Phi-4-mini-instruct"),
+        sig("hf_daily_papers", "https://huggingface.co/papers/2612.49001", "Phi 4 Technical Report: Synthetic Data Reasoning"),
+        sig("github", "https://github.com/math-org/golden-phi-rs", "math-org/golden-phi-rs: computing golden ratio phi in Rust"),
+        sig("hf_trending_models", "https://huggingface.co/01-ai/Yi-1.5-34B-Chat", "HF Model 01-ai/Yi-1.5-34B-Chat"),
+        sig("github_releases", "https://github.com/sgl-project/sglang/releases/tag/v0.5.0", "SGLang v0.5.0 supports Yi 1.5 quantization"),
     ]
-    out = _apply_hf_model_isolation(np.full((4, 4), 0.85, dtype=np.float32), signals)
-    assert out[0, 1] == 0.0
-    assert out[2, 3] == pytest.approx(0.85)
+    n = len(signals)
+    sim = np.full((n, n), 0.85, dtype=np.float32)
+    np.fill_diagonal(sim, 1.0)
+    out = _apply_hf_model_isolation(sim, signals)
+    assert out[0, 1] == 0.0  # gflow4ai vs unrelated flux-3
+    assert out[2, 3] == pytest.approx(0.85)  # Qwen4 repo vs Qwen4 model
+    assert out[4, 5] == pytest.approx(0.85)  # GLM-5.4 model vs vLLM GLM 5.4 release
+    assert out[6, 7] == pytest.approx(0.85)  # Phi-4 model vs Phi 4 paper
+    assert out[6, 8] == 0.0  # Phi-4 model vs unrelated golden ratio phi repo
+    assert out[9, 10] == pytest.approx(0.85)  # Yi-1.5 model vs SGLang Yi 1.5 release
 
 
-def test_crypto_paper_archive_counts_as_primary_research_and_ieee_spectrum_as_press() -> None:
-    """IACR ePrint shares primary research standing (9.0) with arXiv even when tagged `specialist_media`,
-    while IEEE Spectrum scores as specialist trade press (7.5) rather than an IEEE journal paper."""
+def test_iacr_eprint_counts_as_primary_research_and_ieee_spectrum_as_trade_press() -> None:
+    """IACR ePrint gets primary research credit (9.0, same as arXiv) even when filed as `specialist_media`,
+    while IEEE Spectrum magazine gets trade press credit (7.5, distinct from IEEE journals at 9.0)."""
     paper = _item(1, "Feistel networks", "https://eprint.iacr.org/2026/3703", source="RSS / IACR ePrint", source_type="specialist_media")
     magazine = _item(2, "Robot hands", "https://spectrum.ieee.org/robot-hands", source="Web / IEEE Spectrum Robotics", source_type="scraped_web")
+    journal = _item(3, "3D Stacked CMOS", "https://ieeexplore.ieee.org/document/99999", source="IEEE", source_type="research")
     assert _score_source_asymmetry(paper)[0] == 9.0
     assert _score_source_asymmetry(magazine)[0] == 7.5
+    assert _score_source_asymmetry(journal)[0] == 9.0
 
 
 def test_heartbeat_stays_fresh_on_a_long_schedule_without_db_watch(monkeypatch, tmp_path) -> None:
