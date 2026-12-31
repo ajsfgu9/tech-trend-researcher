@@ -1196,7 +1196,13 @@ def test_mmr_stops_when_active_llm_verification_budget_is_exhausted() -> None:
 
 
 def test_previral_soft_hn_source_asymmetry_calibration() -> None:
-    """HN items remain eligible in Track 2B but carry softer asymmetry than primary/specialist sources."""
+    """Official releases/journals (9.0) > specialist trade (7.5) > preprints (6.0) > HN (2.5) > mainstream (1.5)."""
+    release_item = _make_db_item(
+        0,
+        title="GLM-5.4 Open-Weight Release",
+        url="https://huggingface.co/zai-org/GLM-5.4",
+        source="Hugging Face",
+    )
     hn_item = _make_db_item(
         1,
         title="Show HN: New CUDA FP4 runtime",
@@ -1224,7 +1230,8 @@ def test_previral_soft_hn_source_asymmetry_calibration() -> None:
         source="TechCrunch",
     )
 
-    assert _score_source_asymmetry(arxiv_item)[0] == 9.0
+    assert _score_source_asymmetry(release_item)[0] == 9.0
     assert _score_source_asymmetry(semi_item)[0] == 7.5
+    assert _score_source_asymmetry(arxiv_item)[0] == 6.0
     assert _score_source_asymmetry(hn_item)[0] == 2.5
     assert _score_source_asymmetry(mainstream_item)[0] == 1.5

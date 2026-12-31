@@ -1,0 +1,535 @@
+"""Regression tests for post-PR #28 live diagnostic fixes:
+1. Track 2B arXiv asymmetry rebalancing, stub-summary fallback, removal of phantom -8 PR surcharge
+   on clean terse releases, and cap-free rolling 24h pacing.
+2. Yahoo Finance HTML/RSS headline company-relevance guard (blocks US sidebar stories on Asian tickers).
+3. SQLite `embedding_cache` compact float32 BLOB storage, legacy JSON fallback, 30d pruning & compaction.
+4. Track 2A automated GitHub CI build tag exclusion and per-cluster accepted match cap.
+5. Output 1 Bluesky authenticated `min_engagement` enforcement and HF Space / model L1 isolation.
+6. Catalyst Polymarket event-level sibling-market cooldown and Track 2C dual-preprint + HN aggregator fixes.
+7. Daemon sleep clamping and `db_watch_enabled=False` support.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import numpy as np
+import pytest
+
+from src.autonomous_daemon import run_autonomous_daemon
+from src.external_collectors import collect_bluesky_authenticated
+from src.llm_client import DualLLMClient
+from src.market_global_scanner import _filter_company_relevant_headlines
+from src.matcher import match_db_items_to_external_trends
+from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, MarketCatalyst
+from src.polymarket_and_catalyst import retrieve_catalyst_db_context
+from src.previral_x import (
+    _build_semantic_eval_text,
+    _score_source_asymmetry,
+    select_previral_standalone_picks,
+)
+from src.specialist_convergence import detect_specialist_convergence
+from src.state_store import StateStore
+from src.trend_detector import _apply_hf_model_isolation
+
+NOW = datetime(2026, 12, 31, 9, 0, 0, tzinfo=timezone.utc)
+
+
+def _iso(hours_ago: float) -> str:
+    return (NOW - timedelta(hours=hours_ago)).isoformat()
+
+
+def _item(idx: int, title: str, url: str, **kw: Any) -> BotDBItem:
+    pub = kw.pop("published_at", _iso(2.0))
+    return BotDBItem(
+        bot_name=kw.pop("bot_name", "ai_software_stack"),
+        item_id=idx,
+        composite_id=f"{kw.get('bot_name', 'ai_software_stack')}:{idx}",
+        url=url,
+        title=title,
+        source=kw.pop("source", "RSS / Lab"),
+        source_type=kw.pop("source_type", "rss"),
+        published_at=pub,
+        created_at=kw.pop("created_at", pub),
+        domain=kw.pop("domain", "AI Systems"),
+        bottleneck_addressed=kw.pop("bottleneck_addressed", ""),
+        specific_tech=kw.pop("specific_tech", ""),
+        relevance_score=kw.pop("relevance_score", 9.0),
+        why_it_matters=kw.pop("why_it_matters", ""),
+        thesis=kw.pop("thesis", ""),
+        raw_summary=kw.pop("raw_summary", ""),
+    )
+
+
+class _DummyResp:
+    def __init__(self, status_code: int = 200, payload: Any = None, text: str = "") -> None:
+        self.status_code = status_code
+        self.ok = 200 <= status_code < 300
+        self._payload = payload
+        self.text = text or (json.dumps(payload) if payload is not None else "")
+
+    def json(self) -> Any:
+        return self._payload
+
+
+# --- 1. Track 2B rebalancing, stub summary, PR surcharge & rolling 24h pacing ------------------
+
+
+def test_track2b_rebalances_arxiv_below_official_releases_and_stops_phantom_pr_surcharge() -> None:
+    """Official lab/model/policy releases outscore routine arXiv preprints, terse releases with
+    HN stub summaries fall back to `why_it_matters` in semantic eval and incur 0.0 PR penalty."""
+    glm = _item(
+        1,
+        title="GLM-5.4 Weights Released",
+        url="https://huggingface.co/zai-org/GLM-5.4",
+        source="Hugging Face",
+        specific_tech="GLM-5.4 open-weight model",
+        raw_summary="Newest Hacker News story. Points: 45. Comments: 12. Text: ",
+        why_it_matters="Z.ai released open-weight GLM-5.4 checkpoints with strong coding and reasoning gains.",
+        relevance_score=9.0,
+    )
+    nsa = _item(
+        2,
+        title="USG Follow-Up Joint Statement on Post-Quantum Cryptography",
+        url="https://www.nsa.gov/Press-Room/Article/4687735/pqc",
+        source="NSA",
+        specific_tech="Post-Quantum Cryptography migration",
+        raw_summary="",
+        why_it_matters="NSA and USG agencies issued an updated post-quantum cryptography migration deadline.",
+        relevance_score=9.0,
+    )
+    arxiv = _item(
+        3,
+        title="Routine Empirical Analysis of Matrix Scaling",
+        url="https://arxiv.org/abs/2612.49999",
+        source="arXiv / cs.LG",
+        source_type="research",
+        raw_summary="We evaluate standard scaling heuristics on synthetic benchmarks.",
+        relevance_score=8.0,
+    )
+
+    assert _score_source_asymmetry(glm)[0] == 9.0
+    assert _score_source_asymmetry(nsa)[0] == 9.0
+    assert _score_source_asymmetry(arxiv)[0] == 6.0
+
+    # Stub HN wrapper in raw_summary must fall back cleanly to why_it_matters in semantic eval text
+    eval_txt = _build_semantic_eval_text(glm)
+    assert "Newest Hacker News story" not in eval_txt
+    assert "open-weight GLM-5.4 checkpoints" in eval_txt
+
+    picks = select_previral_standalone_picks(
+        db_items=[glm, nsa],
+        llm_client=None,
+        min_quant_score=0.0,
+        cohort_z_min=0.0,
+        max_picks=5,
+        now_utc=NOW,
+    )
+    by_id = {p["db_item_id"]: p for p in picks}
+    assert by_id[1]["x_signal_breakdown"]["pr_fluff_penalty"] == 0.0
+    assert by_id[2]["x_signal_breakdown"]["pr_fluff_penalty"] == 0.0
+
+
+def test_track2b_rolling_24h_pacing_raises_stage2_conviction_bar_without_hard_cap(tmp_path) -> None:
+    """When trailing 24h picks already reach `daily_pacing_target`, Stage 2 LLM/blended bars rise
+    smoothly (+2 pts per excess pick up to +8), silencing 83-score items while still letting 92+ pass."""
+    store = StateStore(str(tmp_path / "pacing.db"))
+    store.record_previral_picks(
+        [
+            {"url": f"https://arxiv.org/abs/2612.4000{i}", "composite_id": f"b:{i}", "dedup_key": f"arxiv:2612.4000{i}"}
+            for i in range(4)
+        ],
+        surfaced_at_utc=_iso(3.0),
+    )
+    assert store.count_recent_previral_picks(hours=24, now_utc=NOW) == 4
+
+    cand = _item(
+        10,
+        title="Co-Packaged Silicon Photonics Cuts Switch Power 48% at 3.2 Tbps",
+        url="https://semiengineering.com/cpo-48-power",
+        source="Semiconductor Engineering",
+        specific_tech="3.2 Tbps co-packaged silicon photonics",
+        bottleneck_addressed="Datacenter optical interconnect power wall",
+        raw_summary="Tape-out silicon confirms 48% power reduction at 1.1 pJ/bit and 3.2 Tbps.",
+        relevance_score=9.5,
+    )
+
+    def _run_with_llm_score(score: int) -> list[dict[str, Any]]:
+        class FixedLLM:
+            def has_available_provider(self) -> bool:
+                return True
+
+            def score_previral_db_items_with_status(
+                self, items: list[BotDBItem], max_picks: int = 3, candidate_context: Any = None, min_llm_score: float = 72.0
+            ) -> tuple[list[dict[str, Any]], bool]:
+                if score < min_llm_score:
+                    return [], True
+                return [{"composite_id": items[0].composite_id, "x_virality_score": score, "virality_drivers": ["48% cut"]}], True
+
+        return select_previral_standalone_picks(
+            db_items=[cand],
+            llm_client=FixedLLM(),  # type: ignore[arg-type]
+            state_store=store,
+            min_quant_score=40.0,
+            min_llm_score=82.0,
+            min_blended_score=76.0,
+            llm_blend_weight=0.85,
+            daily_pacing_target=3,
+            now_utc=NOW,
+        )
+
+    # 4 recent vs target 3 -> +4.0 bump -> min_llm = 86.0 -> score 84 rejected, score 92 accepted
+    assert _run_with_llm_score(84) == []
+    accepted = _run_with_llm_score(92)
+    assert len(accepted) == 1 and accepted[0]["x_virality_score"] == 92.0
+
+
+# --- 2. Market scanner Yahoo HTML/RSS company-relevance filter ---------------------------------
+
+
+def test_yahoo_headline_relevance_filter_blocks_us_sidebar_contamination_on_asian_tickers() -> None:
+    """Generic US Yahoo Finance sidebar stories (`OpenAI`, `CrowdStrike`, `Bitcoin`) scraped from
+    `/quote/6727.HK/news/` must be dropped while genuine Transwarp / Photonix / XPeng headlines pass."""
+    contaminated = [
+        "OpenAI's chip bet could change its IPO story",
+        "CrowdStrike and Datadog surge as SaaSpocalypse 2.0 fears fade",
+        "Transwarp Technology (6727.HK) surges 30% on enterprise AI database demand",
+    ]
+    kept = _filter_company_relevant_headlines(
+        contaminated,
+        sym="6727.HK",
+        company_name="Transwarp Technology (Shanghai) Co., Ltd.",
+    )
+    assert kept == ["Transwarp Technology (6727.HK) surges 30% on enterprise AI database demand"]
+
+    assert _filter_company_relevant_headlines(
+        ["OpenAI's chip bet could change its IPO story"],
+        sym="2723.HK",
+        company_name="Beijing DeepZero Technology Ltd.",
+    ) == []
+    assert _filter_company_relevant_headlines(
+        ["Photonix ships 200G EML lasers for 1.6T clusters"],
+        sym="PHOTX",
+        company_name="Photonix Optical Systems Inc.",
+    ) == ["Photonix ships 200G EML lasers for 1.6T clusters"]
+
+
+# --- 3. SQLite embedding_cache compact float32 BLOB storage, fallback & pruning ----------------
+
+
+def test_embedding_cache_blob_roundtrip_legacy_json_fallback_and_compaction(tmp_path) -> None:
+    """New embeddings save as compact float32 BLOBs (~5x smaller than JSON), legacy JSON rows
+    still read cleanly, `prune_old_snapshots` prunes stale embeddings, and `compact_embedding_cache`
+    migrates legacy JSON rows to BLOBs."""
+    db_path = str(tmp_path / "state.db")
+    store = StateStore(db_path)
+
+    vec = [float(i) / 1536.0 for i in range(1536)]
+    store.save_cached_embeddings("qwen/qwen3-embedding-8b", {"k_blob": vec})
+    got = store.get_cached_embeddings(["k_blob"])
+    assert "k_blob" in got
+    assert np.allclose(got["k_blob"], vec, atol=1e-6)
+
+    # Insert one fresh legacy JSON row and one 45-day-old legacy JSON row directly
+    fresh_iso = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    old_iso = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO embedding_cache (cache_key, model_name, vector_json, vector_blob, created_at_utc) VALUES (?, ?, ?, NULL, ?)",
+            ("k_legacy_fresh", "qwen/qwen3-embedding-8b", json.dumps(vec), fresh_iso),
+        )
+        conn.execute(
+            "INSERT INTO embedding_cache (cache_key, model_name, vector_json, vector_blob, created_at_utc) VALUES (?, ?, ?, NULL, ?)",
+            ("k_legacy_old", "qwen/qwen3-embedding-8b", json.dumps(vec), old_iso),
+        )
+        row_blob = conn.execute("SELECT vector_json, length(vector_blob) FROM embedding_cache WHERE cache_key = 'k_blob'").fetchone()
+        assert row_blob[0] == ""
+        assert row_blob[1] == 1536 * 4
+
+    assert "k_legacy_fresh" in store.get_cached_embeddings(["k_legacy_fresh"])
+
+    stats = store.compact_embedding_cache(retain_days=30, vacuum=True)
+    assert stats["pruned"] == 1
+    assert stats["converted"] == 1
+    assert "k_legacy_old" not in store.get_cached_embeddings(["k_legacy_old"])
+    assert np.allclose(store.get_cached_embeddings(["k_legacy_fresh"])["k_legacy_fresh"], vec, atol=1e-6)
+
+
+# --- 4. Track 2A CI build tag filter & per-cluster cap -----------------------------------------
+
+
+def test_track2a_drops_llamacpp_build_tags_and_enforces_per_cluster_cap() -> None:
+    """Automated `llama.cpp` `b13667` tags are dropped before matching, and `max_matches_per_cluster=2`
+    prevents one hub cluster from crowding out other external clusters."""
+    c_hub = ExternalTrendCluster(
+        cluster_id="ext_hub",
+        label="Local LLM inference quantization leaderboard",
+        signals=[
+            ExternalSignal("s1", "hacker_news", "HN", "https://huggingface.co/spaces/openevals/local-llm-leaderboard",
+                           "Local LLM inference quantization leaderboard", "", _iso(2), NOW.isoformat(), score=300.0, age_hours=2.0)
+        ],
+        platforms=["hacker_news"],
+        trend_score=88.0,
+        evidence_confidence=0.9,
+        top_terms=["local", "llm", "inference", "quantization", "leaderboard"],
+    )
+    c_hw = ExternalTrendCluster(
+        cluster_id="ext_hw",
+        label="TSMC CoWoS-L interposer warpage yield study",
+        signals=[
+            ExternalSignal("s2", "hacker_news", "HN", "https://semiengineering.com/cowos-warpage",
+                           "TSMC CoWoS-L interposer warpage yield study", "", _iso(2), NOW.isoformat(), score=120.0, age_hours=2.0)
+        ],
+        platforms=["hacker_news"],
+        trend_score=70.0,
+        evidence_confidence=0.85,
+        top_terms=["tsmc", "cowos-l", "interposer", "warpage", "yield"],
+    )
+
+    db_items = [
+        _item(1, "llama.cpp release b13667 local LLM quantization", "https://github.com/ggml-org/llama.cpp/releases/tag/b13667",
+              specific_tech="llama.cpp local LLM quantization", relevance_score=9.5),
+        _item(2, "Local LLM inference quantization benchmark alpha", "https://example.com/llm-a",
+              specific_tech="local LLM quantization leaderboard alpha", relevance_score=9.4),
+        _item(3, "Local LLM inference quantization benchmark beta", "https://example.com/llm-b",
+              specific_tech="local LLM quantization leaderboard beta", relevance_score=9.3),
+        _item(4, "Local LLM inference quantization benchmark gamma", "https://example.com/llm-c",
+              specific_tech="local LLM quantization leaderboard gamma", relevance_score=9.2),
+        _item(5, "TSMC CoWoS-L interposer warpage yield breakthrough", "https://semiengineering.com/cowos-warpage-2",
+              bot_name="ai_hardware", specific_tech="TSMC CoWoS-L interposer warpage", relevance_score=9.0),
+    ]
+
+    res = match_db_items_to_external_trends(
+        external_trends=[c_hub, c_hw],
+        db_items=db_items,
+        embedding_engine=None,
+        llm_client=None,
+        max_matches=5,
+        max_matches_per_cluster=2,
+        min_match_utility=20.0,
+    )
+    matched_ids = [m["db_item_id"] for m in res["matched_database_items"]]
+    assert 1 not in matched_ids  # b13667 CI tag excluded
+    assert 5 in matched_ids
+    hub_count = sum(1 for m in res["matched_database_items"] if m["matched_cluster_id"] == "ext_hub")
+    assert hub_count == 2
+
+
+# --- 5. Output 1 Bluesky min_engagement & HF Space / Model L1 isolation ------------------------
+
+
+def test_bluesky_authenticated_enforces_min_engagement_and_hf_l1_isolation_blocks_cross_repo_merges() -> None:
+    """1) Authenticated Bluesky drops 0-engagement promo posts below `min_engagement`.
+    2) Unrelated HF Spaces/models do not merge with distinct GitHub repos or arXiv papers."""
+
+    class BskySession:
+        def post(self, url: str, json: Any = None, timeout: int = 15) -> _DummyResp:
+            return _DummyResp(200, {"accessJwt": "tok_ok"})
+
+        def get(self, url: str, params: Any = None, headers: Any = None, timeout: int = 12) -> _DummyResp:
+            return _DummyResp(
+                200,
+                {
+                    "posts": [
+                        {
+                            "uri": "at://did:plc:spam/app.bsky.feed.post/zero",
+                            "author": {"handle": "tensorwire.bsky.social"},
+                            "record": {"text": "Check out local LLM quantization tools!", "createdAt": _iso(1)},
+                            "likeCount": 0,
+                            "replyCount": 0,
+                            "repostCount": 0,
+                        },
+                        {
+                            "uri": "at://did:plc:real/app.bsky.feed.post/viral",
+                            "author": {"handle": "syseng.bsky.social"},
+                            "record": {"text": "New vLLM FP4 kernel cuts latency 40% on H200", "createdAt": _iso(1)},
+                            "likeCount": 25,
+                            "replyCount": 4,
+                            "repostCount": 8,
+                        },
+                    ]
+                },
+            )
+
+    sigs, st = collect_bluesky_authenticated(BskySession(), "u", "p", min_engagement=10.0)  # type: ignore[arg-type]
+    assert st.status == "ok"
+    assert len(sigs) == 1
+    assert "syseng.bsky.social" in sigs[0].url
+
+    # L1 isolation: unrelated GitHub repo + HF Space, and unrelated HF model + HF Daily Paper
+    l1_sigs = [
+        ExternalSignal("gh", "github", "GitHub", "https://github.com/andrew-babo/gflow4ai",
+                       "andrew-babo/gflow4ai: MCP server for Google Flow", "", _iso(3), NOW.isoformat()),
+        ExternalSignal("sp", "hf_trending_spaces", "HF Spaces", "https://huggingface.co/spaces/org/wan22-i2v-lora",
+                       "HF Space org/wan22-i2v-lora", "org/wan22-i2v-lora", _iso(3), NOW.isoformat()),
+        ExternalSignal("md", "hf_trending_models", "HF Models", "https://huggingface.co/tencent/Hy4.1-flash",
+                       "HF Model tencent/Hy4.1-flash", "tencent/Hy4.1-flash", _iso(3), NOW.isoformat()),
+        ExternalSignal("pp", "hf_daily_papers", "HF Papers", "https://huggingface.co/papers/2612.43893",
+                       "HyperCLOVA X OMNI: Vision-Based Tool-Use Agent", "", _iso(3), NOW.isoformat()),
+    ]
+    sim = np.full((4, 4), 0.85, dtype=np.float32)
+    np.fill_diagonal(sim, 1.0)
+    isolated = _apply_hf_model_isolation(sim, l1_sigs)
+    assert isolated[0, 1] == 0.0  # gflow4ai vs unrelated Wan 2.2 Space
+    assert isolated[2, 3] == 0.0  # tencent/Hy4.1-flash vs HyperCLOVA X OMNI paper
+
+
+# --- 6. Catalyst Polymarket event-level cooldown & Track 2C dual-preprint / HN fixes -----------
+
+
+def test_catalyst_polymarket_event_cooldown_stops_sibling_market_repeat_alerts(tmp_path) -> None:
+    """When one DB article alerts on a Polymarket sub-market, sibling sub-markets of the same
+    Polymarket event must not re-alert that same article during the cooldown window."""
+    store = StateStore(str(tmp_path / "cat.db"))
+    article = _item(
+        4318,
+        title="SpaceX-Anthropic rift over Grok training reshapes AI compute deals",
+        url="https://www.digitimes.com/news/a20261231/spacex-anthropic-grok.html",
+        bot_name="ai_hardware",
+        source="DIGITIMES",
+        specific_tech="Grok Anthropic SpaceX",
+        relevance_score=9.0,
+    )
+    cat_sub1 = MarketCatalyst(
+        catalyst_id="poly_sub1",
+        catalyst_type="polymarket_shock",
+        platform="polymarket",
+        label="Polymarket (4%, -12pp/24h): Will xAI release Grok 4 by Dec 31?",
+        url="https://polymarket.com/event/xai-grok-4-release?market=grok-4-dec-31",
+        observed_at_utc=NOW.isoformat(),
+        entity_aliases=["grok", "xai"],
+        domain_keywords=["grok", "release"],
+        prob_now=0.04,
+        prob_delta_24h=-0.12,
+        volume_24h_usd=90000.0,
+        catalyst_strength=80.0,
+    )
+    cat_sub2 = MarketCatalyst(
+        catalyst_id="poly_sub2",
+        catalyst_type="polymarket_shock",
+        platform="polymarket",
+        label="Polymarket (95%, +11pp/24h): Will xAI release Grok 4 by Jan 31?",
+        url="https://polymarket.com/event/xai-grok-4-release?market=grok-4-jan-31",
+        observed_at_utc=NOW.isoformat(),
+        entity_aliases=["grok", "xai"],
+        domain_keywords=["grok", "release"],
+        prob_now=0.95,
+        prob_delta_24h=0.11,
+        volume_24h_usd=90000.0,
+        catalyst_strength=79.0,
+    )
+
+    m1 = retrieve_catalyst_db_context([cat_sub1], [article], state_store=store, now_utc=NOW)
+    assert len(m1) == 1
+    m2 = retrieve_catalyst_db_context([cat_sub2], [article], state_store=store, now_utc=NOW + timedelta(minutes=30))
+    assert m2 == []
+
+
+def test_track2c_blocks_dual_preprint_in_078_082_gap_and_excludes_hacker_news() -> None:
+    """1) Dual uploads across `arxiv` + `eprint.iacr.org` at 0.79 cosine must collapse (not alert).
+    2) `hacker_news` must not count as a second independent specialist venue."""
+    arxiv_item = _item(
+        1,
+        title="Auditorus: Zero-Knowledge Verification of Post-Quantum Circuits",
+        url="https://arxiv.org/abs/2612.48001",
+        source="arXiv / cs.CR",
+        specific_tech="Auditorus ZK post-quantum",
+    )
+    iacr_item = _item(
+        2,
+        title="Auditorus: Formal Proofs for Lattice-Based Circuits",
+        url="https://eprint.iacr.org/2026/3710",
+        source="IACR ePrint",
+        specific_tech="Auditorus lattice ZK",
+    )
+
+    v1 = np.array([1.0, 0.0], dtype=np.float32)
+    v2 = np.array([0.79, float(np.sqrt(1.0 - 0.79**2))], dtype=np.float32)
+
+    class GapEmbedder:
+        enabled = True
+
+        def embed_texts(self, texts: list[str]) -> tuple[np.ndarray, str]:
+            return np.asarray([v1 if "verification" in t.lower() else v2 for t in texts], dtype=np.float32), "fake"
+
+    assert detect_specialist_convergence(
+        db_items=[arxiv_item, iacr_item],
+        embedding_engine=GapEmbedder(),  # type: ignore[arg-type]
+        now_utc=NOW,
+    ) == []
+
+    hn_item = _item(
+        3,
+        title="TSMC CoWoS-L interposer warpage yield study hits HN",
+        url="https://news.ycombinator.com/item?id=99999",
+        source="Hacker News",
+        specific_tech="TSMC CoWoS-L interposer warpage",
+    )
+    semi_item = _item(
+        4,
+        title="TSMC CoWoS-L interposer warpage yield study",
+        url="https://semiengineering.com/cowos-l-warpage",
+        source="Semiconductor Engineering",
+        specific_tech="TSMC CoWoS-L interposer warpage",
+    )
+    assert detect_specialist_convergence(db_items=[hn_item, semi_item], now_utc=NOW) == []
+
+
+# --- 7. Daemon sleep clamping & DB_WATCH_ENABLED=false -----------------------------------------
+
+
+def test_daemon_clamps_sleep_to_schedule_interval_and_respects_db_watch_disabled(monkeypatch, tmp_path) -> None:
+    """When `db_watch_enabled=False`, watcher is never polled and wait timeout equals `schedule_interval_minutes`;
+    when `db_watch_enabled=True` with a large `db_watch_poll_seconds=1500`, wait timeout clamps to 600s."""
+    waits: list[float] = []
+    watcher_calls = 0
+    runs: list[str] = []
+
+    class FakeWatcher:
+        db_configs: list[Any] = []
+
+        def check_and_mark_changed(self, force_inspect: bool = False) -> tuple[bool, str]:
+            nonlocal watcher_calls
+            watcher_calls += 1
+            return False, ""
+
+    class FakeEvent:
+        def is_set(self) -> bool:
+            return False
+
+        def set(self) -> None:
+            pass
+
+        def wait(self, timeout: float = 0.0) -> bool:
+            waits.append(timeout)
+            return False
+
+    monkeypatch.setattr("src.autonomous_daemon.threading.Event", FakeEvent)
+    run_autonomous_daemon(
+        pipeline_callback=runs.append,
+        watcher=FakeWatcher(),  # type: ignore[arg-type]
+        schedule_interval_minutes=10,
+        db_watch_poll_seconds=1500,
+        db_watch_enabled=False,
+        heartbeat_path=str(tmp_path / "hb.txt"),
+        max_cycles=1,
+    )
+    assert watcher_calls == 0
+    assert runs == ["startup"]
+    assert len(waits) == 1 and waits[0] <= 600.0
+
+    waits.clear()
+    run_autonomous_daemon(
+        pipeline_callback=runs.append,
+        watcher=FakeWatcher(),  # type: ignore[arg-type]
+        schedule_interval_minutes=10,
+        db_watch_poll_seconds=1500,
+        db_watch_enabled=True,
+        heartbeat_path=str(tmp_path / "hb.txt"),
+        max_cycles=1,
+    )
+    assert watcher_calls == 2  # startup force_inspect + 1 loop cycle
+    assert len(waits) == 1 and waits[0] <= 600.0
