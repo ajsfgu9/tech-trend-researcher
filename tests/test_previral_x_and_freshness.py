@@ -981,10 +981,10 @@ def test_evaluated_rejected_items_not_resubmitted_until_convergence_increases(tm
     item_a = _make_item(
         41,
         bot_name="ai_hardware",
-        url="https://arxiv.org/abs/2612.04101",
+        url="https://github.com/foundry-lab/tgv-glass-core-warpage",
         title="Glass Core Substrate Micro-Via Warpage Cuts 2.5D Interposer Loss 28%",
-        source="arXiv / cs.AR",
-        source_type="research",
+        source="GitHub / foundry-lab",
+        source_type="github_release",
         published_at=fresh_3h,
         created_at=fresh_3h,
         bottleneck="Glass core substrate micro-via thermomechanical cracking ceiling",
