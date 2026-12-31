@@ -7,18 +7,22 @@
 5. Output 1 Bluesky authenticated `min_engagement` enforcement and HF Space / model L1 isolation.
 6. Catalyst Polymarket event-level sibling-market cooldown and Track 2C dual-preprint + HN aggregator fixes.
 7. Daemon sleep clamping and `db_watch_enabled=False` support.
+8. Loopholes found when these fixes were replayed on live data and in the real container.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 
+from src import researcher
 from src.autonomous_daemon import run_autonomous_daemon
 from src.external_collectors import collect_bluesky_authenticated
 from src.llm_client import DualLLMClient
@@ -580,3 +584,203 @@ def test_state_store_needs_embedding_compaction_detects_legacy_json(tmp_path) ->
     stats = store.compact_embedding_cache(retain_days=30, vacuum=True)
     assert stats["converted"] == 1
     assert store.needs_embedding_compaction() is False
+
+
+# --- 8. Loopholes found when these fixes were replayed on live data and in the real container ---
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _legacy_store(path: Path, rows: int) -> StateStore:
+    store = StateStore(str(path))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with store._connect() as conn:
+        conn.executemany(
+            "INSERT INTO embedding_cache (cache_key, model_name, vector_json, created_at_utc) VALUES (?, 'm', '[0.5, 0.25]', ?)",
+            [(f"k{i:03d}", now_iso) for i in range(rows)],
+        )
+    return store
+
+
+def _converted(store: StateStore) -> int:
+    with store._connect() as conn:
+        return conn.execute("SELECT COUNT(*) FROM embedding_cache WHERE vector_blob IS NOT NULL").fetchone()[0]
+
+
+def test_failed_vacuum_never_keeps_the_bot_from_starting(tmp_path, monkeypatch) -> None:
+    """`VACUUM` copies the database into the temp folder. The container's /tmp holds 128 MB, so it failed with
+    `database or disk is full` on every start and the bot restarted forever without scanning once."""
+    store = _legacy_store(tmp_path / "state.db", 3)
+    real_connect = sqlite3.connect
+
+    class FullDisk(sqlite3.Connection):
+        def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
+            if sql == "VACUUM":
+                raise sqlite3.OperationalError("database or disk is full")
+            return super().execute(sql, *args)
+
+    monkeypatch.setattr("src.state_store.sqlite3.connect", lambda *a, **k: real_connect(*a, factory=FullDisk, **k))
+    assert researcher._compact_state_db(store.db_path) is False
+    assert _converted(store) == 3
+    monkeypatch.undo()
+    assert researcher._compact_state_db(store.db_path, force=True) is True
+    assert "SQLITE_TMPDIR=/app/data" in (ROOT / "Dockerfile").read_text()
+
+
+def test_interrupted_compaction_keeps_the_batches_already_converted(tmp_path, monkeypatch) -> None:
+    store = _legacy_store(tmp_path / "state.db", 120)
+    real_loads, calls = json.loads, []
+
+    def loads(raw: str) -> Any:
+        calls.append(raw)
+        if len(calls) > 70:
+            raise KeyboardInterrupt
+        return real_loads(raw)
+
+    monkeypatch.setattr("src.state_store.json.loads", loads)
+    with pytest.raises(KeyboardInterrupt):
+        store.compact_embedding_cache(batch_size=50)
+    assert _converted(store) == 50
+
+
+def test_alert_limits_are_off_unless_switched_on(tmp_path, monkeypatch) -> None:
+    """The number of alerts is not limited by default: no daily pacing, no cap per trend, no raised bars."""
+    keys = {
+        "PREVIRAL_DAILY_PACING_TARGET": ("previral_daily_pacing_target", 0),
+        "MAX_TRACK2A_MATCHES_PER_CLUSTER": ("max_track2a_matches_per_cluster", 0),
+        "PREVIRAL_MIN_LLM_SCORE": ("previral_min_llm_score", 72),
+        "PREVIRAL_MIN_BLENDED_SCORE": ("previral_min_blended_score", 65),
+        "PREVIRAL_COHORT_Z_MIN": ("previral_cohort_z_min", 1),
+    }
+    example = dict(line.split("=", 1) for line in (ROOT / ".env.example").read_text().splitlines() if "=" in line and not line.startswith("#"))
+    for key in keys:
+        monkeypatch.delenv(key, raising=False)
+    for key, name in (("STATE_DB_PATH", "s.db"), ("OUTPUT_JSON_PATH", "o.json"), ("DASHBOARD_MD_PATH", "d.md"), ("HEALTHCHECK_FILE", "hb.txt")):
+        monkeypatch.setenv(key, str(tmp_path / name))
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(researcher, "run_pipeline", lambda **kw: seen.update(kw) or {})
+    monkeypatch.setattr(sys, "argv", ["researcher", "--once", "--no-llm"])
+    researcher.main()
+    for key, (param, value) in keys.items():
+        assert float(seen[param]) == value, param
+        assert float(example[key]) == value, key
+
+
+def test_pacing_holds_a_pick_back_instead_of_rejecting_it_for_good(tmp_path) -> None:
+    store = StateStore(str(tmp_path / "pacing.db"))
+    store.record_previral_picks(
+        [{"url": f"https://arxiv.org/abs/2612.5000{i}", "composite_id": f"b:{i}", "dedup_key": f"arxiv:2612.5000{i}"} for i in range(4)],
+        surfaced_at_utc=_iso(3.0),
+    )
+    cand = _item(
+        10,
+        title="Co-Packaged Silicon Photonics Cuts Switch Power 48% at 3.2 Tbps",
+        url="https://semiengineering.com/cpo-48-power",
+        source="Semiconductor Engineering",
+        specific_tech="3.2 Tbps co-packaged silicon photonics",
+        raw_summary="Tape-out silicon confirms 48% power reduction at 1.1 pJ/bit and 3.2 Tbps.",
+        relevance_score=9.5,
+    )
+
+    class HonestLLM:
+        """Scores the item 75 and, as the prompt asks, leaves it out when the bar is higher."""
+
+        def has_available_provider(self) -> bool:
+            return True
+
+        def score_previral_db_items_with_status(self, items: list[BotDBItem], min_llm_score: float = 72.0, **_: Any) -> tuple[list[dict[str, Any]], bool]:
+            picks = [{"composite_id": i.composite_id, "x_virality_score": 75, "virality_drivers": []} for i in items]
+            return (picks if min_llm_score <= 75 else []), True
+
+    def scan(target: int) -> int:
+        return len(select_previral_standalone_picks(
+            db_items=[cand], llm_client=HonestLLM(), state_store=store, min_quant_score=40.0,  # type: ignore[arg-type]
+            min_llm_score=72.0, min_blended_score=65.0, llm_blend_weight=0.85, daily_pacing_target=target, now_utc=NOW,
+        ))
+
+    assert scan(target=3) == 0
+    assert scan(target=0) == 1
+
+
+def test_one_article_alerts_once_for_two_events_about_the_same_question(tmp_path) -> None:
+    """The live repeats came from two Polymarket events, `...-released-by` and `...-released-on...`."""
+    store = StateStore(str(tmp_path / "cat.db"))
+    article = _item(
+        4318, title="SpaceX-Anthropic rift over Grok puts US$120.5 billion Nvidia GPU deal in focus",
+        url="https://www.digitimes.com/news/a20261231VL203/anthropic-spacex-nvidia-capacity-tesla.html",
+        bot_name="ai_hardware", source="DIGITIMES", specific_tech="Grok Anthropic SpaceX",
+    )
+
+    def alerts(event: str, market: str, minutes: int) -> int:
+        cat = MarketCatalyst(
+            catalyst_id=market, catalyst_type="polymarket_shock", platform="polymarket", label=market,
+            url=f"https://polymarket.com/event/{event}?market={market}", observed_at_utc=NOW.isoformat(),
+            entity_aliases=["grok"], domain_keywords=["grok"], prob_now=0.05, prob_delta_24h=-0.14,
+            volume_24h_usd=90000.0, catalyst_strength=80.0,
+        )
+        return len(retrieve_catalyst_db_context([cat], [article], state_store=store, now_utc=NOW + timedelta(minutes=minutes)))
+
+    on_event = "next-grok-model-4pt8-released-onptptpt-20261201"
+    assert alerts("next-grok-model-4pt8-released-by", "next-grok-model-4pt8-released-by-december-31-2026", 0) == 1
+    assert alerts(on_event, "will-there-be-no-next-grok-model-4pt8-release-by-december-31-2026", 27) == 0
+    assert alerts(on_event, "will-the-next-grok-model-4pt8-be-released-on-december-31-2026", 54) == 0
+    assert alerts("will-grok-training-be-banned-by-december-31", "will-grok-training-be-banned-by-december-31", 81) == 1
+
+
+@pytest.mark.parametrize(
+    ("sym", "name", "sidebar", "news"),
+    [
+        ("ONTO", "Onto Innovation Inc.", "Bitcoin holds onto gains as innovation funds rally", "ONTO wins HBM inspection order"),
+        ("NET", "Cloudflare, Inc.", "Bitcoin funds see net inflows return", "Cloudflare falls after outage"),
+        ("0901.HK", "Shenzhen SDMC Technology Co., Ltd.", "Shenzhen technology index rises", "SDMC wins smart-home order"),
+        ("6651.HK", "Beijing 51World Digital Twin Technology Co., Ltd.", "51 digital twin startups to watch", "51World jumps after robotics deal"),
+    ],
+)
+def test_headline_filter_reads_everyday_words_and_short_brand_names_correctly(sym: str, name: str, sidebar: str, news: str) -> None:
+    assert _filter_company_relevant_headlines([sidebar, news], sym=sym, company_name=name) == [news]
+
+
+def test_unrelated_model_never_joins_a_github_repo_but_its_own_repo_does() -> None:
+    def sig(platform: str, url: str, title: str) -> ExternalSignal:
+        return ExternalSignal(url, platform, platform, url, title, "", _iso(3), NOW.isoformat())
+
+    signals = [
+        sig("github", "https://github.com/andrew-babo/gflow4ai", "andrew-babo/gflow4ai: free Windows studio for AI images"),
+        sig("hf_trending_models", "https://huggingface.co/black-forest-labs/flux-3-image-klein-comfy", "HF Model black-forest-labs/flux-3-image-klein-comfy"),
+        sig("github", "https://github.com/QwenLM/Qwen4", "QwenLM/Qwen4: open-weight language models"),
+        sig("hf_trending_models", "https://huggingface.co/Qwen/Qwen4-35B-A3B", "HF Model Qwen/Qwen4-35B-A3B"),
+    ]
+    out = _apply_hf_model_isolation(np.full((4, 4), 0.85, dtype=np.float32), signals)
+    assert out[0, 1] == 0.0
+    assert out[2, 3] == pytest.approx(0.85)
+
+
+def test_crypto_paper_archive_counts_as_an_archive_and_ieee_spectrum_as_press() -> None:
+    """The bot files the IACR ePrint feed as `specialist_media`, which kept it at 7.5 points."""
+    paper = _item(1, "Feistel networks", "https://eprint.iacr.org/2026/3703", source="RSS / IACR ePrint", source_type="specialist_media")
+    magazine = _item(2, "Robot hands", "https://spectrum.ieee.org/robot-hands", source="Web / IEEE Spectrum Robotics", source_type="scraped_web")
+    assert _score_source_asymmetry(paper)[0] == 6.0
+    assert _score_source_asymmetry(magazine)[0] == 7.5
+
+
+def test_heartbeat_stays_fresh_on_a_long_schedule_without_db_watch(monkeypatch, tmp_path) -> None:
+    """The container counts as unhealthy when the heartbeat is older than 45 minutes."""
+    waits: list[float] = []
+
+    class FakeEvent:
+        def is_set(self) -> bool:
+            return False
+
+        def wait(self, timeout: float = 0.0) -> bool:
+            waits.append(timeout)
+            return False
+
+    class Watcher:
+        db_configs: list[Any] = []
+
+    monkeypatch.setattr("src.autonomous_daemon.threading.Event", FakeEvent)
+    run_autonomous_daemon(
+        pipeline_callback=lambda _reason: None, watcher=Watcher(), schedule_interval_minutes=120,  # type: ignore[arg-type]
+        db_watch_enabled=False, heartbeat_path=str(tmp_path / "hb.txt"), max_cycles=2,
+    )
+    assert waits and max(waits) <= 45 * 60

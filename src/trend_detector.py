@@ -441,8 +441,8 @@ def _apply_hf_model_isolation(
     2. Distinct `hf_trending_spaces` repos are isolated from unrelated L1 artifacts (other Spaces,
        models, GitHub repos, HF Daily Papers) unless they share an exact URL/arXiv link (`>= 0.999`)
        or a distinctive project/model name token.
-    3. `hf_trending_models` vs `hf_daily_papers` pairs without an exact link (`>= 0.999`) require a
-       shared distinctive model-name token so unrelated models cannot hijack an arXiv paper cluster.
+    3. `hf_trending_models` vs `hf_daily_papers` or GitHub pairs without an exact link (`>= 0.999`) require a
+       shared distinctive model-name token so unrelated models cannot hijack a paper or repository cluster.
     """
     n = len(signals)
     if n < 2:
@@ -496,11 +496,11 @@ def _apply_hf_model_isolation(
                     _zero_pair(i, j)
                 continue
 
-            # 3. Model vs HF Daily Paper without exact arXiv link
-            if (model_ids[i] and pj == "hf_daily_papers") or (model_ids[j] and pi == "hf_daily_papers"):
+            # 3. Model vs HF Daily Paper or GitHub repo without an exact link
+            if model_ids[i] or model_ids[j]:
                 m_id = model_ids[i] or model_ids[j]
-                paper_sig = signals[j] if model_ids[i] else signals[i]
-                if not _shares_distinctive_repo_token(m_id, paper_sig):
+                other_sig = signals[j] if model_ids[i] else signals[i]
+                if not _shares_distinctive_repo_token(m_id, other_sig):
                     _zero_pair(i, j)
 
     return sim_matrix

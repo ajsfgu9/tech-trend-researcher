@@ -44,7 +44,8 @@ def run_autonomous_daemon(
     DB-change triggers cleanly via `db_watch_enabled=False`.
     """
     interval_sec = max(10.0, float(schedule_interval_minutes) * 60.0)
-    poll_sec = max(1.0, float(db_watch_poll_seconds))
+    # Without the DB watch, wake up often enough to keep the heartbeat fresh for the 45-minute health check.
+    poll_sec = max(1.0, float(db_watch_poll_seconds)) if db_watch_enabled else 600.0
     stop_event = threading.Event()
 
     def _handle_signal(signum: int, _frame: object) -> None:
@@ -84,8 +85,7 @@ def run_autonomous_daemon(
     while not stop_event.is_set() and (max_cycles is None or cycles < max_cycles):
         elapsed = time.monotonic() - last_scheduled_ts
         remaining = max(1.0, interval_sec - elapsed)
-        wait_timeout = min(poll_sec, remaining) if db_watch_enabled else remaining
-        if stop_event.wait(timeout=wait_timeout):
+        if stop_event.wait(timeout=min(poll_sec, remaining)):
             break
         cycles += 1
         now_mono = time.monotonic()

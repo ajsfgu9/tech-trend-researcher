@@ -89,11 +89,17 @@ _VOLATILE_LABEL_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _POLYMARKET_EVENT_PATH_RE = re.compile(r"^/event/([^/?#]+)", re.IGNORECASE)
+# The date part ending an event slug. `...-released-by` and `...-released-onptptpt-20261201` ask the same question.
+_EVENT_DATE_TAIL_RE = re.compile(
+    r"(?:-(?:by|on|in|before|until|end|of)(?:pt)*|-q[1-4]|-20\d\d(?:\d{4})?"
+    r"|-(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?"
+    r"|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:-\d{1,2})?)+$"
+)
 
 
 def _catalyst_event_key(catalyst: MarketCatalyst) -> str:
-    """Group sibling sub-markets of one Polymarket event under a shared event key so the same
-    DB article cannot re-alert on consecutive cycles across sibling YES/NO/date markets."""
+    """Group sibling sub-markets of one Polymarket event, and events that differ only in their date, under
+    a shared key so the same DB article cannot re-alert on consecutive cycles for the same question."""
     if catalyst.catalyst_type == "polymarket_shock" and catalyst.url:
         parsed = urlsplit(catalyst.url.strip())
         host = parsed.netloc.lower().removeprefix("www.")
@@ -102,7 +108,7 @@ def _catalyst_event_key(catalyst: MarketCatalyst) -> str:
             if m:
                 ev_slug = m.group(1).strip().strip("/").lower()
                 if ev_slug:
-                    return f"polymarket_event:{ev_slug}"
+                    return f"polymarket_event:{_EVENT_DATE_TAIL_RE.sub('', ev_slug) or ev_slug}"
     return catalyst.catalyst_id
 
 

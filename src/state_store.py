@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import numpy as np
 
 from src.security_utils import restrict_file_permissions
+
+log = logging.getLogger(__name__)
 
 VALID_FEEDBACK_LABELS = frozenset({"gold", "meh", "junk"})
 
@@ -1132,16 +1136,23 @@ class StateStore:
         vacuum: bool = True,
     ) -> dict[str, int]:
         """Convert legacy JSON `embedding_cache` rows into compact float32 BLOBs (~5x smaller),
-        prune rows older than `retain_days`, and optionally run `VACUUM` to reclaim disk space."""
+        prune rows older than `retain_days`, and optionally run `VACUUM` to reclaim disk space.
+
+        Each batch is committed on its own, so the write-ahead log stays small and an interrupted run goes on
+        where it stopped. A failed `VACUUM` (no temp space, database in use) is logged, never raised: the data
+        is intact and SQLite reuses the freed pages.
+        """
         pruned = 0
         converted = 0
+        vacuumed = 0
         cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(retain_days)))).isoformat()
-        with self._connect() as conn:
+        with closing(self._connect()) as conn:
             cur = conn.execute(
                 "DELETE FROM embedding_cache WHERE created_at_utc < ?",
                 (cutoff,),
             )
             pruned = max(0, int(cur.rowcount or 0))
+            conn.commit()
             while True:
                 rows = conn.execute(
                     """
@@ -1173,13 +1184,16 @@ class StateStore:
                     converted += len(updates)
                 if bad_keys:
                     conn.executemany("DELETE FROM embedding_cache WHERE cache_key = ?", bad_keys)
+                conn.commit()
         if vacuum:
-            conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
-            try:
-                conn.execute("VACUUM")
-            finally:
-                conn.close()
-        return {"pruned": pruned, "converted": converted}
+            with closing(sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)) as conn:
+                try:
+                    conn.execute("VACUUM")
+                    vacuumed = 1
+                except sqlite3.Error as exc:
+                    log.warning("VACUUM of %s failed (%s); the file keeps its size, nothing is lost.", self.db_path, exc)
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return {"pruned": pruned, "converted": converted, "vacuumed": vacuumed}
 
     @staticmethod
     def make_embedding_cache_key(model_name: str, dimensions: int, text: str) -> str:

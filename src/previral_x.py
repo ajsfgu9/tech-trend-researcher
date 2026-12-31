@@ -430,6 +430,7 @@ SPECIALIST_TRADE_DOMAINS: frozenset[str] = frozenset(
         "spacenews.com",
         "payloadspace.com",
         "blocksandfiles.com",
+        "spectrum.ieee.org",
     }
 )
 
@@ -680,15 +681,17 @@ def _score_source_asymmetry(item: BotDBItem) -> tuple[float, str]:
     if (
         _host_matches_domains(host, SPECIALIST_TRADE_DOMAINS)
         or _text_matches_source_names(src_meta, SPECIALIST_TRADE_SOURCES)
-        or "specialist" in src_type
     ):
         return 7.5, "Specialist trade intelligence"
+    # Before the `specialist` type below: the IACR ePrint feed is filed as `specialist_media`.
     if (
         _host_matches_domains(host, PREPRINT_ARCHIVE_DOMAINS)
         or _text_matches_source_names(src_meta, PREPRINT_ARCHIVE_SOURCES)
         or src_type in {"research", "preprint"}
     ):
         return 6.0, "Preprint/research archive"
+    if "specialist" in src_type:
+        return 7.5, "Specialist trade intelligence"
     if (
         _host_matches_domains(host, MAINSTREAM_SATURATED_DOMAINS)
         or _text_matches_source_names(src_meta, MAINSTREAM_SATURATED_SOURCES)
@@ -1839,12 +1842,13 @@ def select_previral_standalone_picks(
         )
         return []
 
-    eff_min_llm = round(float(min_llm_score), 1)
-    eff_min_blended = round(float(min_blended_score), 1)
+    eff_min_llm = base_min_llm = round(float(min_llm_score), 1)
+    eff_min_blended = base_min_blended = round(float(min_blended_score), 1)
     eff_fallback_quant = round(float(effective_quant_floor), 1)
 
-    # Cap-free rolling 24h dynamic conviction pacing: smoothly raises Stage 2 conviction bars
-    # during high-volume preprint dumps while always allowing 92+ breakthroughs through.
+    # Optional rolling 24h pacing (off unless `PREVIRAL_DAILY_PACING_TARGET` > 0): raises the Stage 2 bars
+    # after many picks. The LLM still judges by the normal bar, so items that miss only the raised one are
+    # held back for a later cycle instead of being remembered as rejected.
     if state_store is not None and eff_pacing_target > 0 and hasattr(state_store, "count_recent_previral_picks"):
         recent_24h = state_store.count_recent_previral_picks(hours=24, now_utc=now)
         if recent_24h >= eff_pacing_target:
@@ -1886,10 +1890,11 @@ def select_previral_standalone_picks(
             shortlist_items,
             max_picks=max_picks,
             candidate_context=candidate_context,
-            min_llm_score=eff_min_llm,
+            min_llm_score=base_min_llm,
         )
         if llm_succeeded:
             accepted_cids: set[str] = set()
+            held_cids: set[str] = set()
             rejected_eval_records: list[dict[str, Any]] = []
 
             for lp in llm_picks:
@@ -1902,7 +1907,7 @@ def select_previral_standalone_picks(
                     eff_llm_weight * llm_score + (1.0 - eff_llm_weight) * cand.quant_score,
                     1,
                 )
-                if llm_score < eff_min_llm or blended < eff_min_blended:
+                if llm_score < base_min_llm or blended < base_min_blended:
                     rejected_eval_records.append(
                         {
                             "dedup_key": cand.dedup_key,
@@ -1912,6 +1917,9 @@ def select_previral_standalone_picks(
                             "convergence_count": cand.convergence_count,
                         }
                     )
+                    continue
+                if llm_score < eff_min_llm or blended < eff_min_blended:
+                    held_cids.add(it.composite_id)
                     continue
 
                 accepted_cids.add(it.composite_id)
@@ -1958,7 +1966,7 @@ def select_previral_standalone_picks(
             # item was intentionally rejected — persist rejection memory so cycles stop re-testing them.
             if len(llm_picks) < max_picks:
                 for cand in shortlist:
-                    if cand.item.composite_id not in accepted_cids:
+                    if cand.item.composite_id not in accepted_cids | held_cids:
                         rejected_eval_records.append(
                             {
                                 "dedup_key": cand.dedup_key,

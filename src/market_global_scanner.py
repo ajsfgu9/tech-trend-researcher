@@ -756,6 +756,9 @@ _GENERIC_COMPANY_HEADLINE_WORDS = frozenset(
         "instrument", "instruments", "equipment", "manufacturing", "research", "laboratory", "labs",
         "data", "cloud", "computing", "computer", "computers", "intelligence", "intelligent",
         "information", "security", "services", "products", "corporation", "company", "limited",
+        "canadian", "display", "displays", "innovation", "innovations", "solution", "solar", "nuclear",
+        "uranium", "battery", "batteries", "metals", "chemical", "chemicals", "engineering", "motors",
+        "mobile", "wireless", "usa",
     }
 )
 
@@ -773,8 +776,10 @@ def _filter_company_relevant_headlines(
     base_sym = clean_sym.split(".", 1)[0]
     _query, base_terms = _build_google_news_query_and_terms(clean_sym, company_name)
     terms: list[str] = list(base_terms)
+    # Matched only as written: ONTO, NET and APP are tickers, "onto", "net" and "app" are in half the sidebar.
+    exact_terms: list[str] = []
 
-    if clean_sym:
+    if "." in clean_sym:
         terms.append(clean_sym.lower())
     if base_sym:
         if base_sym.isdigit():
@@ -783,31 +788,30 @@ def _filter_company_relevant_headlines(
             if unpadded and len(unpadded) >= 3:
                 terms.extend([f"({unpadded})", f":{unpadded}"])
         elif len(base_sym) >= 3 and base_sym.lower() not in _EVERYDAY_ONE_WORD_NAMES:
-            terms.append(base_sym.lower())
+            exact_terms.append(base_sym)
 
     full_name = " ".join(str(company_name or "").split())
     short_name = _LEGAL_NAME_TAIL_RE.sub("", full_name).strip(" ,.-") or full_name
     # Strip parenthetical city/region qualifiers like "Transwarp Technology (Shanghai)"
     no_paren = re.sub(r"\([^)]*\)", " ", short_name)
     clean_words = [w.strip(" ,.-") for w in re.split(r"[\s/]+", no_paren) if w.strip(" ,.-")]
+    # Anchor on the leading distinctive brand token (e.g. "photonix", "transwarp", "SDMC", "51World")
     for w in clean_words:
         wl = w.lower()
-        if (
-            len(wl) >= 5
-            and wl.isalpha()
-            and wl not in _EVERYDAY_ONE_WORD_NAMES
-            and wl not in _GENERIC_COMPANY_HEADLINE_WORDS
-        ):
+        if wl in _EVERYDAY_ONE_WORD_NAMES or wl in _GENERIC_COMPANY_HEADLINE_WORDS:
+            continue
+        if len(wl) >= 5 and wl.isalpha():
             terms.append(wl)
-            break  # Anchor on the leading distinctive brand token (e.g. "photonix", "transwarp", "deepzero")
-
-    uniq_terms = tuple(dict.fromkeys(t for t in terms if t))
-    if not uniq_terms:
-        return []
+            break
+        if len(w) >= 3 and re.fullmatch(r"[A-Z0-9]*[A-Z][A-Z0-9]*|\d+[A-Za-z]{3,}", w):
+            exact_terms.append(w)
+            break
 
     patterns = [
-        re.compile(rf"{'(?<![a-z0-9])' if t[0].isalnum() else ''}{re.escape(t)}(?![a-z0-9])", re.IGNORECASE)
-        for t in uniq_terms
+        re.compile(rf"{'(?<![A-Za-z0-9])' if t[0].isalnum() else ''}{re.escape(t)}(?![A-Za-z0-9])", flags)
+        for group, flags in ((terms, re.IGNORECASE), (exact_terms, 0))
+        for t in dict.fromkeys(group)
+        if t
     ]
     return [t for t in titles if any(p.search(t) for p in patterns)]
 

@@ -52,9 +52,9 @@ from src.trend_detector import detect_external_trends
 log = logging.getLogger("tech-trend-researcher")
 
 DEFAULT_MAX_DISPLAY_HF_MODELS = 2
-DEFAULT_MAX_TRACK2A_MATCHES_PER_CLUSTER = 3
+DEFAULT_MAX_TRACK2A_MATCHES_PER_CLUSTER = 0  # 0 = no cap
 DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT = 0.85
-DEFAULT_PREVIRAL_DAILY_PACING_TARGET = 8
+DEFAULT_PREVIRAL_DAILY_PACING_TARGET = 0  # 0 = no pacing
 DEFAULT_FULL_DIGEST_INTERVAL_HOURS = 3.0
 TREND_SUMMARY_REUSE_HOURS = 24.0
 TREND_SUMMARY_STATE_KEY = "trend_summaries"
@@ -707,6 +707,28 @@ def run_pipeline(
     return payload, dashboard_md
 
 
+def _compact_state_db(state_db: str, force: bool = False) -> bool:
+    """Shrink a bloated state DB. Housekeeping only: a failure is logged and never keeps the bot from starting."""
+    try:
+        store = StateStore(state_db)
+        if not force and not store.needs_embedding_compaction():
+            return True
+        log.info("Compacting the state DB; this can take a minute the first time.")
+        before_mb = os.path.getsize(state_db) / (1024 * 1024)
+        stats = store.compact_embedding_cache(retain_days=30, vacuum=True)
+        log.info(
+            "State DB compacted: converted=%d, pruned=%d, db_size=%.1f MB -> %.1f MB.",
+            stats["converted"],
+            stats["pruned"],
+            before_mb,
+            os.path.getsize(state_db) / (1024 * 1024),
+        )
+        return bool(stats["vacuumed"])
+    except Exception:
+        log.exception("State DB compaction failed; continuing without it.")
+        return False
+
+
 def main() -> None:
     load_dotenv()
     _configure_logging()
@@ -744,31 +766,8 @@ def main() -> None:
 
     state_db = os.getenv("STATE_DB_PATH", "./data/researcher_state.db")
     if args.compact_embeddings:
-        store = StateStore(state_db)
-        before_mb = os.path.getsize(state_db) / (1024 * 1024) if os.path.exists(state_db) else 0.0
-        stats = store.compact_embedding_cache(retain_days=30, vacuum=True)
-        after_mb = os.path.getsize(state_db) / (1024 * 1024) if os.path.exists(state_db) else 0.0
-        log.info(
-            "Embedding cache compacted: converted=%d, pruned=%d, db_size=%.1f MB -> %.1f MB.",
-            stats["converted"],
-            stats["pruned"],
-            before_mb,
-            after_mb,
-        )
-        return
-
-    startup_store = StateStore(state_db)
-    if startup_store.needs_embedding_compaction():
-        before_mb = os.path.getsize(state_db) / (1024 * 1024) if os.path.exists(state_db) else 0.0
-        stats = startup_store.compact_embedding_cache(retain_days=30, vacuum=True)
-        after_mb = os.path.getsize(state_db) / (1024 * 1024) if os.path.exists(state_db) else 0.0
-        log.info(
-            "Auto-compacted legacy/bloated state DB on startup: converted=%d, pruned=%d, db_size=%.1f MB -> %.1f MB.",
-            stats["converted"],
-            stats["pruned"],
-            before_mb,
-            after_mb,
-        )
+        raise SystemExit(0 if _compact_state_db(state_db, force=True) else 1)
+    _compact_state_db(state_db)
 
     db_configs = parse_source_db_specs(
         specs_raw=os.getenv("SOURCE_DB_SPECS"),
@@ -833,12 +832,12 @@ def main() -> None:
             max_previral_picks=int(os.getenv("MAX_PREVIRAL_PICKS", "3")),
             previral_cooldown_hours=int(os.getenv("PREVIRAL_COOLDOWN_HOURS", "72")),
             previral_min_quant_score=float(os.getenv("PREVIRAL_MIN_QUANT_SCORE", "48.0")),
-            previral_min_llm_score=float(os.getenv("PREVIRAL_MIN_LLM_SCORE", "82.0")),
+            previral_min_llm_score=float(os.getenv("PREVIRAL_MIN_LLM_SCORE", "72.0")),
             previral_llm_blend_weight=float(
                 os.getenv("PREVIRAL_LLM_BLEND_WEIGHT", str(DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT))
             ),
-            previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "79.0")),
-            previral_cohort_z_min=float(os.getenv("PREVIRAL_COHORT_Z_MIN", "1.5")),
+            previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "65.0")),
+            previral_cohort_z_min=float(os.getenv("PREVIRAL_COHORT_Z_MIN", "1.0")),
             previral_daily_pacing_target=int(
                 os.getenv("PREVIRAL_DAILY_PACING_TARGET", str(DEFAULT_PREVIRAL_DAILY_PACING_TARGET))
             ),

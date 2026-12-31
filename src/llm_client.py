@@ -659,9 +659,9 @@ class DualLLMClient:
             "pick the single strongest primary source.\n"
             "ABSOLUTE SCORE CALIBRATION (DO NOT GRADE ON A CURVE):\n"
             "- 90-100: World-media shockwave or paradigm-shifting breakthrough engineers will quote all week.\n"
-            "- 80-89: High-conviction technical breakthrough with hard empirical proof primed to travel on X.\n"
-            "- 60-79: Solid routine research, niche paper, survey, or incremental improvement — DO NOT SELECT.\n"
-            "- <60: Off-domain study, routine news, PR fluff, or commentary — REJECT.\n"
+            "- 75-89: High-conviction technical breakthrough with hard empirical proof primed to travel on X.\n"
+            "- 55-74: Solid routine research, survey, or incremental improvement — DO NOT SELECT.\n"
+            "- <55: Off-domain study, routine news, PR fluff, or commentary — REJECT.\n"
             'SILENCE-BY-DEFAULT EDITORIAL RULE: Returning {"picks": []} is the expected, preferred '
             "outcome on quiet cycles. NEVER pad up to max_picks with mediocre items.\n"
             "Return strict JSON only. Do NOT write tweets or drafts."
