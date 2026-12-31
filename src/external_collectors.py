@@ -10,7 +10,7 @@
   * Hacker News (Algolia `search_by_date` general + 12 technical domain queries)
   * Lobste.rs (`/hottest.json`)
   * Bluesky Public AppView Feeds (`public.api.bsky.app`, zero-auth curated AI/tech/science feeds,
-    plus optional authenticated PDS search when credentials are configured)
+    plus optional authenticated PDS search when credentials are configured, both enforcing `BLUESKY_MIN_ENGAGEMENT`)
   * Mastodon Tech Instances (`hachyderm.io`, `sigmoid.social`, `fosstodon.org` `/api/v1/trends/links`)
 - L3 (Media, Market & Real-Money Shocks):
   * Techmeme Frontpage Clusters (`techmeme.com/feed.xml` with clustered coverage reaction counts)
@@ -1258,6 +1258,7 @@ def collect_bluesky_authenticated(
     handle: str,
     app_password: str,
     lookback_hours: int = 48,
+    min_engagement: float = 10.0,
 ) -> tuple[list[ExternalSignal], CollectorStatus]:
     """Optional authenticated Bluesky keyword-search collector (honestly labeled `bluesky`, never X)."""
     if not handle or not app_password:
@@ -1265,7 +1266,8 @@ def collect_bluesky_authenticated(
 
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()
-    since_iso = (now - timedelta(hours=lookback_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cutoff = now - timedelta(hours=max(1, int(lookback_hours)))
+    since_iso = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
     access_jwt = ""
 
     try:
@@ -1307,12 +1309,20 @@ def collect_bluesky_authenticated(
                 url, ext_title = _extract_bluesky_post_url(post)
                 if not url or not text or url in seen:
                     continue
+                pub_dt = _parse_dt_utc(record.get("createdAt"), now)
+                if pub_dt < cutoff:
+                    continue
+                likes = float(post.get("likeCount") or 0.0)
+                replies = float(post.get("replyCount") or 0.0)
+                reposts = float(post.get("repostCount") or 0.0) + float(post.get("quoteCount") or 0.0)
+                eng_total = likes + 2.0 * replies + 1.5 * reposts
+                if eng_total < float(min_engagement):
+                    continue
                 title = (ext_title or " ".join(text.split()))[:160]
                 summary = " ".join(text.split())[:1000]
                 if not _is_bluesky_tech_signal(title, summary, url):
                     continue
                 seen.add(url)
-                pub_dt = _parse_dt_utc(record.get("createdAt"), now)
                 age_h = max(1.0, (now - pub_dt).total_seconds() / 3600.0)
                 signals.append(
                     ExternalSignal(
@@ -1324,9 +1334,9 @@ def collect_bluesky_authenticated(
                         summary=summary,
                         published_at_utc=pub_dt.isoformat(),
                         fetched_at_utc=now_iso,
-                        score=float(post.get("likeCount") or 0.0),
-                        comments=float(post.get("replyCount") or 0.0),
-                        shares=float(post.get("repostCount") or 0.0),
+                        score=likes,
+                        comments=replies,
+                        shares=reposts,
                         age_hours=age_h,
                     )
                 )
@@ -1838,6 +1848,7 @@ def collect_all_external_signals(
     else:
         statuses.append(CollectorStatus("lobsters", False, "disabled"))
 
+    bsky_min_eng = float(os.getenv("BLUESKY_MIN_ENGAGEMENT", "10.0"))
     if _env_bool("ENABLE_BLUESKY_PUBLIC_COLLECTOR", True):
         raw_bsky_feeds = os.getenv("BLUESKY_PUBLIC_FEEDS", "").strip()
         bsky_feeds = [u.strip() for u in raw_bsky_feeds.split(",") if u.strip()] if raw_bsky_feeds else None
@@ -1852,7 +1863,7 @@ def collect_all_external_signals(
             feed_uris=bsky_feeds,
             discovery_queries=bsky_queries,
             lookback_hours=lookback_hours,
-            min_engagement=float(os.getenv("BLUESKY_MIN_ENGAGEMENT", "10.0")),
+            min_engagement=bsky_min_eng,
             max_items=int(os.getenv("BLUESKY_MAX_ITEMS", "30")),
         )
         all_signals.extend(sigs)
@@ -1868,6 +1879,7 @@ def collect_all_external_signals(
             handle=bsky_handle,
             app_password=bsky_pwd,
             lookback_hours=lookback_hours,
+            min_engagement=bsky_min_eng,
         )
         all_signals.extend(bsky_sigs)
         statuses.append(bsky_st)
