@@ -13,7 +13,7 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      `trunk/*`, `b130xx`, `-rc2`) and already-live `x.com`/`twitter.com` status links.
    - Admits upstream items with `relevance_score >= 7.0` (`PREVIRAL_MIN_RELEVANCE=7.0`).
 
-2. Pure-Merit Primary-Fact Dense-Semantic Breakthrough × X Phoenix Quantitative Score (0-100 pts, zero cashtag/ticker or corporate-allowlist bias):
+2. Pure-Merit Primary-Fact Dense-Semantic Breakthrough × X Phoenix Quantitative Score (0-100 pts, zero cashtag/ticker bias):
    - Evaluates regex mechanisms, hard metrics, empirical rigor, and PR fluff strictly on
      **primary factual fields** (`title`, `specific_tech`, substantive `bottleneck_addressed`,
      feed-prefix-cleaned `raw_summary`) — never allowing upstream bots' subjective
@@ -38,10 +38,10 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      dedup strictly above convergence so distinct breakthroughs in narrow verticals are never
      silenced while Stage 2 LLM avoids duplicate-story picks. One publisher counts as one source,
      and a confirmation between two outlets is paid once, to the stronger item.
-   - Structural Host-Aware Source Asymmetry (0-9): primary research, code/model release venues,
-     peer-reviewed journals, and public standards/academic institutions (`9.0`), specialist trade
-     press (`7.5`), independent blogs (`5.0`), public aggregators (`2.5`), mainstream press (`1.5`)
-     — strictly structural venue classes with zero hardcoded corporate favoritism.
+   - Structural Source-Neutral Asymmetry (0-9): primary research/code/release/journal &
+     institutional `.gov`/`.mil` sources (`9.0`), specialist trade press (`7.5`), independent
+     blogs (`5.0`), public aggregators (`2.5`), mainstream press (`1.5`) — zero hardcoded
+     company/lab allowlists and zero static publisher penalties.
    - X-Aligned Freshness Decay (0-11, H = 24h) + External-Saturation Disqualification
      (drops stories already viral in Output 1; no inverted `0.34-0.58` adjacent-wave bonus) +
      Smooth Hybrid Semantic & Lexical PR-Fluff Guard (up to -22, scoped to the headline and to a
@@ -49,17 +49,19 @@ quiet cycles instead of padding up to `max_picks` with mediocre leftovers:
      only when a PR/financing fluff signal is present, never penalizing terse real releases) +
      Routine Academic/Survey Dampener (-12 unless converged or refuted by dense breakthrough margin).
 
-3. Fixed-Reference 72h Statistical Outlier Gate + Publisher-Blind Semantic MMR Shortlist + Cooldown & Optional Pacing:
+3. Fixed-Reference 72h Statistical Outlier Gate + Source-Neutral Shortlist Diversity + Cooldown & Optional Pacing:
    - Computes robust cohort median + MAD z-scores across the FULL deduplicated 72h pool
      before removing surfaced/rejected items.
-   - When more qualifying items exist than `shortlist_size`, selects the Stage 2 shortlist using
-     publisher-blind, model-calibrated semantic MMR (`mmr_lambda = 0.80`) so a flood of closely
-     related sub-topic papers cannot crowd out distinct breakthroughs in other verticals without
-     penalizing any venue's merit score or adding rigid quotas.
    - Never backfills from already-surfaced cooldown items; enforces calibrated topic-level
      cooldown dedup and `previral_evaluations` rejection memory.
-   - Optional cap-free rolling 24h dynamic conviction pacing (`PREVIRAL_DAILY_PACING_TARGET`, off by
-     default) holds picks back rather than marking them permanently rejected.
+   - When >12 qualifying outliers clear the outlier gate, `_build_merit_shortlist()` uses a
+     smooth, cap-free, publisher-neutral diminishing-returns offset (`score - 3.5 * ln(1 + k)`)
+     strictly to choose which 12 candidates reach Stage 2 LLM evaluation — preventing any
+     single high-volume feed from crowding out other qualifying venues without altering any
+     candidate's `quant_previral_score` or hard-capping any source.
+   - Optional cap-free rolling 24h dynamic conviction pacing (`PREVIRAL_DAILY_PACING_TARGET`,
+     off by default) smoothly raises Stage 2 bars when enabled, holding deferred items for a
+     later cycle instead of marking them permanently rejected.
 
 4. LLM-Led Stage 2 Qualification + Silence-by-Default:
    - Stage 1 quant acts as a fast objective shortlist/outlier filter (top 12); Stage 2 LLM
@@ -333,13 +335,12 @@ _GENERIC_BOTTLENECK_ENUMS = frozenset(
     }
 )
 
-# Structural primary research, code/model release, and peer-reviewed journal venues (9.0 pts).
-# Strictly venue classes — zero hardcoded corporate/lab allowlists.
+# Structural primary research, code, release & peer-reviewed journal hosts (9.0 pts).
+# Deliberately contains NO hardcoded company/lab allowlist so all vendors and labs compete equally.
 PRIMARY_HIGH_ASYMMETRY_SOURCES: tuple[str, ...] = (
     "arxiv",
     "biorxiv",
     "medrxiv",
-    "eprint",
     "github",
     "huggingface",
     "hugging face",
@@ -364,8 +365,8 @@ PRIMARY_HIGH_ASYMMETRY_DOMAINS: frozenset[str] = frozenset(
         "openreview.net",
     }
 )
-# Structural public-institution TLDs (government standards/regulatory agencies & universities)
-_PRIMARY_INSTITUTION_TLD_RE = re.compile(r"(?:\.gov|\.edu|\.ac\.[a-z]{2})$", re.IGNORECASE)
+# Structural public-institution TLDs (government standards/regulatory/national-lab agencies)
+_PRIMARY_INSTITUTIONAL_TLD_RE = re.compile(r"\.(?:gov|mil)(?:\.[a-z]{2})?$", re.IGNORECASE)
 
 SPECIALIST_TRADE_SOURCES: tuple[str, ...] = (
     "semiconductor engineering",
@@ -390,7 +391,6 @@ SPECIALIST_TRADE_SOURCES: tuple[str, ...] = (
     "spacenews",
     "payload",
     "blocks and files",
-    "ieee spectrum",
 )
 SPECIALIST_TRADE_DOMAINS: frozenset[str] = frozenset(
     {
@@ -477,6 +477,7 @@ MIN_SUBSTANTIVE_SUMMARY_CHARS = 30
 COHORT_OUTLIER_MIN_POOL = 8
 COHORT_FLOOR_CAP = 68.0
 REEVAL_QUANT_JUMP_DELTA = 8.0
+SHORTLIST_PUBLISHER_DIVERSITY_PENALTY = 3.5
 DEFAULT_SEMANTIC_MARGIN_SCALE = 0.15
 MIN_SEMANTIC_MARGIN_SCALE = 0.10
 MAX_SEMANTIC_MARGIN_SCALE = 0.22
@@ -490,7 +491,6 @@ DEFAULT_DENSE_NOVELTY_HIGH = 0.92
 DEFAULT_DENSE_EXT_SAT_SOFT = 0.80
 DEFAULT_DENSE_EXT_SAT_HARD = 0.84
 TRACK2B_BATCH_CALIBRATION_MIN_ITEMS = 15
-SHORTLIST_MMR_LAMBDA = 0.80
 DEFAULT_LLM_BLEND_WEIGHT = 0.60  # Legacy direct-call fallback; `run_pipeline()` and `.env.example` default to 0.85
 
 # Empirically calibrated Track 2B upstream conviction curve (0-16 pts) anchored on the live
@@ -625,6 +625,11 @@ def _host_matches_domains(host: str, domains: frozenset[str]) -> bool:
     return host in domains or any(host.endswith(f".{d}") for d in domains)
 
 
+def _is_primary_institutional_host(host: str) -> bool:
+    """Return True for structural government/standards/national-lab domains (`.gov`, `.mil`)."""
+    return bool(host and _PRIMARY_INSTITUTIONAL_TLD_RE.search(host))
+
+
 def _text_matches_source_names(src_meta: str, names: tuple[str, ...]) -> bool:
     if not src_meta:
         return False
@@ -637,13 +642,14 @@ def _text_matches_source_names(src_meta: str, names: tuple[str, ...]) -> bool:
 
 
 def _score_source_asymmetry(item: BotDBItem) -> tuple[float, str]:
-    """Score source information asymmetry strictly on structural venue classes (never corporate allowlists).
+    """Score source information asymmetry strictly on structural host class + source metadata.
 
-    - Public social aggregators (`2.5`) and mainstream saturated press (`1.5`) sit below
-      independent engineering outlets (`5.0`), specialist trade press (`7.5`, including
-      `spectrum.ieee.org`), and primary research/code/model/journal/public-institution
-      venues (`9.0`, treating arXiv, IACR ePrint, IEEE/ACM, Nature/Science, GitHub,
-      Hugging Face, `.gov`, `.edu`, and `.ac.*` on equal footing).
+    Zero hardcoded company/lab allowlists and zero static publisher downgrades:
+    - Primary research/code/release/journal & structural `.gov`/`.mil` sources: `9.0`
+    - Specialist trade press (checked before parent `ieee.org` so `spectrum.ieee.org` stays trade press): `7.5`
+    - Independent blogs / general sources: `5.0`
+    - Public aggregators (HN, Techmeme): `2.5`
+    - Mainstream consumer press: `1.5`
     """
     host = urlsplit((item.url or "").strip()).netloc.lower().removeprefix("www.")
     src_only = (item.source or "").strip().lower()
@@ -658,20 +664,19 @@ def _score_source_asymmetry(item: BotDBItem) -> tuple[float, str]:
         or bool(_HN_PREFIX_RE.match((item.title or "").strip()))
     ):
         return 2.5, ""
-    # Check explicit trade press before `ieee.org` so `spectrum.ieee.org` scores 7.5 while IEEE papers score 9.0.
-    if (
-        _host_matches_domains(host, SPECIALIST_TRADE_DOMAINS)
-        or _text_matches_source_names(src_meta, SPECIALIST_TRADE_SOURCES)
-    ):
+    if _host_matches_domains(host, SPECIALIST_TRADE_DOMAINS):
         return 7.5, "Specialist trade intelligence"
     if (
         _host_matches_domains(host, PRIMARY_HIGH_ASYMMETRY_DOMAINS)
+        or _is_primary_institutional_host(host)
         or _text_matches_source_names(src_meta, PRIMARY_HIGH_ASYMMETRY_SOURCES)
-        or bool(_PRIMARY_INSTITUTION_TLD_RE.search(host))
-        or src_type in {"research", "preprint", "github_release", "official_blog", "lab_blog"}
+        or src_type in {"research", "preprint", "github_release", "official_release", "official_blog", "lab_blog"}
     ):
         return 9.0, "Primary engineering/research source"
-    if "specialist" in src_type:
+    if (
+        _text_matches_source_names(src_meta, SPECIALIST_TRADE_SOURCES)
+        or "specialist" in src_type
+    ):
         return 7.5, "Specialist trade intelligence"
     if (
         _host_matches_domains(host, MAINSTREAM_SATURATED_DOMAINS)
@@ -1481,70 +1486,39 @@ def _should_skip_previously_evaluated(cand: _FreshCandidate) -> bool:
 
 
 def _build_merit_shortlist(candidates: list[_FreshCandidate], limit: int = 12) -> list[_FreshCandidate]:
-    """Select the top distinct fresh technological developments strictly on merit (no artificial quotas)."""
-    ordered = sorted(candidates, key=_merit_key, reverse=True)
-    return ordered[:limit]
+    """Select up to `limit` qualifying outliers for Stage 2 evaluation without letting any single
+    high-volume publisher monopolize the shortlist.
 
-
-_DEFAULT_BUILD_MERIT_SHORTLIST = _build_merit_shortlist
-
-
-def _build_diverse_merit_shortlist(
-    candidates: list[_FreshCandidate],
-    fresh_vs_fresh: np.ndarray,
-    orig_indices: dict[str, int],
-    is_dense: bool,
-    dense_thresholds: _Track2BDenseThresholds | None = None,
-    limit: int = 12,
-    mmr_lambda: float = SHORTLIST_MMR_LAMBDA,
-) -> list[_FreshCandidate]:
-    """Select up to `limit` Stage 2 shortlist items via publisher-blind, model-calibrated semantic MMR.
-
-    Slot #1 is always the highest-merit candidate overall. Subsequent slots lightly discount
-    candidates that are semantically close (above the model's calibrated background) to items
-    already in the shortlist, preventing a burst of near-redundant sub-topic papers from crowding
-    out distinct breakthroughs in other verticals — with zero venue penalties or hard quotas.
+    - When `len(candidates) <= limit`, returns all candidates in pure merit order.
+    - When `len(candidates) > limit`, applies a source-neutral, cap-free smooth diminishing-returns
+      offset (`quant_score - 3.5 * ln(1 + same_publisher_already_selected)`) strictly to choose
+      which `limit` qualifying outliers reach the 85%-weight Stage 2 LLM — never altering any
+      candidate's `quant_previral_score`, never hard-capping any source, and returning the chosen
+      shortlist sorted by pure merit (`_merit_key`).
     """
     ordered = sorted(candidates, key=_merit_key, reverse=True)
-    if len(ordered) <= limit or limit <= 1:
-        return ordered[: max(0, int(limit))]
+    if limit <= 0 or len(ordered) <= limit:
+        return ordered[: max(0, limit)]
 
-    lam = max(0.50, min(1.0, float(mmr_lambda)))
-    if is_dense:
-        red_lo = dense_thresholds.novelty_low if dense_thresholds is not None else DEFAULT_DENSE_NOVELTY_LOW
-        red_hi = dense_thresholds.dedup if dense_thresholds is not None else DEFAULT_DENSE_DEDUP_THRESHOLD
-    else:
-        red_lo = 0.05
-        red_hi = 0.45
-
-    selected: list[_FreshCandidate] = [ordered[0]]
-    selected_idx = [orig_indices[ordered[0].item.composite_id]]
-    remaining = ordered[1:]
-    max_red: list[float] = [
-        _ramp(float(fresh_vs_fresh[orig_indices[c.item.composite_id], selected_idx[0]]), red_lo, red_hi)
-        for c in remaining
-    ]
+    remaining = list(ordered)
+    selected: list[_FreshCandidate] = []
+    pub_counts: dict[str, int] = defaultdict(int)
 
     while remaining and len(selected) < limit:
-        best_pos = max(
-            range(len(remaining)),
-            key=lambda pos: (
-                lam * (remaining[pos].quant_score / 100.0) - (1.0 - lam) * max_red[pos],
-                _merit_key(remaining[pos]),
-            ),
-        )
-        chosen = remaining.pop(best_pos)
-        max_red.pop(best_pos)
-        chosen_orig = orig_indices[chosen.item.composite_id]
+        best_idx = 0
+        best_key: tuple[float, float, float] | None = None
+        for idx, cand in enumerate(remaining):
+            pub = _publisher_key(cand.item)
+            adj_score = cand.quant_score - SHORTLIST_PUBLISHER_DIVERSITY_PENALTY * math.log1p(pub_counts[pub])
+            key = (adj_score, cand.item.relevance_score, -cand.age_hours)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_idx = idx
+        chosen = remaining.pop(best_idx)
+        pub_counts[_publisher_key(chosen.item)] += 1
         selected.append(chosen)
-        selected_idx.append(chosen_orig)
-        if remaining and len(selected) < limit:
-            for pos, cand in enumerate(remaining):
-                ci = orig_indices[cand.item.composite_id]
-                r = _ramp(float(fresh_vs_fresh[ci, chosen_orig]), red_lo, red_hi)
-                if r > max_red[pos]:
-                    max_red[pos] = r
 
+    selected.sort(key=_merit_key, reverse=True)
     return selected
 
 
@@ -1909,17 +1883,7 @@ def select_previral_standalone_picks(
                 eff_min_blended,
             )
 
-    if _build_merit_shortlist is _DEFAULT_BUILD_MERIT_SHORTLIST and len(qualifying_pool) > shortlist_size:
-        shortlist = _build_diverse_merit_shortlist(
-            qualifying_pool,
-            fresh_vs_fresh=fresh_vs_fresh,
-            orig_indices=orig_indices,
-            is_dense=is_dense,
-            dense_thresholds=dense_thresholds,
-            limit=shortlist_size,
-        )
-    else:
-        shortlist = _build_merit_shortlist(qualifying_pool, limit=shortlist_size)
+    shortlist = _build_merit_shortlist(qualifying_pool, limit=shortlist_size)
     by_cid = {c.item.composite_id: c for c in shortlist}
     shortlist_items = [c.item for c in shortlist]
     candidate_context: dict[str, dict[str, Any]] = {

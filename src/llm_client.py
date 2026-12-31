@@ -589,9 +589,8 @@ class DualLLMClient:
           Phoenix replies (+5 / +20 mutual) and quote-tweets (+7).
         - Downstream Ecosystem & Industry Reach (0-15): magnitude of real-world impact across compute,
           silicon supply chains, open-source stacks, labs, or scientific fields (zero stock-ticker bias).
-        - Pre-Viral Timing, Domain Fit & Anti-PR Rigor (0-10): primary research/specialist edge ahead
-          of saturation with actionable technological/engineering relevance; hard-rejects corporate PR
-          fluff and purely descriptive non-technological studies.
+        - Pre-Viral Timing & Anti-PR Rigor (0-10): primary research/specialist edge ahead of saturation;
+          hard-rejects corporate PR fluff that triggers `not_interested` (-61.8) or `mute` (-58.8).
         Returns lean scores and concise drivers only (no tweet drafting, no cashtags).
         """
         if not db_items or max_picks <= 0:
@@ -638,9 +637,11 @@ class DualLLMClient:
             "developments that are BOTH technically important AND primed to break out organically on X.\n"
             "Score each candidate 0-100 across 5 pillars calibrated to technical rigor and X's Dec 2026 "
             "Phoenix (`xai-org/x-algorithm` `param.rs`) weights:\n"
-            "1. Technological Breakthrough & Physical Impact (0-30): Prerequisite — breaks a fundamental "
-            "hardware, compute, algorithmic, energy, materials, robotics, quantum, or biomedical bottleneck, "
-            "or unlocks a step-change capability.\n"
+            "1. Technological Breakthrough & Physical Impact (0-30): Prerequisite — advances an actionable "
+            "engineering or applied deep-tech frontier (hardware, compute, algorithms, energy, materials, "
+            "robotics, quantum, aerospace, or biomedical) by breaking a fundamental bottleneck or unlocking "
+            "a step-change capability. Purely descriptive studies without a concrete engineering/technological "
+            "mechanism, and incremental tweaks without step-change impact, score low regardless of source.\n"
             "2. Copy-Link & DM-Share Proof Density (0-25): Concrete numbers, yield/latency/cost deltas, "
             "open weights, or visualizable chart/table proof that engineers & analysts copy-link (+20 in Phoenix), "
             "DM-share (+5), and read to the end (click/dwell). Prefer proof grounded in the Title or Source "
@@ -651,19 +652,16 @@ class DualLLMClient:
             "4. Downstream Ecosystem & Industry Reach (0-15): Magnitude of real-world impact across compute "
             "infrastructure, silicon supply chains, open-source stacks, research labs, or scientific fields — "
             "judge purely on technological leverage, never on public stock tickers or ticker name-dropping.\n"
-            "5. Pre-Viral Timing, Domain Fit & Anti-PR Rigor (0-10): Primary research/specialist edge ahead of "
-            "mainstream X saturation, grounded in actionable technology, computing, hardware, energy, materials, "
-            "robotics, quantum, or biotech/clinical impact (reject purely descriptive or observational studies "
-            "with no engineering or technological application). HARD REJECT corporate PR, partnerships, awards, "
-            "webinars, literature surveys, minor incremental tweaks, or patch notes that trigger X's "
-            "`not_interested` (-61.8) / `mute` (-58.8).\n"
+            "5. Pre-Viral Timing & Anti-PR Rigor (0-10): Primary research/specialist edge ahead of mainstream "
+            "X saturation. HARD REJECT corporate PR, partnerships, awards, webinars, literature surveys, "
+            "minor incremental tweaks, or patch notes that trigger X's `not_interested` (-61.8) / `mute` (-58.8).\n"
             "DEDUP RULE: Never select two candidates covering the exact same underlying story or release; "
             "pick the single strongest primary source.\n"
             "ABSOLUTE SCORE CALIBRATION (DO NOT GRADE ON A CURVE):\n"
             "- 90-100: World-media shockwave or paradigm-shifting breakthrough engineers will quote all week.\n"
             "- 75-89: High-conviction technical breakthrough with hard empirical proof primed to travel on X.\n"
             "- 55-74: Solid routine research, survey, or incremental improvement — DO NOT SELECT.\n"
-            "- <55: Off-scope study, routine news, PR fluff, or commentary — REJECT.\n"
+            "- <55: Routine news, PR fluff, or commentary — REJECT.\n"
             'SILENCE-BY-DEFAULT EDITORIAL RULE: Returning {"picks": []} is the expected, preferred '
             "outcome on quiet cycles. NEVER pad up to max_picks with mediocre items.\n"
             "Return strict JSON only. Do NOT write tweets or drafts."
