@@ -88,6 +88,28 @@ _VOLATILE_LABEL_PREFIX_RE = re.compile(
     r"^(?:Polymarket\s*\([^)]*\)\s*:\s*|\$[A-Z0-9.-]+\s*\([^)]*\)\s*(?:surges|drops)\s+[^:]*)",
     re.IGNORECASE,
 )
+_POLYMARKET_EVENT_PATH_RE = re.compile(r"^/event/([^/?#]+)", re.IGNORECASE)
+# The date part ending an event slug. `...-released-by` and `...-released-onptptpt-20261201` ask the same question.
+_EVENT_DATE_TAIL_RE = re.compile(
+    r"(?:-(?:by|on|in|before|until|end|of)(?:pt)*|-q[1-4]|-20\d\d(?:\d{4})?"
+    r"|-(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?"
+    r"|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:-\d{1,2})?)+$"
+)
+
+
+def _catalyst_event_key(catalyst: MarketCatalyst) -> str:
+    """Group sibling sub-markets of one Polymarket event, and events that differ only in their date, under
+    a shared key so the same DB article cannot re-alert on consecutive cycles for the same question."""
+    if catalyst.catalyst_type == "polymarket_shock" and catalyst.url:
+        parsed = urlsplit(catalyst.url.strip())
+        host = parsed.netloc.lower().removeprefix("www.")
+        if host == "polymarket.com":
+            m = _POLYMARKET_EVENT_PATH_RE.match(parsed.path or "")
+            if m:
+                ev_slug = m.group(1).strip().strip("/").lower()
+                if ev_slug:
+                    return f"polymarket_event:{_EVENT_DATE_TAIL_RE.sub('', ev_slug) or ev_slug}"
+    return catalyst.catalyst_id
 
 
 def _is_automated_ci_release_url(url: str) -> bool:
@@ -638,7 +660,7 @@ def _verify_catalyst_context_with_status(
             "constraint, major product/model/architecture release, benchmark leap, customer win/loss, "
             "export control, or clinical/regulatory milestone directly tied to the moving company or "
             "prediction-market question.\n"
-            "REJECT (false) routine academic background papers, unrelated company divisions, generic "
+            "REJECT (false) general background without a link to this move, unrelated company divisions, generic "
             "mentions of the company name, or superficial keyword coincidences.\n"
             "Return strict JSON only."
         )
@@ -651,7 +673,7 @@ def _verify_catalyst_context_with_status(
             f"- Key Entities & Domain: {catalyst.entity_aliases[:6]} | {catalyst.domain_keywords[:6]}\n"
             f"- Live Context / Summary: {catalyst.summary}\n\n"
             "BOT DATABASE RESEARCH ITEM:\n"
-            f"- Bot Source DB: {item.bot_name} | Age: {age_h:.1f}h | Source: {item.source}\n"
+            f"- Bot Source DB: {item.bot_name} | Age: {age_h:.1f}h\n"
             f"- Title: {item.title}\n"
             f"- Domain: {item.domain}\n"
             f"- Specific Tech: {item.specific_tech}\n"
@@ -781,6 +803,9 @@ def retrieve_catalyst_db_context(
     - Retries transient LLM failures; if verification still fails, holds the candidate out of
       final matches (without caching it as rejected) and appends a failure record to
       `verification_failures_out` for direct Telegram reporting.
+    - Deduplicates accepted alerts by both `(catalyst_id, article_key)` and Polymarket
+      `(event_slug, article_key)` so sibling sub-markets of one event never re-alert the same
+      article across consecutive cycles.
     """
     if not catalysts or not db_items or max_total_matches <= 0:
         return []
@@ -918,6 +943,7 @@ def retrieve_catalyst_db_context(
     results: list[CatalystContextMatch] = []
     persist_records: list[dict[str, Any]] = []
     used_item_keys: set[str] = set()
+    used_event_article_keys: set[str] = set()
     per_cat_count: dict[str, int] = {}
     llm_checks = 0
     max_llm_checks = max(4, max_total_matches * 2)
@@ -939,7 +965,14 @@ def retrieve_catalyst_db_context(
             continue
         alert_dedup_key = f"{cat.catalyst_id}:{ik}"
         rej_dedup_key = f"rej:{alert_dedup_key}"
-        if alert_dedup_key in prior_alerts or rej_dedup_key in prior_alerts:
+        event_key = _catalyst_event_key(cat)
+        event_article_key = f"{event_key}:{ik}"
+        if (
+            alert_dedup_key in prior_alerts
+            or rej_dedup_key in prior_alerts
+            or event_article_key in prior_alerts
+            or event_article_key in used_event_article_keys
+        ):
             continue
 
         llm_verified: bool | None = None
@@ -1027,6 +1060,7 @@ def retrieve_catalyst_db_context(
                 continue
 
         used_item_keys.add(ik)
+        used_event_article_keys.add(event_article_key)
         per_cat_count[cat.catalyst_id] = per_cat_count.get(cat.catalyst_id, 0) + 1
         persist_records.append(
             {
@@ -1035,6 +1069,14 @@ def retrieve_catalyst_db_context(
                 "url": item.url,
             }
         )
+        if event_article_key != alert_dedup_key:
+            persist_records.append(
+                {
+                    "dedup_key": event_article_key,
+                    "catalyst_id": event_key,
+                    "url": item.url,
+                }
+            )
         results.append(
             CatalystContextMatch(
                 catalyst_id=cat.catalyst_id,

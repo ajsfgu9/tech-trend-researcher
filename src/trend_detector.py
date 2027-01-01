@@ -15,9 +15,9 @@ Key guarantees:
   (across `arxiv.org` and `huggingface.co/papers`, and case-insensitively on `github.com`
   / `huggingface.co`) at similarity `1.0` before UPGMA clustering so cross-platform
   corroboration is never missed due to paraphrased titles.
-- Isolates distinct `hf_trending_models` repositories structurally so unrelated open-weight
-  releases sharing template/tag formatting never collapse into a single mega-cluster while
-  repackaged/resized variants of one release still merge cleanly.
+- Isolates distinct `hf_trending_models` and `hf_trending_spaces` repositories structurally so
+  unrelated open-weight releases or demo Spaces never collapse into a single mega-cluster
+  with unrelated repos/papers while repackaged/resized variants of one release still merge cleanly.
 - Applies dependence-discounted Empirical-Bayes Noisy-OR evidence confidence:
       C = 1 - prod((1 - c_i) ** w_i),   N_eff = sum(w_i),
       P_eff = sum_p max_{i in p} w_i,   L_eff = sum_L max_{i in L} w_i
@@ -103,6 +103,18 @@ _EVENT_SHOCK_PLATFORMS = frozenset({"market_anomaly", "polymarket"})
 # count votes since publication, so an unchanged score means steady, not fading.
 _LEVEL_SCORE_PLATFORMS = _EVENT_SHOCK_PLATFORMS | {"hf_trending_models", "hf_trending_spaces", "techmeme"}
 _CASE_INSENSITIVE_PATH_HOSTS = frozenset({"github.com", "huggingface.co"})
+_L1_ARTIFACT_PLATFORMS = frozenset(
+    {"hf_trending_models", "hf_trending_spaces", "hf_daily_papers", "github", "github_releases"}
+)
+_GENERIC_L1_NAME_TOKENS = frozenset(
+    {
+        "model", "models", "space", "spaces", "demo", "chat", "open", "free", "fast",
+        "tiny", "mini", "base", "large", "small", "flash", "pro", "omni", "local",
+        "llm", "ai", "ml", "image", "video", "audio", "speech", "text", "code",
+        "agent", "agents", "eval", "evals", "bench", "benchmark", "train", "training",
+        "lora", "gguf", "fp8", "fp4", "int4", "v1", "v2", "v3", "v4",
+    }
+)
 
 
 def _parse_iso(ts: str) -> datetime:
@@ -161,6 +173,21 @@ def _extract_hf_model_repo_id(url: str) -> str:
     return f"{parts[0].lower()}/{parts[1].lower()}"
 
 
+def _extract_hf_space_repo_id(url: str) -> str:
+    """Return canonical `org/repo` for a Hugging Face Space URL, else `""`."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlsplit(raw)
+    host = parsed.netloc.lower().removeprefix("www.")
+    if host != "huggingface.co":
+        return ""
+    parts = [p for p in (parsed.path or "").split("/") if p]
+    if len(parts) >= 3 and parts[0].lower() == "spaces":
+        return f"{parts[1].lower()}/{parts[2].lower()}"
+    return ""
+
+
 def _extract_signal_arxiv_ids(sig: ExternalSignal) -> set[str]:
     """Return any arXiv IDs referenced by a signal's URL, tags, or summary."""
     ids: set[str] = set()
@@ -184,6 +211,7 @@ _HF_VARIANT_TOKENS = frozenset(
     }
 )
 _HF_SIZE_TOKEN_RE = re.compile(r"a?\d+(?:\.\d+)?[bme]")
+_SHORT_VERSIONED_TOKEN_RE = re.compile(r"^([a-z]{2,})(\d+(?:\.\d+)*)$")
 
 
 def _is_same_hf_release(sig_a: ExternalSignal, sig_b: ExternalSignal) -> bool:
@@ -210,6 +238,68 @@ def _is_same_hf_release(sig_a: ExternalSignal, sig_b: ExternalSignal) -> bool:
     leading = [re.split(r"[^a-z]", name, maxsplit=1)[0] for name in (name_a, name_b)]
     shared_papers = _extract_signal_arxiv_ids(sig_a) & _extract_signal_arxiv_ids(sig_b)
     return bool(shared_papers) and leading[0] == leading[1]
+
+
+def _shares_distinctive_repo_token(repo_id: str, other: ExternalSignal) -> bool:
+    """Check whether a repo's distinctive project/model name appears in another signal's text.
+
+    Handles both multi-character project names (`qwen4`, `deepseek`, `mistral`) and short
+    versioned model families (`GLM-5.4` / `GLM 5.4`, `Phi-4` / `Phi 4`, `Yi-1.5` / `Yi 1.5`)
+    without matching unrelated generic words (`phi` alone, `model`, `image`, `flash`).
+    """
+    _org, _, repo_name = (repo_id or "").partition("/")
+    if not repo_name:
+        return False
+    haystack = f"{other.title} {other.summary} {other.url}".lower()
+    if repo_name in haystack:
+        return True
+
+    # Preserve dotted version numbers (`5.4`, `1.5`, `4.1`) while splitting repo separators
+    raw_parts = [p for p in re.split(r"[-_/]+", repo_name) if p]
+    core_parts = [
+        p
+        for p in raw_parts
+        if p not in _HF_VARIANT_TOKENS and not _HF_SIZE_TOKEN_RE.fullmatch(p)
+    ]
+
+    # 1. Adjacent short-name + version pair (e.g. `glm` + `5.4`, `phi` + `4`, `yi` + `1.5`)
+    for first, second in zip(core_parts, core_parts[1:]):
+        if (
+            len(first) >= 2
+            and first.isalpha()
+            and first not in _GENERIC_L1_NAME_TOKENS
+            and re.match(r"^\d+(?:\.\d+)*$", second)
+        ):
+            if re.search(
+                rf"(?<![a-z0-9]){re.escape(first)}[-_\s.]?{re.escape(second)}(?![a-z0-9])",
+                haystack,
+            ):
+                return True
+
+    # 2. Compact alpha+version tokens (`qwen4`, `hy4.1`, `wan22`) and >=4-char distinctive names
+    for tok in core_parts:
+        if tok in _GENERIC_L1_NAME_TOKENS:
+            continue
+        m_ver = _SHORT_VERSIONED_TOKEN_RE.fullmatch(tok)
+        if m_ver:
+            alpha, ver = m_ver.group(1), m_ver.group(2)
+            if alpha not in _GENERIC_L1_NAME_TOKENS:
+                if re.search(
+                    rf"(?<![a-z0-9]){re.escape(alpha)}[-_\s.]?{re.escape(ver)}(?![a-z0-9])",
+                    haystack,
+                ):
+                    return True
+            continue
+        for sub in tok.split("."):
+            if (
+                len(sub) >= 4
+                and sub not in _HF_VARIANT_TOKENS
+                and sub not in _GENERIC_L1_NAME_TOKENS
+                and not _HF_SIZE_TOKEN_RE.fullmatch(sub)
+            ):
+                if re.search(rf"(?<![a-z0-9]){re.escape(sub)}(?![a-z0-9])", haystack):
+                    return True
+    return False
 
 
 def _artifact_key(url: str) -> str:
@@ -388,37 +478,75 @@ def _apply_hf_model_isolation(
     sim_matrix: np.ndarray,
     signals: list[ExternalSignal],
 ) -> np.ndarray:
-    """Prevent distinct `hf_trending_models` repositories from collapsing into one cluster.
+    """Prevent unrelated Hugging Face model/Space repositories from collapsing into mega-clusters.
 
-    Hugging Face trending model cards share highly uniform metadata (`HF Model org/repo`,
-    pipeline tags, library tags), which pushes unrelated models (Llama, Qwen, Mistral, etc.)
-    above dense clustering cutoffs. Zeroing pairwise similarity between distinct HF model
-    repo IDs stops false mega-clusters while still letting each model merge freely with
-    HN/GitHub/Bluesky/HF Papers discussing it.
-
-    Only repos of one release (`_is_same_hf_release`) may still merge.
+    1. Distinct `hf_trending_models` repos are isolated from each other unless they belong to
+       the same release (`_is_same_hf_release`).
+    2. Distinct `hf_trending_spaces` repos are isolated from unrelated L1 artifacts (other Spaces,
+       models, GitHub repos, HF Daily Papers) unless they share an exact URL/arXiv link (`>= 0.999`)
+       or a distinctive project/model name token.
+    3. `hf_trending_models` vs `hf_daily_papers` or GitHub pairs without an exact link (`>= 0.999`) require a
+       shared distinctive model-name token so unrelated models cannot hijack a paper or repository cluster.
     """
-    hf_entries = [
-        idx
-        for idx, sig in enumerate(signals)
-        if (sig.platform or "").strip().lower() == "hf_trending_models" and _extract_hf_model_repo_id(sig.url)
-    ]
-
-    if len(hf_entries) < 2:
+    n = len(signals)
+    if n < 2:
         return sim_matrix
 
+    plats = [(sig.platform or "").strip().lower() for sig in signals]
+    model_ids = [_extract_hf_model_repo_id(sig.url) if plats[i] == "hf_trending_models" else "" for i, sig in enumerate(signals)]
+    space_ids = [_extract_hf_space_repo_id(sig.url) if plats[i] == "hf_trending_spaces" else "" for i, sig in enumerate(signals)]
+
     modified = False
-    for pos_a in range(len(hf_entries)):
-        idx_a = hf_entries[pos_a]
-        for pos_b in range(pos_a + 1, len(hf_entries)):
-            idx_b = hf_entries[pos_b]
-            if _is_same_hf_release(signals[idx_a], signals[idx_b]):
+
+    def _zero_pair(i: int, j: int) -> None:
+        nonlocal sim_matrix, modified
+        if not modified:
+            sim_matrix = sim_matrix.copy()
+            modified = True
+        sim_matrix[i, j] = 0.0
+        sim_matrix[j, i] = 0.0
+
+    for i in range(n):
+        pi = plats[i]
+        if pi not in _L1_ARTIFACT_PLATFORMS:
+            continue
+        for j in range(i + 1, n):
+            pj = plats[j]
+            if pj not in _L1_ARTIFACT_PLATFORMS:
                 continue
-            if not modified:
-                sim_matrix = sim_matrix.copy()
-                modified = True
-            sim_matrix[idx_a, idx_b] = 0.0
-            sim_matrix[idx_b, idx_a] = 0.0
+            # 1. Model vs Model: ALWAYS enforce release-level isolation even if embeddings
+            # are identical (>= 0.999) or boilerplate model-card arXiv tags triggered an exact link.
+            if model_ids[i] and model_ids[j]:
+                if not _is_same_hf_release(signals[i], signals[j]):
+                    _zero_pair(i, j)
+                continue
+
+            if float(sim_matrix[i, j]) >= 0.999:
+                continue
+
+            # 2. Space vs any L1 artifact (other Space, Model, GitHub repo, HF Daily Paper)
+            if space_ids[i] or space_ids[j]:
+                if space_ids[i] and space_ids[j]:
+                    if space_ids[i] != space_ids[j]:
+                        _zero_pair(i, j)
+                    continue
+                sp_id = space_ids[i] or space_ids[j]
+                other_sig = signals[j] if space_ids[i] else signals[i]
+                other_repo = model_ids[j] if space_ids[i] else model_ids[i]
+                if not (
+                    _shares_distinctive_repo_token(sp_id, other_sig)
+                    or (other_repo and _shares_distinctive_repo_token(other_repo, signals[i] if space_ids[i] else signals[j]))
+                ):
+                    _zero_pair(i, j)
+                continue
+
+            # 3. Model vs HF Daily Paper or GitHub repo without an exact link
+            if model_ids[i] or model_ids[j]:
+                m_id = model_ids[i] or model_ids[j]
+                other_sig = signals[j] if model_ids[i] else signals[i]
+                if not _shares_distinctive_repo_token(m_id, other_sig):
+                    _zero_pair(i, j)
+
     return sim_matrix
 
 
@@ -742,7 +870,7 @@ def detect_external_trends(
         backend = "tfidf_bm25"
 
     # Guarantee cross-platform signals referencing the exact same URL or arXiv ID merge together
-    # while isolating distinct Hugging Face model repos so unrelated models never collapse together.
+    # while isolating distinct Hugging Face model/Space repos so unrelated artifacts never collapse together.
     sim_matrix = _apply_exact_artifact_links(raw_sim_matrix, signals)
     sim_matrix = _apply_hf_model_isolation(sim_matrix, signals)
 

@@ -625,9 +625,12 @@ def test_entity_catalyst_reverse_retrieval_respects_context_guards_exclusions_co
     )
     assert repeat_matches == []
 
+    prompts: list[str] = []
+
     class RejectDeepSeekSession:
         def post(self, url: str, headers: dict[str, str], json: dict[str, Any], timeout: int = 60) -> _DummyResponse:
             prompt = json["messages"][1]["content"]
+            prompts.append(prompt)
             accept = "asml" in prompt.lower()
             return _DummyResponse(
                 200,
@@ -661,6 +664,8 @@ def test_entity_catalyst_reverse_retrieval_respects_context_guards_exclusions_co
     )
     assert [m["db_item_id"] for m in llm_matches] == [1]
     assert llm_matches[0]["llm_verified"] is True
+    # The LLM judges the story and is not told who published it
+    assert prompts and not any("Semiconductor Engineering" in p or "Source: " in p for p in prompts)
 
 
 def test_specialist_convergence_detects_independent_multi_venue_waves_and_rejects_echoes(tmp_path) -> None:

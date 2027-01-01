@@ -113,6 +113,24 @@ def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors_and_ol
                             "createdAt": now_iso,
                         },
                         {
+                            # A copy that says so only in its model card
+                            "id": "someone/Quiet-Repack",
+                            "trendingScore": 3.0,
+                            "likes": 12,
+                            "pipeline_tag": "text-generation",
+                            "tags": ["base_model:quantized:deepseek-ai/DeepSeek-V4.2-Base"],
+                            "createdAt": now_iso,
+                        },
+                        {
+                            # An own model of an uploader who also publishes copies
+                            "id": "unsloth/Own-Reasoner-4B",
+                            "trendingScore": 3.0,
+                            "likes": 12,
+                            "pipeline_tag": "text-generation",
+                            "tags": ["base_model:finetune:Qwen/Qwen4-4B"],
+                            "createdAt": now_iso,
+                        },
+                        {
                             "id": "unsloth/Viral-DeepSeek-GGUF",
                             "trendingScore": 35.0,
                             "likes": 180,
@@ -141,12 +159,13 @@ def test_hf_trending_models_and_spaces_filters_low_traction_quant_mirrors_and_ol
 
     sigs, st = collect_hf_trending_models(FakeHFSession(), min_trending_score=1.0, min_likes=5)  # type: ignore[arg-type]
     assert st.status == "ok"
-    assert len(sigs) == 3
+    assert len(sigs) == 4
     titles = [s.title for s in sigs]
     assert any("DeepSeek-V4.2-Base" in t for t in titles)
     assert any("Viral-DeepSeek-GGUF" in t for t in titles)
     assert any("FP4-Roofline-Explorer" in t for t in titles)
-    assert not any("LowTraction-GGUF" in t for t in titles)
+    assert not any("LowTraction-GGUF" in t or "Quiet-Repack" in t for t in titles)
+    assert any("Own-Reasoner-4B" in t for t in titles)
     assert not any("Old-Model-README-Edit" in t for t in titles)
     # Spaces live under their own `hf_trending_spaces` platform key for clean within-platform baselines
     by_title = {s.title: s for s in sigs}
@@ -199,6 +218,15 @@ def test_github_core_releases_filters_ci_tags_prereleases_allows_notable_llamacp
                             "published_at": now_iso,
                         },
                         {
+                            # Rolling build tags follow the same rule in every repository
+                            "tag_name": "b20001",
+                            "name": "b20001 Faster FP4 prefill",
+                            "draft": False,
+                            "prerelease": False,
+                            "published_at": now_iso,
+                            "reactions": {"total_count": 9},
+                        },
+                        {
                             "tag_name": "v0.35.0",
                             "name": "Old release",
                             "draft": False,
@@ -239,8 +267,9 @@ def test_github_core_releases_filters_ci_tags_prereleases_allows_notable_llamacp
         lookback_days=7,
     )
     assert st.status == "ok"
-    assert len(sigs) == 2
+    assert len(sigs) == 3
     assert all(s.platform == "github_releases" and s.comments == 0.0 for s in sigs)
+    assert any("b20001" in s.title for s in sigs)
     assert any("v0.36.0" in s.title for s in sigs)
     assert any("b13090" in s.title for s in sigs)
     assert not any("b13089" in s.title for s in sigs)

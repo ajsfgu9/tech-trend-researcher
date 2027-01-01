@@ -1,7 +1,9 @@
 FROM python:3.11-slim
 
+# SQLite writes the temporary copy for `VACUUM` here: the state DB does not fit into the 128 MB tmpfs on /tmp.
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    SQLITE_TMPDIR=/app/data
 
 WORKDIR /app
 

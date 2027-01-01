@@ -51,8 +51,10 @@ from src.trend_detector import detect_external_trends
 
 log = logging.getLogger("tech-trend-researcher")
 
-DEFAULT_MAX_DISPLAY_HF_MODELS = 2
+DEFAULT_MAX_DISPLAY_HF_MODELS = 0  # no limit: no source is held back unless you ask for it
+DEFAULT_MAX_TRACK2A_MATCHES_PER_CLUSTER = 0  # 0 = no cap
 DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT = 0.85
+DEFAULT_PREVIRAL_DAILY_PACING_TARGET = 0  # 0 = no pacing
 DEFAULT_FULL_DIGEST_INTERVAL_HOURS = 3.0
 TREND_SUMMARY_REUSE_HOURS = 24.0
 TREND_SUMMARY_STATE_KEY = "trend_summaries"
@@ -73,8 +75,8 @@ def _select_diverse_display_trends(
     top_n: int,
     max_single_platform_hf_models: int = DEFAULT_MAX_DISPLAY_HF_MODELS,
 ) -> list[ExternalTrendCluster]:
-    """Select Output 1 display trends up to `top_n` while capping single-platform Hugging Face
-    model cards so distinct HF repos cannot crowd out other tech verticals.
+    """Select Output 1 display trends up to `top_n`, on request with a cap on single-platform
+    Hugging Face model cards.
 
     - The full `all_external_trends` pool (e.g. top 60) remains untouched for Track 2A/2B/2C.
     - Any Hugging Face model cluster that breaks out onto a second platform (HN, GitHub,
@@ -369,6 +371,7 @@ def run_pipeline(
     min_dense_match_fit: float | None = None,
     match_mmr_lambda: float = 0.72,
     max_track2a_matches: int = 15,
+    max_track2a_matches_per_cluster: int | None = None,
     track2a_verdict_cache_hours: float | None = None,
     llm_verify_max_retries: int | None = None,
     catalyst_lookback_hours: int = 168,
@@ -384,6 +387,7 @@ def run_pipeline(
     previral_llm_blend_weight: float = DEFAULT_PREVIRAL_LLM_BLEND_WEIGHT,
     previral_min_blended_score: float = 65.0,
     previral_cohort_z_min: float = 1.0,
+    previral_daily_pacing_target: int | None = None,
     previral_dense_convergence_threshold: float | None = None,
     convergence_lookback_hours: int = 48,
     convergence_min_relevance: float = 7.5,
@@ -482,6 +486,7 @@ def run_pipeline(
         dense_match_threshold=dense_match_threshold,
         max_llm_verifications=max_llm_match_verifications,
         max_matches=max_track2a_matches,
+        max_matches_per_cluster=max_track2a_matches_per_cluster,
         min_match_utility=min_match_utility,
         min_dense_match_fit=min_dense_match_fit,
         mmr_lambda=match_mmr_lambda,
@@ -544,6 +549,7 @@ def run_pipeline(
         cohort_z_min=previral_cohort_z_min,
         dense_convergence_threshold=previral_dense_convergence_threshold,
         llm_blend_weight=previral_llm_blend_weight,
+        daily_pacing_target=previral_daily_pacing_target,
         now_utc=run_now,
     )
     db_matches["previral_standalone_picks"] = previral_picks
@@ -605,6 +611,11 @@ def run_pipeline(
         payload["telegram_notification_mode"] = "disabled"
     elif full_due:
         payload["telegram_notification_mode"] = "full_digest"
+        # A match can stay among the best for days. So the digest lists those that were sent longest ago, or never,
+        # instead of the same first places every time. The number next to a match is still its rank.
+        turn = sorted(range(len(matches)), key=lambda i: reported_2a.get(t2a_keys[i], ""))
+        shown_2a = sorted(turn[:TELEGRAM_MAX_MATCHES])
+        db_matches["telegram_digest_ranks"] = [i + 1 for i in shown_2a]
         delivered = duplicate_output_to_telegram(
             payload=payload,
             dashboard_md=dashboard_md,
@@ -617,7 +628,7 @@ def run_pipeline(
         else:
             state_store.record_telegram_digest_state(
                 output1_keys=[k for t in shown_trends for k in _output1_trend_keys(t)],
-                track2a_keys=_shown_or_known(t2a_keys, TELEGRAM_MAX_MATCHES, reported_2a),
+                track2a_keys=[t2a_keys[i] for i in shown_2a],
                 failure_keys=_shown_or_known(fail_keys, TELEGRAM_MAX_FAILURES, reported_fail),
                 mark_full_digest=True,
                 now_utc=run_now,
@@ -701,6 +712,28 @@ def run_pipeline(
     return payload, dashboard_md
 
 
+def _compact_state_db(state_db: str, force: bool = False) -> bool:
+    """Shrink a bloated state DB. Housekeeping only: a failure is logged and never keeps the bot from starting."""
+    try:
+        store = StateStore(state_db)
+        if not force and not store.needs_embedding_compaction():
+            return True
+        log.info("Compacting the state DB; this can take a minute the first time.")
+        before_mb = os.path.getsize(state_db) / (1024 * 1024)
+        stats = store.compact_embedding_cache(retain_days=30, vacuum=True)
+        log.info(
+            "State DB compacted: converted=%d, pruned=%d, db_size=%.1f MB -> %.1f MB.",
+            stats["converted"],
+            stats["pruned"],
+            before_mb,
+            os.path.getsize(state_db) / (1024 * 1024),
+        )
+        return bool(stats["vacuumed"])
+    except Exception:
+        log.exception("State DB compaction failed; continuing without it.")
+        return False
+
+
 def main() -> None:
     load_dotenv()
     _configure_logging()
@@ -729,13 +762,22 @@ def main() -> None:
     )
     parser.add_argument("--no-llm", action="store_true", help="Disable LLM calls for this run")
     parser.add_argument("--once", action="store_true", help="Run once and exit instead of daemon mode")
+    parser.add_argument(
+        "--compact-embeddings",
+        action="store_true",
+        help="Convert legacy JSON embedding_cache rows to compact float32 BLOBs, prune >30d rows, VACUUM, and exit",
+    )
     args = parser.parse_args()
+
+    state_db = os.getenv("STATE_DB_PATH", "./data/researcher_state.db")
+    if args.compact_embeddings:
+        raise SystemExit(0 if _compact_state_db(state_db, force=True) else 1)
+    _compact_state_db(state_db)
 
     db_configs = parse_source_db_specs(
         specs_raw=os.getenv("SOURCE_DB_SPECS"),
         legacy_single_path=os.getenv("AI_HARDWARE_DB_PATH"),
     )
-    state_db = os.getenv("STATE_DB_PATH", "./data/researcher_state.db")
     out_json = os.getenv("OUTPUT_JSON_PATH", "./data/trend_report.json")
     dash_md = os.getenv("DASHBOARD_MD_PATH", "./data/dashboard.md")
     hb_file = os.getenv("HEALTHCHECK_FILE", "./data/heartbeat.txt")
@@ -781,7 +823,10 @@ def main() -> None:
             min_dense_match_fit=min_dense_fit,
             match_mmr_lambda=float(os.getenv("MATCH_MMR_LAMBDA", "0.72")),
             max_track2a_matches=int(os.getenv("MAX_TRACK2A_MATCHES", "15")),
-            track2a_verdict_cache_hours=float(os.getenv("TRACK2A_VERDICT_CACHE_HOURS", "6")),
+            max_track2a_matches_per_cluster=int(
+                os.getenv("MAX_TRACK2A_MATCHES_PER_CLUSTER", str(DEFAULT_MAX_TRACK2A_MATCHES_PER_CLUSTER))
+            ),
+            track2a_verdict_cache_hours=float(os.getenv("TRACK2A_VERDICT_CACHE_HOURS", "24")),
             llm_verify_max_retries=verify_retries,
             catalyst_lookback_hours=int(os.getenv("CATALYST_LOOKBACK_HOURS", "168")),
             catalyst_min_relevance=float(os.getenv("CATALYST_MIN_RELEVANCE", "7.5")),
@@ -798,6 +843,9 @@ def main() -> None:
             ),
             previral_min_blended_score=float(os.getenv("PREVIRAL_MIN_BLENDED_SCORE", "65.0")),
             previral_cohort_z_min=float(os.getenv("PREVIRAL_COHORT_Z_MIN", "1.0")),
+            previral_daily_pacing_target=int(
+                os.getenv("PREVIRAL_DAILY_PACING_TARGET", str(DEFAULT_PREVIRAL_DAILY_PACING_TARGET))
+            ),
             previral_dense_convergence_threshold=pv_conv_thresh,
             convergence_lookback_hours=int(os.getenv("CONVERGENCE_LOOKBACK_HOURS", "48")),
             convergence_min_relevance=float(os.getenv("CONVERGENCE_MIN_RELEVANCE", "7.5")),
@@ -826,11 +874,13 @@ def main() -> None:
         state_store=StateStore(state_db),
         auto_detect_single_db=auto_detect,
     )
+    db_watch_enabled = os.getenv("DB_WATCH_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
     run_autonomous_daemon(
         pipeline_callback=_execute,
         watcher=watcher,
         schedule_interval_minutes=int(os.getenv("SCHEDULE_INTERVAL_MINUTES", "10")),
         db_watch_poll_seconds=int(os.getenv("DB_WATCH_POLL_SECONDS", "15")),
+        db_watch_enabled=db_watch_enabled,
         heartbeat_path=hb_file,
     )
 

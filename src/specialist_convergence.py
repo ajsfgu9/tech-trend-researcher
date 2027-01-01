@@ -11,11 +11,12 @@ Architectural guarantees:
   with transparent sparse TF-IDF fallback.
 - Enforces strict fail-closed freshness (`resolve_item_freshness_utc`) and excludes automated
   GitHub CI/nightly/RC tags (sharing `_AUTO_RELEASE_TAG_RE` from `external_collectors`).
+- Counts the site that published a story, not the channel that delivered it: a Hacker News or Techmeme
+  record stands for the site it links to, so it never confirms that same site a second time.
 - Collapses exact artifact variants (`/abs/` vs `/pdf/`, `http`/`www`, `/index.html`),
   LaTeX-formatted duplicate titles (`$\\mathsf{AC}^0$` vs `AC^0`, `$\\mathbb{Z}_q$`),
-  high-overlap title mirrors, and dual preprint archive uploads (`arxiv` + `eprint.iacr.org`
-  / `openreview.net` / `ssrn.com`) BEFORE counting independent publishers, so one paper
-  uploaded to two archives NEVER triggers a false 2-source convergence alert.
+  high-overlap title mirrors, and one text published in two places under different titles BEFORE counting
+  independent publishers. The same rules hold for every site: no list of sites that cannot confirm each other.
 - Uses `StateStore` cooldown persistence tracked across ALL cluster member artifact keys so
   recurring daemon cycles do not re-alert unchanged convergence clusters even when the same
   publisher posts a higher-relevance follow-up that changes the lead story.
@@ -35,8 +36,9 @@ from urllib.parse import unquote, urlsplit
 import numpy as np
 
 from src.db_bridge import DB_FUTURE_TIMESTAMP_SKEW_HOURS
-from src.external_collectors import _AUTO_RELEASE_TAG_RE, canonicalize_url
+from src.external_collectors import _AUTO_RELEASE_TAG_RE, _TECHMEME_INTERNAL_HOSTS, canonicalize_url
 from src.models import BotDBItem, ExternalTrendCluster, SpecialistConvergenceCluster
+from src.security_utils import strip_html
 from src.similarity import (
     EmbeddingEngine,
     compute_tfidf_sparse,
@@ -58,21 +60,13 @@ _LATEX_CMD_RE = re.compile(
     r"\\(?:mathsf|mathrm|mathbf|mathcal|mathit|mathtt|mathbb|mathfrak|mathscr|textbf|textit|text|emph|operatorname)\b",
     re.IGNORECASE,
 )
-_PREPRINT_ARCHIVE_VENUES = frozenset(
-    {
-        "arxiv",
-        "biorxiv",
-        "medrxiv",
-        "chemrxiv",
-        "techrxiv",
-        "eprint.iacr.org",
-        "ssrn.com",
-        "openreview.net",
-        "hal.science",
-        "osf.io",
-        "huggingface",
-    }
-)
+_LINK_RE = re.compile(r"""href=["'](https?://[^"']+)""", re.IGNORECASE)
+# Techmeme's byline, as in `Debby Wu / Bloomberg : Moonshot AI unveils ..` or `OpenAI : OpenAI launches ..`
+_TECHMEME_BYLINE_RE = re.compile(r"^(?:[^:]{0,80} / )?([^\s:/@][^:/]{0,39}?) ?: ")
+# One text published in two places (an abstract reprinted by a magazine, a paper in two archives, a wire story) is one
+# source. In real items, reprints share 58-86% of their five-word runs, and different texts on one event at most 19%.
+SAME_TEXT_SHARE = 0.4
+MIN_TEXT_RUNS = 15
 
 
 def _normalize_convergence_title(title: str) -> str:
@@ -104,11 +98,36 @@ def _is_automated_ci_release_url(url: str) -> bool:
     return bool(_AUTO_RELEASE_TAG_RE.search(m.group(1).strip("/")))
 
 
+def _five_word_runs(text: str) -> set[tuple[str, ...]]:
+    words = re.findall(r"\w+", text.lower())
+    return set(zip(*(words[i:] for i in range(5))))
+
+
+def _is_same_text(a: set[tuple[str, ...]], b: set[tuple[str, ...]]) -> bool:
+    shorter = min(len(a), len(b))
+    return shorter >= MIN_TEXT_RUNS and len(a & b) >= SAME_TEXT_SHARE * shorter
+
+
 def _publisher_family_key(item: BotDBItem) -> str:
-    """Collapse sub-feeds (`arXiv / cs.AR`, `arXiv / cs.LG`) and URL mirrors into one publisher venue."""
+    """The site that published the story. Sub-feeds (`arXiv / cs.AR`, `arXiv / cs.LG`) and URL mirrors count as one.
+
+    Hacker News and Techmeme pass on stories of other sites. A Hacker News record already carries the link.
+    A Techmeme record carries Techmeme's own page; the article is linked in its text or, once a bot has removed
+    the links, only named by its publisher (`OpenAI` stands for openai.com)."""
     src = (item.source or "").strip().lower()
     parsed = urlsplit((item.url or "").strip())
     host = parsed.netloc.lower().removeprefix("www.")
+    if host == "techmeme.com":
+        for link in _LINK_RE.findall(item.raw_summary or ""):
+            linked = urlsplit(canonicalize_url(link))
+            linked_host = linked.netloc.removeprefix("www.")
+            if linked_host and linked_host not in _TECHMEME_INTERNAL_HOSTS:
+                parsed, host = linked, linked_host
+                break
+        else:
+            byline = _TECHMEME_BYLINE_RE.match(strip_html(item.raw_summary))
+            if byline:
+                host = re.sub(r"[\W_]", "", byline.group(1)).lower() + ".com"
 
     if host.endswith("arxiv.org") or "arxiv" in src:
         return "arxiv"
@@ -123,11 +142,16 @@ def _publisher_family_key(item: BotDBItem) -> str:
         return "github"
     if host == "huggingface.co" or "hugging face" in src or "huggingface" in src:
         return "huggingface"
-    if host == "news.ycombinator.com" or "hacker news" in src or src in {"hn", "hn_algolia"}:
+    if host == "news.ycombinator.com":
         return "hacker_news"
     if host:
         return host
     return src or item.bot_name
+
+
+def _publisher_name(item: BotDBItem) -> str:
+    """For comparing publishers: `metr.org` and the byline `METR`, taken for metr.com, are one publisher."""
+    return _publisher_family_key(item).rsplit(".", 1)[0]
 
 
 def detect_specialist_convergence(
@@ -266,11 +290,9 @@ def detect_specialist_convergence(
         tfidf_for_ext = tfidf_sparse
 
     ext_sat_thresh = 0.78 if (is_dense and ext_dense is not None) else 0.45
-    # Keep non-preprint near-duplicate collapse at 0.93 dense so genuinely independent venues
-    # covering the exact same tight yield bottleneck (0.88-0.92 cosine) still surface cleanly,
-    # while dual-preprint mirrors stay strictly guarded by `preprint_mirror_thresh` + title Jaccard.
+    # Keep near-duplicate collapse at 0.93 dense so genuinely independent venues covering the exact
+    # same tight yield bottleneck (0.88-0.92 cosine) still surface cleanly.
     near_dup_thresh = 0.93 if is_dense else 0.84
-    preprint_mirror_thresh = 0.82 if is_dense else 0.60
 
     clusters: list[tuple[str, list[str], SpecialistConvergenceCluster]] = []
     for members in cluster_indices:
@@ -283,11 +305,10 @@ def detect_specialist_convergence(
             reverse=True,
         )
 
-        # Collapse identical/LaTeX-variant titles, dual preprint uploads (e.g. arxiv + eprint.iacr.org),
-        # and near-verbatim syndicated copies before counting independent publishers.
+        # Collapse identical/LaTeX-variant titles and near-verbatim copies before counting independent publishers.
         independent_members: list[int] = []
         kept_titles: list[str] = []
-        kept_pubs: list[str] = []
+        kept_runs: list[set[tuple[str, ...]]] = []
         seen_titles: set[str] = set()
         seen_pubs: dict[str, int] = {}
         for idx in ordered_m:
@@ -299,24 +320,17 @@ def detect_specialist_convergence(
                 continue
             if any(float(raw_sim[idx, prev_i]) >= near_dup_thresh for prev_i in independent_members):
                 continue
-            pub = _publisher_family_key(it)
+            pub = _publisher_name(it)
             if pub in seen_pubs:
                 continue
-            # Collapse dual uploads of the same paper across preprint archives (e.g. arXiv + IACR ePrint)
-            if pub in _PREPRINT_ARCHIVE_VENUES and any(
-                prev_pub in _PREPRINT_ARCHIVE_VENUES
-                and (
-                    float(raw_sim[idx, prev_i]) >= preprint_mirror_thresh
-                    or (tkey and _title_token_jaccard(tkey, prev_t) >= 0.55)
-                )
-                for prev_i, prev_pub, prev_t in zip(independent_members, kept_pubs, kept_titles)
-            ):
+            runs = _five_word_runs(it.summary_text())
+            if any(_is_same_text(runs, prev_runs) for prev_runs in kept_runs):
                 continue
             seen_pubs[pub] = idx
             if tkey:
                 seen_titles.add(tkey)
             kept_titles.append(tkey)
-            kept_pubs.append(pub)
+            kept_runs.append(runs)
             independent_members.append(idx)
 
         n_indep_pubs = len(independent_members)
@@ -379,8 +393,9 @@ def detect_specialist_convergence(
         prior_rec = prior_clusters.get(matched_prior_key or "", {})
         known_pubs = set(prior_rec.get("publishers") or [])
         if matched_prior_key is not None:
-            # Alerts stored before publisher names were kept can only be compared by count.
-            has_news = bool(set(publishers) - known_pubs) if known_pubs else n_indep_pubs > max_prior_pubs
+            # Alerts stored without publisher names, or with a channel in place of the site, can only be compared by count.
+            by_name = bool(known_pubs) and not known_pubs & {"hacker_news", "techmeme.com"}
+            has_news = bool(set(publishers) - known_pubs) if by_name else n_indep_pubs > max_prior_pubs
             if not has_news:
                 if state_store is not None:
                     state_store.extend_convergence_members(

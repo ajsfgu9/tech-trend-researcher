@@ -16,7 +16,6 @@ import numpy as np
 from src.llm_client import DualLLMClient
 from src.matcher import match_db_items_to_external_trends
 from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster
-from src.previral_x import _score_source_asymmetry
 from src.state_store import StateStore
 from src.trend_detector import detect_external_trends
 
@@ -713,10 +712,10 @@ def test_dense_generic_term_overlap_and_fit_first_pairing_prevents_hub_hijacking
     assert matches[0]["matched_cluster_id"] == "ext_vllm_55"
 
 
-def test_full_corpus_mmr_has_zero_publisher_bias_across_distinct_breakouts_and_calibrates_paper_mirror() -> None:
+def test_full_corpus_mmr_has_zero_publisher_bias_across_distinct_breakouts_and_marks_the_same_paper() -> None:
     """When one research venue (arXiv) genuinely produces 4 distinct higher-impact breakthroughs,
-    all 4 stay ahead of lower-impact items from other publishers — while exact arXiv<->HF mirrors
-    still calibrate factually as `paper_mirror`."""
+    all 4 stay ahead of lower-impact items from other publishers — while the same paper on Hugging
+    Face Daily Papers is no second source (`self_echo`)."""
     clusters = [
         _make_cluster(
             cid="ext_hf_mirror",
@@ -848,8 +847,41 @@ def test_full_corpus_mmr_has_zero_publisher_bias_across_distinct_breakouts_and_c
     assert 6 in ordered_ids
 
     mirror = next(m for m in matches if m["db_item_id"] == 1)
-    assert mirror["corroboration_type"] == "paper_mirror"
+    assert mirror["corroboration_type"] == "self_echo"
     assert mirror["information_gain"] < 1.0
+
+
+def test_track2a_weighs_repeats_and_same_platform_stories_alike_on_every_site() -> None:
+    """The same thing seen again, or another story on the same platform, gets the same factor whichever site it is on.
+    Hugging Face Daily Papers lists papers from arXiv, so the two are one place."""
+    sites = {
+        "hacker_news": ("Hacker News Newest", "https://news.ycombinator.com/item?id=2612111{}", ""),
+        "github": ("GitHub Trending", "https://github.com/org/flash{}", ""),
+        "github_releases": ("GitHub Trending", "https://github.com/org/flash{}", ""),
+        "hf_trending_models": ("Hugging Face Models", "https://huggingface.co/org/flash{}", ""),
+        "hf_trending_spaces": ("Hugging Face Models", "https://huggingface.co/org/flash{}", ""),
+        "hf_daily_papers": ("arXiv / cs.LG", "https://arxiv.org/abs/2612.1111{}", "https://huggingface.co/papers/2612.1111{}"),
+    }
+    for platform, (source, item_url, trend_url) in sites.items():
+        trend = _make_cluster(
+            cid="t",
+            title="Sparse FlashAttention4 kernel for Blackwell GPUs",
+            url=(trend_url or item_url).format(1),
+            platforms=[platform],
+            top_terms=["sparse", "flashattention4", "kernel", "blackwell"],
+            trend_score=90.0,
+            evidence_confidence=0.5,
+        )
+        titles = ("FlashAttention4 goes sparse on Blackwell GPUs", "A sparse Blackwell kernel that beats FlashAttention4")
+        items = [
+            _make_db_item(n, title=t, url=item_url.format(n), source=source, tech="Sparse FlashAttention4 kernel Blackwell")
+            for n, t in enumerate(titles, 1)
+        ]
+        res = match_db_items_to_external_trends(
+            external_trends=[trend], db_items=items, embedding_engine=None, llm_client=None, max_matches=5, min_match_utility=1.0
+        )
+        got = {m["db_item_id"]: (m["corroboration_type"], m["information_gain"]) for m in res["matched_database_items"]}
+        assert got == {1: ("self_echo", 0.4), 2: ("same_platform_related", 0.765)}, platform
 
 
 def test_exact_arxiv_id_catches_paraphrased_external_trend_in_track2a() -> None:
@@ -1193,38 +1225,3 @@ def test_mmr_stops_when_active_llm_verification_budget_is_exhausted() -> None:
     assert llm_calls == 5
     assert res["matched_count"] == 5
     assert all(m["llm_verified"] is True for m in res["matched_database_items"])
-
-
-def test_previral_soft_hn_source_asymmetry_calibration() -> None:
-    """HN items remain eligible in Track 2B but carry softer asymmetry than primary/specialist sources."""
-    hn_item = _make_db_item(
-        1,
-        title="Show HN: New CUDA FP4 runtime",
-        url="https://news.ycombinator.com/item?id=99",
-        source="Hacker News",
-    )
-    arxiv_item = _make_db_item(
-        2,
-        title="Sub-4-Bit KV-Cache Paper",
-        url="https://arxiv.org/abs/2612.01234",
-        source="arXiv / cs.AR",
-        source_type="research",
-    )
-    semi_item = _make_db_item(
-        3,
-        title="CoWoS-L Warpage Analysis",
-        url="https://semiengineering.com/cowos-l",
-        source="Semiconductor Engineering",
-        source_type="specialist_rss",
-    )
-    mainstream_item = _make_db_item(
-        4,
-        title="Big Tech AI Roundup",
-        url="https://techcrunch.com/ai-roundup",
-        source="TechCrunch",
-    )
-
-    assert _score_source_asymmetry(arxiv_item)[0] == 9.0
-    assert _score_source_asymmetry(semi_item)[0] == 7.5
-    assert _score_source_asymmetry(hn_item)[0] == 2.5
-    assert _score_source_asymmetry(mainstream_item)[0] == 1.5

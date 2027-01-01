@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import numpy as np
+
 from src.security_utils import restrict_file_permissions
+
+log = logging.getLogger(__name__)
 
 VALID_FEEDBACK_LABELS = frozenset({"gold", "meh", "junk"})
 
@@ -65,9 +71,12 @@ class StateStore:
                 CREATE TABLE IF NOT EXISTS embedding_cache (
                     cache_key TEXT PRIMARY KEY,
                     model_name TEXT NOT NULL,
-                    vector_json TEXT NOT NULL,
+                    vector_json TEXT NOT NULL DEFAULT '',
+                    vector_blob BLOB,
                     created_at_utc TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_embedding_cache_time
+                    ON embedding_cache (created_at_utc DESC);
 
                 CREATE TABLE IF NOT EXISTS similarity_calibration (
                     model_id TEXT NOT NULL,
@@ -153,6 +162,13 @@ class StateStore:
             )
 
             # Safe idempotent migrations for pre-existing tables
+            emb_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(embedding_cache)").fetchall()
+            }
+            if "vector_blob" not in emb_cols:
+                conn.execute("ALTER TABLE embedding_cache ADD COLUMN vector_blob BLOB")
+
             existing_cols = {
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(previral_history)").fetchall()
@@ -633,6 +649,25 @@ class StateStore:
             for r in rows
         }
 
+    def count_recent_previral_picks(
+        self,
+        hours: int = 24,
+        now_utc: datetime | None = None,
+    ) -> int:
+        """Count distinct Track 2B artifacts surfaced within the trailing `hours` window."""
+        now = now_utc or datetime.now(timezone.utc)
+        cutoff = (now - timedelta(hours=max(1, int(hours)))).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(DISTINCT COALESCE(NULLIF(dedup_key, ''), url)) AS n
+                FROM previral_history
+                WHERE last_surfaced_at_utc >= ?
+                """,
+                (cutoff,),
+            ).fetchone()
+            return int(row["n"] or 0) if row else 0
+
     def record_previral_picks(
         self,
         picks: list[dict[str, Any]],
@@ -1070,7 +1105,95 @@ class StateStore:
                 "DELETE FROM convergence_alert_history WHERE last_surfaced_at_utc < ?",
                 (cutoff,),
             )
+            conn.execute(
+                "DELETE FROM embedding_cache WHERE created_at_utc < ?",
+                (cutoff,),
+            )
             return cur.rowcount
+
+    def needs_embedding_compaction(self, freelist_mb_threshold: float = 100.0) -> bool:
+        """Return True when legacy JSON `embedding_cache` rows remain or SQLite freelist exceeds threshold."""
+        with self._connect() as conn:
+            legacy = conn.execute(
+                """
+                SELECT 1
+                FROM embedding_cache
+                WHERE (vector_blob IS NULL OR length(vector_blob) = 0)
+                  AND vector_json != ''
+                LIMIT 1
+                """
+            ).fetchone()
+            if legacy is not None:
+                return True
+            free_pages = int((conn.execute("PRAGMA freelist_count").fetchone() or [0])[0] or 0)
+            page_size = int((conn.execute("PRAGMA page_size").fetchone() or [4096])[0] or 4096)
+            return (free_pages * page_size) >= int(max(1.0, float(freelist_mb_threshold)) * 1024 * 1024)
+
+    def compact_embedding_cache(
+        self,
+        retain_days: int = 30,
+        batch_size: int = 500,
+        vacuum: bool = True,
+    ) -> dict[str, int]:
+        """Convert legacy JSON `embedding_cache` rows into compact float32 BLOBs (~5x smaller),
+        prune rows older than `retain_days`, and optionally run `VACUUM` to reclaim disk space.
+
+        Each batch is committed on its own, so the write-ahead log stays small and an interrupted run goes on
+        where it stopped. A failed `VACUUM` (no temp space, database in use) is logged, never raised: the data
+        is intact and SQLite reuses the freed pages.
+        """
+        pruned = 0
+        converted = 0
+        vacuumed = 0
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(retain_days)))).isoformat()
+        with closing(self._connect()) as conn:
+            cur = conn.execute(
+                "DELETE FROM embedding_cache WHERE created_at_utc < ?",
+                (cutoff,),
+            )
+            pruned = max(0, int(cur.rowcount or 0))
+            conn.commit()
+            while True:
+                rows = conn.execute(
+                    """
+                    SELECT cache_key, vector_json
+                    FROM embedding_cache
+                    WHERE (vector_blob IS NULL OR length(vector_blob) = 0)
+                      AND vector_json != ''
+                    LIMIT ?
+                    """,
+                    (max(50, int(batch_size)),),
+                ).fetchall()
+                if not rows:
+                    break
+                updates: list[tuple[bytes, str]] = []
+                bad_keys: list[tuple[str]] = []
+                for r in rows:
+                    key = str(r["cache_key"])
+                    try:
+                        vec = json.loads(str(r["vector_json"]))
+                        blob = np.asarray(vec, dtype="<f4").tobytes()
+                        updates.append((blob, key))
+                    except Exception:
+                        bad_keys.append((key,))
+                if updates:
+                    conn.executemany(
+                        "UPDATE embedding_cache SET vector_blob = ?, vector_json = '' WHERE cache_key = ?",
+                        updates,
+                    )
+                    converted += len(updates)
+                if bad_keys:
+                    conn.executemany("DELETE FROM embedding_cache WHERE cache_key = ?", bad_keys)
+                conn.commit()
+        if vacuum:
+            with closing(sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)) as conn:
+                try:
+                    conn.execute("VACUUM")
+                    vacuumed = 1
+                except sqlite3.Error as exc:
+                    log.warning("VACUUM of %s failed (%s); the file keeps its size, nothing is lost.", self.db_path, exc)
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return {"pruned": pruned, "converted": converted, "vacuumed": vacuumed}
 
     @staticmethod
     def make_embedding_cache_key(model_name: str, dimensions: int, text: str) -> str:
@@ -1086,12 +1209,18 @@ class StateStore:
                 chunk = keys[i : i + 200]
                 placeholders = ",".join("?" for _ in chunk)
                 rows = conn.execute(
-                    f"SELECT cache_key, vector_json FROM embedding_cache WHERE cache_key IN ({placeholders})",
+                    f"SELECT cache_key, vector_blob, vector_json FROM embedding_cache WHERE cache_key IN ({placeholders})",
                     chunk,
                 ).fetchall()
                 for row in rows:
                     try:
-                        found[str(row["cache_key"])] = json.loads(str(row["vector_json"]))
+                        blob = row["vector_blob"]
+                        if blob:
+                            found[str(row["cache_key"])] = np.frombuffer(blob, dtype="<f4").tolist()
+                            continue
+                        raw_json = str(row["vector_json"] or "")
+                        if raw_json:
+                            found[str(row["cache_key"])] = json.loads(raw_json)
                     except Exception:
                         continue
         return found
@@ -1107,11 +1236,13 @@ class StateStore:
         with self._connect() as conn:
             conn.executemany(
                 """
-                INSERT OR REPLACE INTO embedding_cache (cache_key, model_name, vector_json, created_at_utc)
-                VALUES (?, ?, ?, ?)
+                INSERT OR REPLACE INTO embedding_cache (
+                    cache_key, model_name, vector_json, vector_blob, created_at_utc
+                )
+                VALUES (?, ?, '', ?, ?)
                 """,
                 [
-                    (k, model_name, json.dumps(vec), now_iso)
+                    (k, model_name, np.asarray(vec, dtype="<f4").tobytes(), now_iso)
                     for k, vec in vectors_by_key.items()
                 ],
             )

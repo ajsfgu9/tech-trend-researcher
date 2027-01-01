@@ -251,10 +251,14 @@ def format_telegram_report_html(payload: dict[str, Any], trigger_reason: str = "
     )
 
     if out2.get("has_viral_db_matches") == "YES":
-        for idx, m in enumerate(matches[:TELEGRAM_MAX_MATCHES], start=1):
-            lines.extend(_render_track2a_match_lines(m, rank=idx))
+        ranks = out2.get("telegram_digest_ranks") or range(1, len(matches) + 1)
+        for rank in ranks[:TELEGRAM_MAX_MATCHES]:
+            lines.extend(_render_track2a_match_lines(matches[rank - 1], rank=rank))
         if len(matches) > TELEGRAM_MAX_MATCHES:
-            lines.append(f"<i>…and {len(matches) - TELEGRAM_MAX_MATCHES} more match(es) in JSON/Markdown report.</i>")
+            lines.append(
+                f"<i>…and {len(matches) - TELEGRAM_MAX_MATCHES} more active match(es): next in turn, "
+                "and in the JSON/Markdown report.</i>"
+            )
             lines.append("")
 
     catalyst_matches = out2.get("catalyst_context_matches") or []

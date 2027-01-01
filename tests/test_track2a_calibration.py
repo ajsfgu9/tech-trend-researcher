@@ -416,3 +416,14 @@ def test_auto_calibration_adapts_end_to_end_blocks_noise_and_handles_ragged_cent
     assert res_tfidf["similarity_backend"] == "tfidf_bm25"
     assert res_tfidf["has_viral_db_matches"] == "YES"
     assert "dense_calibration" not in res_tfidf
+
+
+def test_automated_build_tags_never_match_but_milestone_releases_do() -> None:
+    """`b13667`, a llama.cpp build, held rank #1 of Track 2A for ten hours."""
+    trend = _make_cluster("local_llm", "llama.cpp CUDA kernel speeds up local LLM inference serving",
+        "https://example.com/llama-cuda-kernel", ["llama.cpp", "cuda", "kernel", "inference", "serving"], None)
+    releases = "https://github.com/ggml-org/llama.cpp/releases/tag/"
+    items = [_make_db_item(idx, title=f"llama.cpp {tag}: CUDA kernel for local LLM inference serving", url=releases + tag,
+        tech="llama.cpp CUDA kernel", bottleneck="Local LLM inference serving") for idx, tag in enumerate(("b13667", "v1.0.0"))]
+    result = match_db_items_to_external_trends(external_trends=[trend], db_items=items)
+    assert [m["url"] for m in result["matched_database_items"]] == [releases + "v1.0.0"]
