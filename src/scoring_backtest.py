@@ -272,6 +272,7 @@ def run_scoring_backtest(
         min_relevance=0.0,
         auto_detect_single_db=auto_detect_single_db,
         max_rows_per_bot=MAX_ROWS_PER_BOT,
+        now_utc=now,
     )
 
     # Per-bot & combined relevance_score distributions
