@@ -704,8 +704,8 @@ def test_a_confirmation_between_two_outlets_is_paid_once() -> None:
 
 
 def test_one_publisher_is_one_source() -> None:
-    papers = [
-        _item(i, f"{n} chiplet link paper", url=f"https://arxiv.org/abs/2612.0000{i}", source=f"arXiv / {cat}")
+    papers = [  # with arXiv numbers of this month: Track 2B drops older ones
+        _item(i, f"{n} chiplet link paper", url=f"https://arxiv.org/abs/{NOW:%y%m}.0000{i}", source=f"arXiv / {cat}")
         for i, (n, cat) in enumerate((("One", "cs.AR"), ("Two", "cs.LG"), ("Three", "cs.DC")), start=1)
     ]
     assert _convergence(_quant(*papers, cosine=0.8)) == {1: (1, 0.0), 2: (1, 0.0), 3: (1, 0.0)}
@@ -815,7 +815,7 @@ def test_dual_cadence_10m_delta_updates_and_periodic_full_ranked_digest(tmp_path
     """Fast 10-minute scans send Telegram updates ONLY when something new is added (with pure rank order
     preserved), stay silent when nothing changes, retry on Telegram outage, and send the complete
     ranked Output 1 + Track 2A leaderboard every `full_digest_interval_hours` (e.g. 3h)."""
-    t0 = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+    t0 = NOW  # the items and threads below are dated from it
     base_rows = [
         {
             "url": "https://lab1.example/hbm4",

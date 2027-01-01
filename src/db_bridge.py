@@ -202,6 +202,7 @@ def load_bot_db_items(
     min_relevance: float = 0.0,
     auto_detect_single_db: bool = True,
     max_rows: int = DEFAULT_MAX_ROWS_PER_BOT,
+    now_utc: datetime | None = None,
 ) -> tuple[list[BotDBItem], str]:
     """Load and schema-normalize classified items from one upstream bot SQLite database."""
     resolved = resolve_db_path(config.db_path, auto_detect_single_db=auto_detect_single_db)
@@ -209,7 +210,7 @@ def load_bot_db_items(
         log.warning("Bot DB [%s] not found at %s; skipping.", config.name, config.db_path)
         return [], "missing"
 
-    now = datetime.now(timezone.utc)
+    now = now_utc or datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=lookback_hours)
     future_cutoff = now + timedelta(hours=DB_FUTURE_TIMESTAMP_SKEW_HOURS)
     items: list[BotDBItem] = []
@@ -296,6 +297,7 @@ def load_all_bot_databases(
     min_relevance: float = 0.0,
     auto_detect_single_db: bool = True,
     max_rows_per_bot: int = DEFAULT_MAX_ROWS_PER_BOT,
+    now_utc: datetime | None = None,
 ) -> tuple[list[BotDBItem], dict[str, dict[str, int | str]]]:
     """Load items from all configured bot DBs and return items + per-DB health summary."""
     all_items: list[BotDBItem] = []
@@ -308,6 +310,7 @@ def load_all_bot_databases(
             min_relevance=min_relevance,
             auto_detect_single_db=auto_detect_single_db,
             max_rows=max_rows_per_bot,
+            now_utc=now_utc,
         )
         all_items.extend(items)
         db_health[cfg.name] = {

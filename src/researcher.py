@@ -451,6 +451,7 @@ def run_pipeline(
         lookback_hours=db_lookback_hours,
         min_relevance=min_db_relevance,
         auto_detect_single_db=auto_detect_single_db,
+        now_utc=run_now,
     )
     log.info(
         "Loaded %d classified DB items across %d bot database(s).",

@@ -14,10 +14,12 @@ from src import prompt_backtest
 from src.llm_client import DualLLMClient
 from src.state_store import StateStore
 
+# The tool always runs as of today, and Track 2B drops papers whose arXiv number is more than a month old
+MONTH = f"{datetime.now(timezone.utc):%y%m}"
 TOPICS = [
-    ("https://arxiv.org/abs/2612.40001", "Speculative decoding reaches 3.1x tokens per second on H200"),
-    ("https://arxiv.org/abs/2612.40002", "Perovskite tandem solar cell holds 33.9% efficiency for 2000 hours"),
-    ("https://arxiv.org/abs/2612.40003", "Surface code logical qubit error falls to 1e-7 per cycle"),
+    (f"https://arxiv.org/abs/{MONTH}.40001", "Speculative decoding reaches 3.1x tokens per second on H200"),
+    (f"https://arxiv.org/abs/{MONTH}.40002", "Perovskite tandem solar cell holds 33.9% efficiency for 2000 hours"),
+    (f"https://arxiv.org/abs/{MONTH}.40003", "Surface code logical qubit error falls to 1e-7 per cycle"),
     ("https://semiengineering.com/hybrid-bonding", "Hybrid bonding pitch shrinks to 400 nm with 99.98% yield"),
     ("https://www.eetimes.com/gan-inverter", "GaN traction inverter cuts switching losses 62% at 800 V"),
     ("https://example.com/crispr-delivery", "Lipid nanoparticle delivers CRISPR editor to 71% of lung cells"),

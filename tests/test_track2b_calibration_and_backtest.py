@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from src import previral_x
+from src.db_bridge import load_all_bot_databases
 from src.llm_client import DualLLMClient
 from src.models import BotDBItem, ExternalSignal, ExternalTrendCluster, SourceDBConfig
 from src.previral_x import (
@@ -315,6 +316,7 @@ def test_track2b_llm_led_085_blend_via_param_env_and_run_pipeline(monkeypatch, t
         llm_client=llm,
         external_signals_override=[],
         trigger_reason="test_blend",
+        now_utc=now,
     )
     pipe_pick = payload["output_2_database_viral_matches"]["previral_standalone_picks"][0]
     assert pipe_pick["composite_id"] == "ai_hardware:1"
@@ -916,3 +918,34 @@ def test_backtest_counts_a_breakout_only_after_the_bot_stored_the_item(
     )
     assert report["snapshot_proxy_backtest"]["evaluated_items"] == 1
     assert report["snapshot_proxy_backtest"]["external_breakouts"] == expected_breakouts
+
+
+def test_a_run_as_of_an_earlier_day_reads_the_items_of_that_day(tmp_path) -> None:
+    """The pipeline and the backtest accept the time of the run. The step that loads the bots' items ignored it, so a
+    run for an earlier day found none of its items."""
+    day = datetime(2026, 3, 15, 12, 0, 0, tzinfo=timezone.utc)
+    rows = []
+    for title, days_before in (("too old", 40), ("just right", 5), ("not out yet", -5)):
+        at = (day - timedelta(days=days_before)).isoformat()
+        url = f"https://example.com/{title.replace(' ', '-')}"
+        rows.append((url, title, "Lab", "rss", at, "x", "Chips", "Latency", "Wafer", 8.0, "w", "t", "s", at))
+    bot = SourceDBConfig("ai_hardware", str(tmp_path / "hw" / "hw.db"))
+    _create_bot_db(bot.db_path, rows)
+
+    items, _ = load_all_bot_databases([bot], now_utc=day)
+    assert [item.title for item in items] == ["just right"]
+
+    state_path = str(tmp_path / "state.db")
+    report = run_scoring_backtest(db_configs=[bot], state_db_path=state_path, now_utc=day)
+    assert report["snapshot_proxy_backtest"]["evaluated_items"] == 1
+
+    payload, _ = run_pipeline(
+        db_configs=[bot],
+        state_db_path=state_path,
+        output_json_path=str(tmp_path / "out.json"),
+        dashboard_md_path=str(tmp_path / "dash.md"),
+        llm_client=DualLLMClient(provider="none"),
+        external_signals_override=[],
+        now_utc=day,
+    )
+    assert payload["source_health"]["bot_databases"]["ai_hardware"]["loaded_items"] == 1
